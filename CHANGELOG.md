@@ -2,6 +2,10 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.91.4 — 2026-11-28
+
+- A background session's first line now says what the page says: Claude Code pauses it when it sits idle for about an hour, or within minutes while the laptop is low on memory, and a pin in `claude agents` (select it, Ctrl+T) only makes it the last one paused. It no longer says a pin keeps it running.
+
 ## 0.91.3 — 2026-11-28
 
 - A background session says in its first line, as it begins or takes up a window chat, that Claude Code pauses it when it sits idle, that devcorner brings it back when you open or write to its chat, and how to pin it in `claude agents` (select it, Ctrl+T) to keep it running. A window of its own says nothing new. This is a patch on 0.91.2 and stays below 0.92.0, the first version whose windows run shell lines.

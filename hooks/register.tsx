@@ -80,7 +80,7 @@ const DEFAULT_URL = "https://devcorner.devcorner.workers.dev";
  * so devcorner shows which windows run a plugin behind the one
  * on disk, and a reload's new copy confirms the version it loaded.
  */
-export const PLUGIN_VERSION = "0.91.3";
+export const PLUGIN_VERSION = "0.91.4";
 
 /** How often an idle conversation asks devcorner while its session waits on its person. */
 export const WAITING_MS = 15_000;
@@ -10504,12 +10504,14 @@ async function mirrorOpened(
 /**
  * Said in a background session's first line as it begins or takes up its
  * window chat (`mirrorOpened`), as devcorner's page says it on a launch's
- * card and the chat's panel: Claude Code pauses a background session left
- * idle, devcorner brings it back when its person comes to the chat, and a pin
- * in agent view keeps it from being paused for idling.
+ * card and the chat's panel (`PAUSE_LINE` in `chat-parts.ts`): Claude Code
+ * pauses a background session left idle for about an hour, or within minutes
+ * while the laptop is low on memory, devcorner brings it back when its person
+ * comes to the chat, and a pin in agent view makes it the last to be paused,
+ * not immune.
  */
 export const PAUSE_LINE =
-  "Claude Code pauses this background session when it sits idle; devcorner brings it back when you open or write to its chat, through another Claude Code window or the launcher on this machine. To keep it running, pin it: in claude agents, select it and press Ctrl+T.";
+  "Claude Code pauses this background session when it sits idle for about an hour, or within minutes while the laptop is low on memory; devcorner brings it back when you open or write to its chat, through another Claude Code window or the launcher on this machine. To make it the last one paused, pin it: in claude agents, select it and press Ctrl+T.";
 
 // Laptop launches: devcorner's page asks to start a window chat on this
 // machine, or to move a chat here, so the person can begin or carry on a
