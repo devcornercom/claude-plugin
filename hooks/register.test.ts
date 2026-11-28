@@ -187,6 +187,7 @@ import {
   tokenKey,
   updatingFor,
   whoText,
+  PAUSE_LINE,
   PLUGIN_VERSION,
 } from "./register";
 import { PAGE_FILE_SCRIPT } from "./page-file";
@@ -8526,6 +8527,8 @@ describe("a window chat's mirror", () => {
     seen.chatAnswers.push(OPENED);
     const out = await $.command.run({ command: "dc", args: "chat" } as never);
     expect(out.text).toContain("window chat me-k3");
+    // Not known to be a background session: no word of pausing.
+    expect(out.text).not.toContain(PAUSE_LINE);
     expect(seen.chats[0]).toMatchObject({
       hook_event_name: "ChatOpen",
       history: [
@@ -14423,6 +14426,9 @@ describe("a revive: devcorner's page brings a chat's parked background session b
       background: true,
     });
     expect(said.text).toContain(renameLine("Fix the cart · me-k3"));
+    // A background session says how Claude Code pauses it, that devcorner
+    // brings it back, and how to pin it.
+    expect(said.text).toContain(PAUSE_LINE);
     // A session a launch started was named as it started: nothing to rename.
     w.seen.chatAnswers.push(opened);
     const launched = await $.command.run({
@@ -14430,6 +14436,7 @@ describe("a revive: devcorner's page brings a chat's parked background session b
       args: "chat --launch 7",
     } as never);
     expect(launched.text).not.toContain("/rename");
+    expect(launched.text).toContain(PAUSE_LINE);
   });
 
   test("a launch with no prompt and no session to respawn starts nothing", async ($, on) => {

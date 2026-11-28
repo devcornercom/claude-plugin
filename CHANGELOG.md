@@ -2,6 +2,10 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.91.3 — 2026-11-28
+
+- A background session says in its first line, as it begins or takes up a window chat, that Claude Code pauses it when it sits idle, that devcorner brings it back when you open or write to its chat, and how to pin it in `claude agents` (select it, Ctrl+T) to keep it running. A window of its own says nothing new. This is a patch on 0.91.2 and stays below 0.92.0, the first version whose windows run shell lines.
+
 ## 0.91.2 — 2026-11-28
 
 - A window chat's title set in the window's first answer reaches the chat before the conversation has started a devcorner session. The plugin sends the main conversation's `run(action: "title")` that names no session with this window's harness id, as it already does for `start`, so devcorner finds the chat by the window instead of refusing the title.
