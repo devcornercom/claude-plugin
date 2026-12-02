@@ -2,6 +2,28 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.91.9 — 2026-11-29
+
+- A window chat started or continued from devcorner's page starts on the model and effort devcorner knows for it (`claude --bg -n <name> --model <model> --effort <effort>`), so the options Claude Code saves for the session carry both, and a later revive brings it back on them.
+- A revived background window chat comes back as itself on its own saved options, by `claude respawn <id>` alone: Claude Code starts a copy under a new id when `claude --bg --resume` of a stopped background session passes any flag. When those saved options name another model or effort than the chat last ran on, the launcher says so, and devcorner's page shows it with the revive (`/model` and `/effort` in the chat switch it).
+- Revive all on devcorner's chats page brings back every window chat of a machine, or of a project, after a restart. The launcher that takes it brings the chats back two at a time, letting each pair settle before the next, and says each one's outcome to devcorner, whose page shows it. A chat that ran in a terminal window of its own comes back as a background session, which `claude attach <id>` opens, and only once no process of it runs, so an open window is left as it is. This is a patch on 0.91.8 and stays below 0.92.0, the first version whose windows run shell lines.
+
+## 0.91.8 — 2026-11-29
+
+- A window chat's background session that devcorner brought back (`claude respawn`) mirrors its turns on the chat's page again. The wake that brought it back could begin its turn before the session had taken its chat back, or after that rejoin was dropped, so the turn ran in the window with nothing on the page. Now the first turn that begins while its session has not taken its chat back takes it back first, waiting at most 3 seconds, so the turn is the chat's as it would have been awake.
+
+## 0.91.7 — 2026-11-29
+
+- A Revive from a window chat's page is refused only when the chat's background session is in a turn on the laptop: a long command, or a question waiting for you. One that sits idle at its prompt, with its process still alive, is restarted as asked; it used to be refused as "still runs on this machine" whenever its process was alive, so a chat devcorner no longer heard could not be brought back. A `/restart` from the page is judged the same way.
+
+## 0.91.6 — 2026-11-28
+
+- A window chat its person moves to another of their machines from devcorner's page ends its session here with that machine's name. devcorner's `{stop}` frame now names where the chat went (`to`, a machine's name, null for devcorner): the window says "moved to a window on Studio" and "this chat moved to Studio", rather than that the chat is devcorner's now. A window that hears the stop as a refused post shows devcorner's own words, which say where, and a toast that says the chat moved elsewhere. This is a patch on 0.91.5 and stays below 0.92.0, the first version whose windows run shell lines.
+
+## 0.91.5 — 2026-11-28
+
+- A window chat's page can update plugins: `/plugin marketplace update <name>` (or `/plugin market update <name>`) sent from the page runs in the window as Claude Code's own command, which refreshes that marketplace, updates the plugins installed from it, and closes with what it did, shown on the page; `/reload-plugins` from the page then loads them. It is the one form of `/plugin` in a session that leaves no panel waiting for keys, so the window runs no other: Claude Code has no session form that updates one installed plugin. The window first finds the name among its own marketplaces (`claude plugin marketplace list --json`), since Claude Code leaves its panel open on an error for one it does not have.
+
 ## 0.91.4 — 2026-11-28
 
 - A background session's first line now says what the page says: Claude Code pauses it when it sits idle for about an hour, or within minutes while the laptop is low on memory, and a pin in `claude agents` (select it, Ctrl+T) only makes it the last one paused. It no longer says a pin keeps it running.

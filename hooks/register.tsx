@@ -80,7 +80,7 @@ const DEFAULT_URL = "https://devcorner.devcorner.workers.dev";
  * so devcorner shows which windows run a plugin behind the one
  * on disk, and a reload's new copy confirms the version it loaded.
  */
-export const PLUGIN_VERSION = "0.91.4";
+export const PLUGIN_VERSION = "0.91.9";
 
 /** How often an idle conversation asks devcorner while its session waits on its person. */
 export const WAITING_MS = 15_000;
@@ -1830,7 +1830,7 @@ export type Held =
   | { kind: "chat"; chat: string }
   | { kind: "launch"; launch: string }
   | { kind: "reload" }
-  | { kind: "stop"; chat: string }
+  | { kind: "stop"; chat: string; to: string | null }
   | { kind: "not-live"; session: string }
   | { kind: "empty" }
   | { kind: "failed" }
@@ -1867,9 +1867,15 @@ export function readHeld(text: string): Held {
     // says the ask, which `reloadWhenIdle` takes.
     if (typeof o.reload === "string") return { kind: "reload" };
     // devcorner's page moves the window chat this window mirrors to
-    // devcorner and its person stopped this window first: the
-    // chat alone, which `stopForMove` acts on.
-    if (typeof o.stop === "string") return { kind: "stop", chat: o.stop };
+    // devcorner, or to a window on another machine (`to`, its name), and its
+    // person stopped this window first: what `stopForMove` acts on. A
+    // devcorner that names no machine moved it to devcorner.
+    if (typeof o.stop === "string")
+      return {
+        kind: "stop",
+        chat: o.stop,
+        to: typeof o.to === "string" ? o.to : null,
+      };
     return { kind: "empty" };
   } catch {
     return { kind: "failed" };
@@ -5067,7 +5073,8 @@ async function actOn($: Engine, held: Held): Promise<void> {
   } else if (held.kind === "stop") {
     stopForMove(
       $,
-      `${held.chat} moved to devcorner, so this window no longer mirrors it.`,
+      `${held.chat} moved to ${held.to === null ? "devcorner" : `a window on ${held.to}`}, so this window no longer mirrors it.`,
+      held.to,
     );
   }
 }
@@ -7814,7 +7821,7 @@ async function postMirror(
         // Its person moved this chat to devcorner and told the window to stop
         // first: this session ends. Every other refusal only stops
         // the mirror.
-        if (body.code === "laptop-stopped") stopForMove($, why);
+        if (body.code === "laptop-stopped") stopForMove($, why, undefined);
         else {
           stopMirror($, why);
           // A chat this window no longer holds is not rejoined after a restart.
@@ -8211,14 +8218,20 @@ function stopMirror($: Engine, why: string | null): void {
 }
 
 /**
- * devcorner's page moves the window chat this window mirrors to devcorner
- * and its person stops this window, so nothing is answered twice:
- * the chat is mirrored no more, the turn the window runs is aborted, and its
- * own Claude Code session ends. A window the ask reaches on its held request
- * comes here, and so does one that hears it at a post instead, refused
- * `laptop-stopped`.
+ * devcorner's page moves the window chat this window mirrors to devcorner,
+ * or to a window on another machine, and its person stops this window, so
+ * nothing is answered twice: the chat is mirrored no more, the turn the
+ * window runs is aborted, and its own Claude Code session ends. A window the
+ * ask reaches on its held request comes here, naming where the chat went
+ * (`to`: a machine's name, null for devcorner), and so does one that hears
+ * it at a post instead, refused `laptop-stopped`, whose refusal's own words
+ * (`why`) say where (`to` undefined).
  */
-function stopForMove($: Engine, why: string | null): void {
+function stopForMove(
+  $: Engine,
+  why: string | null,
+  to: string | null | undefined,
+): void {
   if (stoppingForMove) return;
   stoppingForMove = true;
   const running = mirror?.turn ?? null;
@@ -8230,7 +8243,13 @@ function stopForMove($: Engine, why: string | null): void {
     .catch(() => undefined);
   if (running !== null)
     void $.turn.abort({ turnId: running }).catch(() => undefined);
-  $.ui.toast("dc: this chat is devcorner's now, so this window's session ends");
+  $.ui.toast(
+    to === undefined
+      ? "dc: this chat moved elsewhere, so this window's session ends"
+      : to === null
+        ? "dc: this chat is devcorner's now, so this window's session ends"
+        : `dc: this chat moved to ${to}, so this window's session ends`,
+  );
   endSession($);
 }
 
@@ -9847,16 +9866,31 @@ const PAGE_BUILTINS: ReadonlySet<string> = new Set([
   "effort",
   "reload-plugins",
   "restart",
+  "plugin",
+]);
+
+/**
+ * The only words the page runs a built-in of `PAGE_BUILTINS` with, where its
+ * other forms open a panel in the window that waits for keys: `/plugin
+ * marketplace update <name>` (or Claude Code's short `market`) refreshes that
+ * marketplace, updates the plugins installed from it and closes its panel
+ * with what it did, where every other `/plugin` form waits in the panel.
+ * src/hub/laptop-commands.ts holds the same (`PageBuiltin.form`), which
+ * test/laptop-chats.test.ts keeps equal to this.
+ */
+const PAGE_FORMS: ReadonlyMap<string, RegExp> = new Map([
+  ["plugin", /^market(?:place)?\s+update\s+[a-z0-9][\w.-]*$/i],
 ]);
 
 /**
  * The command the window runs for one from the page, by the commands it
  * lists (null when they could not be read), under the name it lists it by;
- * or why it does not: one it does not have, or a built-in not in
- * `PAGE_BUILTINS`.
+ * or why it does not: one it does not have, a built-in not in
+ * `PAGE_BUILTINS`, or one of those in a form `PAGE_FORMS` does not take.
  */
 export function pageCommandIn(
   name: string,
+  args: string,
   listed: readonly CommandInfo[] | null,
 ): { name: string } | { refused: string } {
   if (listed === null)
@@ -9868,8 +9902,49 @@ export function pageCommandIn(
     return {
       refused: `/${name} is one of Claude Code's own commands, which a window chat's page does not run: run it in the window itself`,
     };
+  const form =
+    info.source === "builtin" ? PAGE_FORMS.get(info.name) : undefined;
+  if (form !== undefined && !form.test(args.trim()))
+    return {
+      refused: `the page runs /${name} only as /${name} marketplace update <name>: its other forms open Claude Code's panel in the window, which waits for someone at the laptop`,
+    };
   return { name: info.name };
 }
+
+/**
+ * Why the window does not run the page's `/plugin marketplace update
+ * <name>`, or null when it does: Claude Code leaves its panel open on an
+ * error for a marketplace it does not have, so the name is first found among
+ * the window's own, as `claude plugin marketplace list --json` lists them.
+ */
+async function marketplaceRefused(
+  $: Engine,
+  args: string,
+): Promise<string | null> {
+  const name = args.trim().split(/\s+/).at(-1) ?? "";
+  try {
+    const ran = await $.process.run(
+      ["claude", "plugin", "marketplace", "list", "--json"],
+      { timeoutMs: MARKETPLACES_READ_MS },
+    );
+    if (ran.exitCode !== 0)
+      return `its marketplaces could not be read (claude plugin marketplace list ended ${ran.exitCode})`;
+    const listed: unknown = JSON.parse(ran.stdout);
+    const names = Array.isArray(listed)
+      ? listed.flatMap((one) => {
+          const said = (one as { name?: unknown } | null)?.name;
+          return typeof said === "string" ? [said] : [];
+        })
+      : [];
+    if (names.includes(name)) return null;
+    return `no marketplace named ${name} in this window's Claude Code, which has ${names.length === 0 ? "none" : names.join(", ")}`;
+  } catch (error) {
+    return `its marketplaces could not be read (${errorText(error)})`;
+  }
+}
+
+/** How long reading the window's marketplaces may take: `claude` starts and reads its settings. */
+const MARKETPLACES_READ_MS = 15_000;
 
 /** The effort levels `/effort` takes by name, as a model call's `effort` says them. */
 const EFFORT_LEVELS: ReadonlySet<string> = new Set([
@@ -10163,7 +10238,9 @@ function reloadNow($: Engine, asked: string): void {
 
 /**
  * Runs a slash command from the page with `$.command.run`, as the person
- * would type it, when the window runs it (`pageCommandIn`); held meanwhile
+ * would type it, when the window runs it (`pageCommandIn`, and for
+ * `/plugin marketplace update <name>` a marketplace it has,
+ * `marketplaceRefused`); held meanwhile
  * (`commandFromPage`), so no other call takes the page's words. A skill, a
  * plugin's command or an MCP prompt submits its prompt before the run
  * resolves and begins a turn after (Claude Code 2.1.325), which takes the
@@ -10193,11 +10270,21 @@ async function runInWindow(
   try {
     const found = pageCommandIn(
       command.name,
+      command.args,
       await $.command.list().catch(() => null),
     );
     if ("refused" in found)
       return {
         text: `Not run in the window: ${found.refused}.`,
+        outcome: "failed",
+      };
+    const noMarketplace =
+      found.name === "plugin"
+        ? await marketplaceRefused($, command.args)
+        : null;
+    if (noMarketplace !== null)
+      return {
+        text: `Not run in the window: ${noMarketplace}.`,
         outcome: "failed",
       };
     running.name = found.name;
@@ -10504,14 +10591,12 @@ async function mirrorOpened(
 /**
  * Said in a background session's first line as it begins or takes up its
  * window chat (`mirrorOpened`), as devcorner's page says it on a launch's
- * card and the chat's panel (`PAUSE_LINE` in `chat-parts.ts`): Claude Code
- * pauses a background session left idle for about an hour, or within minutes
- * while the laptop is low on memory, devcorner brings it back when its person
- * comes to the chat, and a pin in agent view makes it the last to be paused,
- * not immune.
+ * card and the chat's panel: Claude Code pauses a background session left
+ * idle, devcorner brings it back when its person comes to the chat, and a pin
+ * in agent view keeps it from being paused for idling.
  */
 export const PAUSE_LINE =
-  "Claude Code pauses this background session when it sits idle for about an hour, or within minutes while the laptop is low on memory; devcorner brings it back when you open or write to its chat, through another Claude Code window or the launcher on this machine. To make it the last one paused, pin it: in claude agents, select it and press Ctrl+T.";
+  "Claude Code pauses this background session when it sits idle; devcorner brings it back when you open or write to its chat, through another Claude Code window or the launcher on this machine. To keep it running, pin it: in claude agents, select it and press Ctrl+T.";
 
 // Laptop launches: devcorner's page asks to start a window chat on this
 // machine, or to move a chat here, so the person can begin or carry on a
@@ -10547,8 +10632,21 @@ const MAX_FOLDERS = 50;
 /** The variables a window gives a child it starts that would make the child think it runs inside that window. */
 const NESTED_VARIABLES = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"];
 
-/** The command that starts a background session: run with no shell, the window's own session variables cleared. */
-export function launchArgv(name: string, prompt: string): string[] {
+/**
+ * The command that starts a background session: run with no shell, the
+ * window's own session variables cleared. It names the model and effort
+ * devcorner gave a chat's launch (`runFlags`; none for the launcher), so
+ * the options Claude Code saves for the session carry both and a later
+ * `claude respawn` brings it back on them.
+ */
+export function launchArgv(
+  name: string,
+  prompt: string,
+  runsOn: { model: string | null; effort: string | null } = {
+    model: null,
+    effort: null,
+  },
+): string[] {
   return [
     "env",
     ...NESTED_VARIABLES.flatMap((one) => ["-u", one]),
@@ -10556,6 +10654,7 @@ export function launchArgv(name: string, prompt: string): string[] {
     "--bg",
     "-n",
     name,
+    ...runFlags(runsOn),
     prompt,
   ];
 }
@@ -10593,6 +10692,233 @@ export function respawnOutcome(
         : said.slice(0, 400),
     bg: null,
   };
+}
+
+/**
+ * A revive as devcorner's `LaunchTake` answered it: the session's short id
+ * (`respawn`) and its id whole (`session`), the model and effort its chat
+ * last ran on (which a window of its own comes back on, and which a
+ * background session's saved options are held to, `savedOptionsSay`),
+ * whether its window ran in a terminal of its own (`own`), which comes back
+ * as a background session, the folder it ran in, and whether its own window
+ * asked it (`restart`).
+ */
+export interface Revival {
+  respawn: string;
+  session: string | null;
+  model: string | null;
+  effort: string | null;
+  /** The family alias that names `model` now, as devcorner says it (`opus`); null for none. */
+  alias: string | null;
+  own: boolean;
+  folder: string | null;
+  restart: boolean;
+}
+
+/** A word devcorner's answer gives, trimmed; null for none. */
+const wordOf = (value: unknown): string | null =>
+  typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+
+/** The revive a `LaunchTake` answered; null for a launch that is no revive. */
+export function revivalOf(body: Record<string, unknown>): Revival | null {
+  const respawn = wordOf(body.respawn);
+  if (respawn === null) return null;
+  return {
+    respawn,
+    session: wordOf(body.session),
+    model: wordOf(body.model),
+    effort: wordOf(body.effort),
+    alias: wordOf(body.alias),
+    own: body.own === true,
+    folder: wordOf(body.folder),
+    restart: body.restart === true,
+  };
+}
+
+/** The efforts `claude --effort` takes. */
+const RUN_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+/** A model `claude --model` takes as one word: an alias or an id, a variant (`[1m]`) included, never a flag. */
+const RUN_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]{0,119}$/;
+
+/** A Claude Code session id whole, as `claude --resume` takes it. */
+const SESSION_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The model and effort a background session's saved options name, the ones
+ * `claude respawn` restarts it with (`respawnFlags` in Claude Code's
+ * `jobs/<short id>/state.json`, a list of words or one line), each null
+ * when they name none; null when the state cannot be read as such.
+ */
+export function savedRunsOn(
+  state: string,
+): { model: string | null; effort: string | null } | null {
+  let read: unknown;
+  try {
+    read = JSON.parse(state);
+  } catch {
+    return null;
+  }
+  const flags = (read as { respawnFlags?: unknown } | null)?.respawnFlags;
+  const words = Array.isArray(flags)
+    ? flags.filter((one): one is string => typeof one === "string")
+    : typeof flags === "string"
+      ? flags.split(/\s+/).filter((one) => one !== "")
+      : null;
+  if (words === null) return null;
+  const flag = (name: string): string | null => {
+    for (const [i, word] of words.entries()) {
+      if (word === `--${name}`) return words[i + 1] ?? null;
+      if (word.startsWith(`--${name}=`)) return word.slice(name.length + 3);
+    }
+    return null;
+  };
+  return { model: flag("model"), effort: flag("effort") };
+}
+
+/**
+ * Whether a background session's saved model (`saved`, as `--model` was
+ * given: an alias such as `opus` or an id) is the model its chat last ran on
+ * (`chat`, the id the window said, such as `claude-opus-5-5`): the same id,
+ * or the family alias devcorner says names that id now (`alias`, `opus` for
+ * `claude-opus-5-5`; null when none does, as for an older model of a family,
+ * which `claude respawn` on the alias would not bring back).
+ */
+export function sameModel(
+  saved: string,
+  chat: string,
+  alias: string | null,
+): boolean {
+  const word = (model: string) => model.trim().toLowerCase();
+  return (
+    word(saved) === word(chat) ||
+    (alias !== null && word(saved) === word(alias))
+  );
+}
+
+/**
+ * `--model` and `--effort` for the model and effort devcorner gave, each
+ * left out when it gave none or one `claude` would not take as one word.
+ */
+function runFlags(runsOn: {
+  model: string | null;
+  effort: string | null;
+}): string[] {
+  return [
+    ...(runsOn.model !== null && RUN_MODEL.test(runsOn.model)
+      ? ["--model", runsOn.model]
+      : []),
+    ...(runsOn.effort !== null && RUN_EFFORTS.has(runsOn.effort)
+      ? ["--effort", runsOn.effort]
+      : []),
+  ];
+}
+
+/**
+ * The command that brings a revive's session back as itself. A background
+ * session comes back only on its own saved options, by `claude respawn
+ * <short id>` with no flag: Claude Code 2.1.332 keeps those options, and
+ * `claude --bg --resume <id>` with any flag starts a copy under a new id
+ * ("keeps its own saved options, so the flags you passed started a copy").
+ * A chat whose window ran in a terminal of its own has no saved options and
+ * no `claude respawn`: it comes back by `claude --bg --resume <id>` with the
+ * model and effort its chat last ran on (`runFlags`), a copy said as one
+ * (`resumeOutcome`); null when it names no session id whole. Run with no
+ * shell, the window's own session variables cleared.
+ */
+export function reviveArgv(revival: Revival): string[] | null {
+  if (!revival.own) return respawnArgv(revival.respawn);
+  if (revival.session === null || !SESSION_UUID.test(revival.session))
+    return null;
+  return [
+    "env",
+    ...NESTED_VARIABLES.flatMap((one) => ["-u", one]),
+    "claude",
+    "--bg",
+    "--resume",
+    revival.session,
+    ...runFlags(revival),
+  ];
+}
+
+/**
+ * What a background session brought back by `claude respawn` came back on,
+ * said plainly when its saved options (`saved`, `savedRunsOn`) name another
+ * model or effort than its chat last ran on: its model by another id than
+ * the chat's and not by the alias that names it now (`sameModel`), or no
+ * effort or another while the chat named one. Null when they agree, when
+ * devcorner knows neither, or when the options could not be read.
+ */
+export function savedOptionsSay(
+  revival: Revival,
+  saved: { model: string | null; effort: string | null } | null,
+): string | null {
+  if (saved === null) return null;
+  const model =
+    revival.model !== null &&
+    (saved.model === null ||
+      !sameModel(saved.model, revival.model, revival.alias));
+  const effort = revival.effort !== null && saved.effort !== revival.effort;
+  if (!model && !effort) return null;
+  const was = [
+    saved.model ?? "Claude Code's default model",
+    saved.effort === null
+      ? "Claude Code's default effort"
+      : `${saved.effort} effort`,
+  ].join(", ");
+  const chat = [
+    revival.model,
+    revival.effort === null ? null : `${revival.effort} effort`,
+  ]
+    .filter((one) => one !== null)
+    .join(", ");
+  return `It came back on the options it was started with (${was}); its chat last ran on ${chat}. /model and /effort in the chat switch it.`;
+}
+
+/**
+ * Reads how `claude --bg --resume <id>` went: exit 0 brought back the
+ * session `id` (the one whose id begins with what it printed, or itself
+ * when it printed none); a copy under another id was started instead, said
+ * as failed with how to stop it; anything else failed, in its own words.
+ */
+export function resumeOutcome(
+  ran: { exitCode: number; stdout: string; stderr: string },
+  id: string,
+): LaunchOutcome {
+  const started = launchOutcome(ran);
+  if (started.problem !== null) return started;
+  const short = id.slice(0, 8).toLowerCase();
+  const printed = started.bg?.toLowerCase() ?? short;
+  if (id.toLowerCase().startsWith(printed) || printed.startsWith(short))
+    return { problem: null, words: null, bg: short };
+  return {
+    problem: "failed",
+    words: `Claude Code started a copy of the session (${printed}) rather than the session itself. claude stop ${printed} stops the copy.`,
+    bg: null,
+  };
+}
+
+/** The folder Claude Code keeps its own state in on this machine: CLAUDE_CONFIG_DIR, else ~/.claude; undefined with no home. */
+async function claudeDir($: Engine): Promise<string | undefined> {
+  const set = await $.env.get("CLAUDE_CONFIG_DIR");
+  if (set) return set;
+  const home = await $.env.get("HOME");
+  return home ? `${home}/.claude` : undefined;
+}
+
+/** The options background session `short` was saved with (`savedRunsOn`); null when they cannot be read. */
+async function savedOptionsOf(
+  $: Engine,
+  short: string,
+): Promise<{ model: string | null; effort: string | null } | null> {
+  if (!SESSION_ID.test(short)) return null;
+  const dir = await claudeDir($).catch(() => undefined);
+  if (dir === undefined) return null;
+  const state = await $.fs
+    .read(`${dir}/jobs/${short}/state.json`)
+    .catch(() => null);
+  return state === null ? null : savedRunsOn(state);
 }
 
 /** One session as `claude agents --json` lists it, its fields as it prints them, each read with a check. */
@@ -10757,7 +11083,8 @@ const MAX_LAUNCHING = 20;
 /**
  * Takes a launch devcorner's held request told of, and starts it: the first
  * window of the machine to take it runs `claude --bg` in the repo's folder
- * (the one devcorner knows, else this machine's record), and every outcome is
+ * (the one devcorner knows, else this machine's record), on the model and
+ * effort devcorner gave for the chat (`launchArgv`), and every outcome is
  * said to devcorner, which the page shows with its fix. A launch another
  * window took is left to it, quietly.
  */
@@ -10773,16 +11100,21 @@ async function takeLaunch($: Engine, launch: string): Promise<void> {
     { command: "a window chat's launch", nothing: "nothing was started" },
   );
   if (typeof taken === "string" || taken.status !== 200) return;
-  const body = (taken.body ?? {}) as {
+  const body = (taken.body ?? {}) as Record<string, unknown> & {
     repo?: unknown;
     folder?: unknown;
     name?: unknown;
     prompt?: unknown;
-    respawn?: unknown;
-    restart?: unknown;
   };
-  if (typeof body.respawn === "string" && body.respawn !== "") {
-    await reviveLaunch($, launch, body.respawn, body.restart === true);
+  const revival = revivalOf(body);
+  if (revival !== null) {
+    const revived = reviveLaunch($, launch, revival);
+    const rest = launchesAfter(body.batch);
+    // A Revive all's lead: the rest of its machine's chats come back after
+    // it, a few at a time, which takes minutes, so the held request this
+    // frame came on is not kept waiting for them.
+    if (rest.length === 0) await revived;
+    else void reviveInTurn($, revived, rest);
     return;
   }
   // A launch's prompt joins its chat: one with none (a revive a devcorner
@@ -10811,10 +11143,16 @@ async function takeLaunch($: Engine, launch: string): Promise<void> {
     };
   } else {
     const ran = await $.process
-      .run(launchArgv(body.name, body.prompt), {
-        cwd: folder,
-        timeoutMs: LAUNCH_RUN_MS,
-      })
+      .run(
+        launchArgv(body.name, body.prompt, {
+          model: wordOf(body.model),
+          effort: wordOf(body.effort),
+        }),
+        {
+          cwd: folder,
+          timeoutMs: LAUNCH_RUN_MS,
+        },
+      )
       .catch((error: unknown) => ({
         exitCode: -1,
         stdout: "",
@@ -10841,18 +11179,112 @@ async function takeLaunch($: Engine, launch: string): Promise<void> {
   );
 }
 
-/** The status `claude agents --json` gives a session whose process ended, as 2.1.325 and 2.1.326 listed a parked one. */
-const ENDED_STATUS = "done";
+/** How many sessions of a Revive all this window brings back at once (devcorner's `REVIVE_AT_ONCE`): the laptop runs short of memory. */
+const REVIVE_AT_ONCE = 2;
+
+/** How long a round of a Revive all's sessions settles before the next starts. */
+const REVIVE_SETTLE_MS = 10_000;
 
 /**
- * What `claude agents --json --all` says of session `id` (the one whose id
- * begins with it): its process, by its pid, when it names one, as it does
- * for an interactive window; `runs` when it names a status of a live
- * session and no pid, as 2.1.327 lists a background session that runs
- * (`busy`, `idle`); `parked` when it names neither, as 2.1.327 lists a
- * parked one (no status, `state` "blocked", which a running one keeps too),
- * or only `done`, or when it lists no such session, which `claude respawn`
- * then says in its own words.
+ * The latest a round of a Revive all starts after the one before began:
+ * devcorner takes a chat of round `r` until `r` of its rounds (45 s each,
+ * `REVIVE_ROUND_MS` there) and 20 s (`LAUNCH_TAKE_MS`) after the ask, and
+ * this window took the lead within those 20 s, so a round begun no later
+ * than this is always in time, however long the round before takes.
+ */
+const REVIVE_ROUND_MS = 40_000;
+
+/** The launches a Revive all's lead names after it (`LaunchTaken.batch`), as their numbers, in their order; none for any other launch. */
+export function launchesAfter(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (one): one is number =>
+        typeof one === "number" && Number.isSafeInteger(one) && one > 0,
+    )
+    .map(String);
+}
+
+/**
+ * The rounds a Revive all's chats come back in on this machine, the lead's
+ * round first: `REVIVE_AT_ONCE` a round, the lead among the first.
+ */
+export function reviveRounds(rest: readonly string[]): string[][] {
+  const rounds: string[][] = [rest.slice(0, REVIVE_AT_ONCE - 1)];
+  for (let i = REVIVE_AT_ONCE - 1; i < rest.length; i += REVIVE_AT_ONCE)
+    rounds.push(rest.slice(i, i + REVIVE_AT_ONCE));
+  return rounds;
+}
+
+/**
+ * Brings back the rest of a Revive all's chats on this machine after its
+ * lead (`revived`, under way), in rounds (`reviveRounds`): each starts once
+ * the round before ended and settled `REVIVE_SETTLE_MS`, and at the latest
+ * `REVIVE_ROUND_MS` after it began, so a slow round never makes the next
+ * miss devcorner's time for it. Each chat is taken by this window
+ * (`takeLaunch`) and revived as one Revive is, its outcome said to
+ * devcorner, whose page shows each chat's progress; one devcorner no longer
+ * offers (cancelled, or over) is refused its take and left. A chat that
+ * fails ends nothing of the others.
+ */
+async function reviveInTurn(
+  $: Engine,
+  revived: Promise<void>,
+  rest: readonly string[],
+): Promise<void> {
+  const wait = (ms: number) =>
+    new Promise<void>((done) => {
+      $.clock.after(Math.max(0, ms), done);
+    });
+  const settled = (all: Promise<void>[]) =>
+    Promise.allSettled(all).then((results) => {
+      for (const result of results)
+        if (result.status === "rejected")
+          $.ui.toast(
+            `dc: a chat of devcorner's Revive all did not come back here: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+          );
+    });
+  $.ui.toast(
+    `dc: bringing back ${rest.length + 1} chats for devcorner's page, ${REVIVE_AT_ONCE} at a time`,
+  );
+  let began = await $.clock.now();
+  let previous = settled([
+    revived,
+    ...reviveRounds(rest)[0]!.map((one) => takeLaunch($, one)),
+  ]);
+  for (const round of reviveRounds(rest).slice(1)) {
+    const latest = began + REVIVE_ROUND_MS;
+    await Promise.race([
+      previous.then(() => wait(REVIVE_SETTLE_MS)),
+      $.clock.now().then((now) => wait(latest - now)),
+    ]);
+    began = await $.clock.now();
+    previous = settled(round.map((one) => takeLaunch($, one)));
+  }
+  await previous;
+}
+
+/**
+ * The statuses `claude agents --json` gives a session a restart cuts nothing
+ * of: `idle` at its prompt, as 2.1.332 lists a live background session
+ * devcorner stopped hearing, and `done`, as 2.1.325 and 2.1.326 listed a
+ * parked one. Every other is a turn: `busy`, `waiting` while the turn waits
+ * on its person (a permission prompt), and any status a later Claude Code
+ * adds, which restarts nothing until it is known.
+ */
+const QUIET_STATUSES = new Set(["idle", "done"]);
+
+/**
+ * Whether `claude agents --json --all` lists session `id` (the one whose id
+ * begins with it) in a turn: `parked` when it is a background session with
+ * no status or a quiet one (`QUIET_STATUSES`), whatever its process, as one
+ * paused (no status, its `state` "working" or "blocked", which a running one
+ * has too) or idle at its prompt, or when it is not listed, which `claude
+ * respawn` then says in its own words; else its process, by its pid, for
+ * `kill -0` to judge, as 2.1.332 names one for every session whose process
+ * runs, or `runs` with no pid, as 2.1.327 listed a background session in a
+ * turn. An interactive window is its person's, idle or not, so only its
+ * process ending frees it.
  */
 export function listedLife(
   agents: ListedAgent[],
@@ -10861,19 +11293,23 @@ export function listedLife(
   const found = agents.find(
     (one) => typeof one.sessionId === "string" && one.sessionId.startsWith(id),
   );
-  if (typeof found?.pid === "number") return { pid: found.pid };
-  return typeof found?.status === "string" && found.status !== ENDED_STATUS
-    ? "runs"
-    : "parked";
+  if (
+    found === undefined ||
+    (found.kind !== "interactive" &&
+      (typeof found.status !== "string" || QUIET_STATUSES.has(found.status)))
+  )
+    return "parked";
+  return typeof found.pid === "number" ? { pid: found.pid } : "runs";
 }
 
 /**
- * Whether background session `id` is parked here, so a revive may restart
- * it: `parked` when `claude agents --json --all` lists no live session of
- * it (`listedLife`); `runs` when it does, or its process is alive, as when
- * devcorner stopped hearing it for another reason (a long command in its
- * turn, its held request failing), which a restart would cut; `unknown`
- * when either could not be read, which restarts nothing either.
+ * Whether background session `id` may be restarted now: `runs` when `claude
+ * agents --json --all` lists it in a turn or in an interactive window
+ * (`listedLife`) and its process, when it names one, is alive, as in a long
+ * command devcorner stopped hearing it in, which a restart would cut;
+ * `parked` for every other, alive and idle included, since devcorner asks a
+ * revive only of a session it no longer hears; `unknown` when either could
+ * not be read, which restarts nothing.
  */
 async function parkedHere(
   $: Engine,
@@ -10899,53 +11335,33 @@ async function agentsHere($: Engine): Promise<ListedAgent[] | null> {
     : agentsListed(listed.stdout);
 }
 
-/** The status `claude agents --json` gives a background session in a turn, as 2.1.327 lists one. */
-const BUSY_STATUS = "busy";
-
-/**
- * Whether background session `id` (the one whose id begins with it) is in a
- * turn now, as `claude agents --json --all` lists it: a restart its own
- * window asked waits for a quiet moment, so one in a turn is left as it is.
- */
-function listedBusy(agents: ListedAgent[], id: string): boolean {
-  return (
-    agents.find(
-      (one) =>
-        typeof one.sessionId === "string" && one.sessionId.startsWith(id),
-    )?.status === BUSY_STATUS
-  );
-}
-
 /** A Claude Code session id as devcorner names one to revive: hex digits alone, never a word `claude respawn` would read as a flag. */
 const SESSION_ID = /^[0-9a-f]{6,40}$/i;
 
 /**
- * A revive this window took: `claude respawn <id>` restarts the chat's
- * parked background session, which rejoins its chat by itself, and how it
- * went is said to devcorner, as a launch's is. A session whose process
- * still runs is left as it is, said as `running`, whose fix on devcorner's
- * page is `claude attach <id>`; one whose state could not be read is left
- * too, said as `failed`. A `restart`, which the session's own window asked
- * at a quiet moment, restarts it while it runs, unless it is in a turn by
- * now, said as `running` too.
+ * A revive this window took: the chat's background session, paused or
+ * gone quiet, comes back as itself on its own saved options (`reviveArgv`:
+ * `claude respawn <id>`), and rejoins its chat by itself; how it went is
+ * said to devcorner, as a launch's is, with words when those options name
+ * another model or effort than its chat last ran on (`savedOptionsSay`). A
+ * chat whose window ran in a terminal of its own (`own`) comes back as a
+ * background session by `claude --bg --resume` on its chat's model and
+ * effort, which `claude attach <id>` opens. A session in a turn
+ * (`parkedHere`), or an own window's whose process still runs, is left as it
+ * is, said as `running`, whose fix on devcorner's page is `claude attach
+ * <id>`; one whose state could not be read is left too, said as `failed`. A
+ * `restart`, which the session's own window asked at a quiet moment, is
+ * judged the same way, its words asking for /restart again once it is
+ * quiet.
  */
 async function reviveLaunch(
   $: Engine,
   launch: string,
-  id: string,
-  restart: boolean,
+  revival: Revival,
 ): Promise<void> {
-  // A restart reads a session in no turn as `parked`: one it may restart.
-  const quiet = async (): Promise<"parked" | "runs" | "unknown"> => {
-    const agents = await agentsHere($);
-    if (agents === null) return "unknown";
-    return listedBusy(agents, id) ? "runs" : "parked";
-  };
-  const parked = !SESSION_ID.test(id)
-    ? null
-    : restart
-      ? await quiet()
-      : await parkedHere($, id);
+  const id = revival.respawn;
+  const restart = revival.restart;
+  const parked = SESSION_ID.test(id) ? await parkedHere($, id) : null;
   type Revived = Omit<LaunchOutcome, "problem"> & {
     problem: LaunchOutcome["problem"] | "running";
   };
@@ -10954,6 +11370,34 @@ async function reviveLaunch(
     words,
     bg: null,
   });
+  const kind = revival.own ? "Session" : "Background session";
+  const run = async (): Promise<Revived> => {
+    const argv = restart ? respawnArgv(id) : reviveArgv(revival);
+    if (argv === null)
+      return left(
+        "failed",
+        `devcorner named no whole session id for ${id}, which claude --resume needs: nothing was restarted.`,
+      );
+    const resumes = argv.includes("--resume");
+    // Read before the restart, which may write the session's state again.
+    const saved = resumes || restart ? null : await savedOptionsOf($, id);
+    const ran = await $.process
+      .run(argv, {
+        timeoutMs: LAUNCH_RUN_MS,
+        // Claude Code finds a conversation it resumes by its folder.
+        ...(resumes && revival.folder !== null ? { cwd: revival.folder } : {}),
+      })
+      .catch((error: unknown) => ({
+        exitCode: -1,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+      }));
+    if (resumes) return resumeOutcome(ran, revival.session ?? id);
+    const respawned = respawnOutcome(ran, id);
+    return respawned.problem === null
+      ? { ...respawned, words: savedOptionsSay(revival, saved) }
+      : respawned;
+  };
   const outcome: Revived =
     parked === null
       ? left(
@@ -10965,24 +11409,16 @@ async function reviveLaunch(
             "running",
             restart
               ? `Background session ${id} is in a turn now, so it was not restarted: send /restart again once it is quiet.`
-              : `Background session ${id} still runs on this machine, so it is not parked and was not restarted: claude attach ${id} opens it.`,
+              : revival.own
+                ? `Session ${id} still runs on this machine, in its own terminal window, so it was left as it is: switch to that window.`
+                : `Background session ${id} still runs on this machine, in a turn (a long command, or a question waiting for you), so it was not restarted: claude attach ${id} opens it.`,
           )
         : parked === "unknown"
           ? left(
               "failed",
-              `claude agents could not say whether background session ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
+              `claude agents could not say whether ${kind.toLowerCase()} ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
             )
-          : respawnOutcome(
-              await $.process
-                .run(respawnArgv(id), { timeoutMs: LAUNCH_RUN_MS })
-                .catch((error: unknown) => ({
-                  exitCode: -1,
-                  stdout: "",
-                  stderr:
-                    error instanceof Error ? error.message : String(error),
-                })),
-              id,
-            );
+          : await run();
   await postAsYou(
     $,
     {
@@ -10997,8 +11433,8 @@ async function reviveLaunch(
   );
   $.ui.toast(
     outcome.problem === null
-      ? `dc: revived background session ${id} for devcorner's page (claude attach ${id})`
-      : `dc: devcorner's page asked to revive background session ${id} here, and it did not restart: ${outcome.words ?? outcome.problem}`,
+      ? `dc: revived ${revival.own ? `session ${id} in the background` : `background session ${id}`} for devcorner's page (claude attach ${id})${outcome.words === null ? "" : `. ${outcome.words}`}`
+      : `dc: devcorner's page asked to revive ${kind.toLowerCase()} ${id} here, and it did not restart: ${outcome.words ?? outcome.problem}`,
   );
 }
 
@@ -11375,6 +11811,40 @@ async function rejoinMirror(
     $.clock.after(MIRROR_RETRY_MS, () => {
       void rejoinMirror($, life, kept, tries + 1).catch(() => {});
     });
+}
+
+/** How long a turn's beginning waits for its session to take its chat back (`rejoinForTurn`). */
+export const REJOIN_TURN_WAIT_MS = 3_000;
+/** The session start (`sessionLife`) whose turn last tried to take its chat back (`rejoinForTurn`). */
+let turnRejoinLife = -1;
+
+/**
+ * A turn begins in a session whose store names the chat it mirrored while
+ * this copy mirrors none: a background session devcorner restarted (`claude
+ * respawn`), whose start's rejoin is still on its way as the wake that
+ * brought it back begins its turn, or was dropped on the way. The chat is
+ * taken back first, one try waited on for at most `REJOIN_TURN_WAIT_MS`, so
+ * the turn is the chat's as it would have been awake, rather than running
+ * where the page never sees it. Once a session start: a chat its later
+ * turns are refused stays as that refusal left it. A session that mirrors
+ * no chat reads its store and goes on.
+ */
+async function rejoinForTurn($: Engine): Promise<void> {
+  if (turnRejoinLife === sessionLife) return;
+  turnRejoinLife = sessionLife;
+  const saved = await $.session
+    .id()
+    .then((id) => $.store.get(mirroredKey(id)))
+    .catch(() => null);
+  if (typeof saved !== "string") return;
+  await answerOf(
+    $,
+    rejoinMirror($, sessionLife, null, MIRROR_TRIES).then(
+      () => null,
+      () => null,
+    ),
+    REJOIN_TURN_WAIT_MS,
+  );
 }
 
 /**
@@ -12888,6 +13358,7 @@ export const register: Register = (on) => {
     // call's, and its run is a part of the turn under way.
     if (e.agentId !== undefined) return next(e);
     stopAsking();
+    if (mirror === null) await rejoinForTurn($);
     // A turn begins the holds again: its session may be tied to a live one,
     // and its start is a fresh attempt after a window chat's hold failed or
     // answered at once in a row. Only that backoff: a held request left to

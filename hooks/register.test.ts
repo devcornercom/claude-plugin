@@ -87,6 +87,14 @@ import {
   launcherListed,
   respawnArgv,
   respawnOutcome,
+  revivalOf,
+  reviveArgv,
+  sameModel,
+  resumeOutcome,
+  savedOptionsSay,
+  savedRunsOn,
+  launchesAfter,
+  reviveRounds,
   backgroundOf,
   agentsListed,
   listedLife,
@@ -11001,6 +11009,7 @@ describe("a window chat's mirror", () => {
         { name: "context", description: "", source: "builtin" },
         { name: "effort", description: "", source: "builtin" },
         { name: "simplify", description: "", source: "builtin" },
+        { name: "plugin", description: "", source: "builtin" },
         { name: "hello", description: "", source: "user" },
       ],
     }));
@@ -11095,6 +11104,96 @@ describe("a window chat's mirror", () => {
     expect(post("c1")).toMatchObject({ runsOn: { effort: "high" } });
     // Another command leaves it as it was.
     expect(post("c2")).toMatchObject({ runsOn: { effort: "high" } });
+  });
+
+  test("a marketplace's update from the page runs only for a marketplace the window has, and says what Claude Code answered", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen } = await mirrored($, on);
+    window.answers.plugin = {
+      text: "✓ Updated 1 marketplace, 1 plugin",
+    };
+    seen.claudeRun = {
+      exitCode: 0,
+      stdout: JSON.stringify([
+        { name: "claude-plugins-official", source: "github" },
+        { name: "devcorner", source: "github" },
+      ]),
+      stderr: "",
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        words: [
+          command("c1", "plugin", "marketplace update devcorner"),
+          command("c2", "plugin", "marketplace update nosuch"),
+          command("c3", "plugin", "install foo"),
+        ],
+      },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    // Only the named marketplace the window has runs; Claude Code would leave
+    // its panel open on an error for one it does not have.
+    expect(window.ran).toEqual([
+      { command: "plugin", args: "marketplace update devcorner" },
+    ]);
+    expect(
+      seen.runs
+        .filter((run) => run.argv[0] === "claude" && run.argv[1] === "plugin")
+        .map((run) => run.argv),
+    ).toEqual([
+      ["claude", "plugin", "marketplace", "list", "--json"],
+      ["claude", "plugin", "marketplace", "list", "--json"],
+    ]);
+    const post = (key: string) =>
+      parts(seen).find((p) => p.turn === `page-command-${key}`);
+    expect(post("c1")).toMatchObject({
+      begin: { text: "/plugin marketplace update devcorner", from: "page" },
+      end: { text: "✓ Updated 1 marketplace, 1 plugin", outcome: "done" },
+    });
+    expect(post("c2")).toMatchObject({
+      end: {
+        text: "Not run in the window: no marketplace named nosuch in this window's Claude Code, which has claude-plugins-official, devcorner.",
+        outcome: "failed",
+      },
+    });
+    expect(post("c3")).toMatchObject({
+      end: {
+        text: expect.stringMatching(
+          /^Not run in the window: the page runs \/plugin only as \/plugin marketplace update <name>/,
+        ),
+        outcome: "failed",
+      },
+    });
+  });
+
+  test("a marketplace's update from the page is not run when the window's marketplaces cannot be read", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen } = await mirrored($, on);
+    seen.claudeRun = { exitCode: 1, stdout: "", stderr: "unknown command" };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        words: [command("c1", "plugin", "market update devcorner")],
+      },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([]);
+    expect(parts(seen).find((p) => p.turn === "page-command-c1")).toMatchObject(
+      {
+        end: {
+          text: "Not run in the window: its marketplaces could not be read (claude plugin marketplace list ended 1).",
+          outcome: "failed",
+        },
+      },
+    );
   });
 
   test("a command the window does not run is said once on the page and dropped, and the words after it are not held", async ($, on) => {
@@ -11420,24 +11519,47 @@ describe("a window chat's mirror", () => {
       },
       { name: "mcp__github__review", description: "", source: "mcp" as const },
     ];
-    expect(pageCommandIn("compact", listed)).toEqual({ name: "compact" });
+    expect(pageCommandIn("compact", "", listed)).toEqual({ name: "compact" });
     // devcorner reads a name lower-cased; the window runs it as it lists it.
-    expect(pageCommandIn("deploy", listed)).toEqual({ name: "Deploy" });
-    expect(pageCommandIn("devcorner:how-we-work", listed)).toEqual({
+    expect(pageCommandIn("deploy", "now", listed)).toEqual({ name: "Deploy" });
+    expect(pageCommandIn("devcorner:how-we-work", "", listed)).toEqual({
       name: "devcorner:how-we-work",
     });
-    expect(pageCommandIn("mcp__github__review", listed)).toEqual({
+    expect(pageCommandIn("mcp__github__review", "", listed)).toEqual({
       name: "mcp__github__review",
     });
-    expect(pageCommandIn("status", listed)).toEqual({
+    expect(pageCommandIn("status", "", listed)).toEqual({
       refused: expect.stringMatching(/Claude Code's own commands/),
     });
-    expect(pageCommandIn("model", listed)).toEqual({
+    expect(pageCommandIn("model", "sonnet", listed)).toEqual({
       refused: "no command named /model in this window",
     });
-    expect(pageCommandIn("compact", null)).toEqual({
+    expect(pageCommandIn("compact", "", null)).toEqual({
       refused: "the window's commands could not be read",
     });
+    // /plugin only as a named marketplace's update, the one form that opens
+    // no panel waiting for keys.
+    const plugin = [
+      { name: "plugin", description: "", source: "builtin" as const },
+    ];
+    for (const args of [
+      "marketplace update devcorner",
+      "Market update claude-plugins-official",
+    ])
+      expect(pageCommandIn("plugin", args, plugin)).toEqual({ name: "plugin" });
+    for (const args of [
+      "",
+      "marketplace update",
+      "install foo@bar",
+      "update devcorner",
+      "marketplace remove devcorner",
+      "marketplace update a b",
+    ])
+      expect(pageCommandIn("plugin", args, plugin)).toEqual({
+        refused: expect.stringMatching(
+          /only as \/plugin marketplace update <name>/,
+        ),
+      });
     expect(
       commandRefused(
         new Error(
@@ -11585,10 +11707,16 @@ describe("a window chat's mirror", () => {
     expect(parts(seen)).toHaveLength(1);
   });
 
-  test("a stop from devcorner names the chat alone on its held request", () => {
+  test("a stop from devcorner names the chat on its held request, and the machine a move to another one went to", () => {
     expect(readHeld('{"stop":"me-k3"}')).toEqual({
       kind: "stop",
       chat: "me-k3",
+      to: null,
+    });
+    expect(readHeld('{"stop":"me-k3","to":"Studio"}')).toEqual({
+      kind: "stop",
+      chat: "me-k3",
+      to: "Studio",
     });
     expect(readHeld('{"stop":3}')).toEqual({ kind: "empty" });
   });
@@ -11621,9 +11749,10 @@ describe("a window chat's mirror", () => {
     expect(seen.aborted).toEqual(["t1"]);
     expect(stored.has("laptopChat:conversation-1")).toBe(false);
     expect(ran).toEqual(["exit"]);
+    // The refusal's own words say where it went; the plugin cannot tell.
     expect(seen.toasts).toEqual([
       expect.stringContaining("me-k3 was moved to devcorner"),
-      "dc: this chat is devcorner's now, so this window's session ends",
+      "dc: this chat moved elsewhere, so this window's session ends",
     ]);
     await $.turn.complete({ ...done("t1"), answer: "done" });
     await $.turn.start({ text: "more", turnId: "t2" });
@@ -11653,6 +11782,18 @@ describe("a window chat's mirror", () => {
     await $.turn.start({ text: "more", turnId: "t2" });
     await flush(clock);
     expect(parts(seen)).toHaveLength(0);
+  });
+
+  test("a stop frame of a move to another machine names that machine as it ends the session", async ($, on) => {
+    const ran = ending(on);
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    seen.held.pop()!(JSON.stringify({ stop: "me-k3", to: "Studio" }));
+    await flush(clock);
+    expect(ran).toEqual(["exit"]);
+    expect(seen.toasts).toEqual([
+      "dc: this window no longer mirrors its window chat. me-k3 moved to a window on Studio, so this window no longer mirrors it.",
+      "dc: this chat moved to Studio, so this window's session ends",
+    ]);
   });
 
   test("a session Claude Code will not exit is said, with what to type", async ($, on) => {
@@ -11831,6 +11972,41 @@ describe("a window chat's mirror", () => {
     await clock.advance(MIRROR_RETRY_MS);
     await flush(clock);
     expect(seen.chats.filter((c) => c.rejoin === true)).toHaveLength(4);
+  });
+
+  test("a turn that begins before its restart's rejoin is answered takes the chat back first, and is the chat's turn", async ($, on) => {
+    const { clock, seen } = world(on, {
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    // The start's rejoin is still on its way as a wake's turn begins.
+    seen.chatAnswers.push("held", OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    await $.turn.start({ text: "a wake", turnId: "t1" });
+    await flush(clock);
+    expect(seen.chats.filter((c) => c.rejoin === true)).toHaveLength(2);
+    expect(parts(seen).filter((c) => c.turn === "t1")).toHaveLength(1);
+    // The start's answer, once it comes, binds nothing more.
+    seen.heldChats.shift()!(OPENED);
+    await flush(clock);
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(
+      seen.chats.filter((c) => c.hook_event_name === "ChatOpen"),
+    ).toHaveLength(2);
+    // A later turn of the same start, its chat mirrored, asks no rejoin.
+    await $.turn.start({ text: "more", turnId: "t2" });
+    await flush(clock);
+    expect(seen.chats.filter((c) => c.rejoin === true)).toHaveLength(2);
+  });
+
+  test("a turn of a window that mirrors no chat asks no rejoin", async ($, on) => {
+    const { clock, seen } = world(on);
+    await $.session.start(START);
+    await flush(clock);
+    await $.turn.start({ text: "hello", turnId: "t1" });
+    await flush(clock);
+    expect(seen.chats).toEqual([]);
   });
 
   test("a rejoin taken while the window's helper runs stops it and holds with the chat at once, past a hold put off before the helper ran", async ($, on) => {
@@ -13838,7 +14014,7 @@ describe("a laptop launch: devcorner's page starts a session on this machine", (
     expect(readHeld('{"launch":7}')).toEqual({ kind: "empty" });
   });
 
-  test("claude --bg runs with no shell, the window's own session variables cleared", () => {
+  test("claude --bg runs with no shell, the window's own session variables cleared, on the model and effort devcorner gave", () => {
     expect(launchArgv("me-k3", "/dc continue me-k3 --launch 7")).toEqual([
       "env",
       "-u",
@@ -13851,6 +14027,30 @@ describe("a laptop launch: devcorner's page starts a session on this machine", (
       "me-k3",
       "/dc continue me-k3 --launch 7",
     ]);
+    // Named, so the options Claude Code saves for the session carry both.
+    expect(
+      launchArgv("me-k3", "/dc continue me-k3 --launch 7", {
+        model: "claude-opus-5-5",
+        effort: "high",
+      }).slice(5),
+    ).toEqual([
+      "claude",
+      "--bg",
+      "-n",
+      "me-k3",
+      "--model",
+      "claude-opus-5-5",
+      "--effort",
+      "high",
+      "/dc continue me-k3 --launch 7",
+    ]);
+    // A model or effort claude would not take as one word is left out.
+    expect(
+      launchArgv("me-k3", "/dc chat", {
+        model: "--dangerously",
+        effort: "huge",
+      }),
+    ).toEqual(launchArgv("me-k3", "/dc chat"));
   });
 
   test("its answer reads as started, untrusted or failed in its own words", () => {
@@ -13950,6 +14150,8 @@ describe("a laptop launch: devcorner's page starts a session on this machine", (
         folder: null,
         name: "me-k3",
         prompt: "/dc continue me-k3 --launch 7",
+        model: "claude-sonnet-5-5",
+        effort: "max",
       },
     });
     seen.held.at(-1)!(JSON.stringify({ launch: "7" }));
@@ -13967,7 +14169,10 @@ describe("a laptop launch: devcorner's page starts a session on this machine", (
     ]);
     const ran = seen.runs.find((r) => r.argv[0] === "env");
     expect(ran?.argv).toEqual(
-      launchArgv("me-k3", "/dc continue me-k3 --launch 7"),
+      launchArgv("me-k3", "/dc continue me-k3 --launch 7", {
+        model: "claude-sonnet-5-5",
+        effort: "max",
+      }),
     );
     expect(ran?.cwd).toBe("/work/shop");
     expect(seen.toasts.at(-1)).toMatch(/started me-k3 in the background/);
@@ -14122,6 +14327,15 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     status: "idle",
     name: "x",
   };
+  // `claude agents --json` on Claude Code 2.1.332, as its own listing builds
+  // it: a background session whose process runs carries that pid and its
+  // status, and `state` "working" even while it sits idle at its prompt.
+  const LIVE_IDLE = {
+    ...PARKED,
+    pid: 5151,
+    status: "idle",
+    state: "working",
+  };
 
   test("claude respawn runs with no shell and no flag, and reads as restarted or failed in its own words", () => {
     expect(respawnArgv("78b29eb4")).toEqual([
@@ -14219,18 +14433,29 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     expect(w.seen.toasts.at(-1)).toMatch(/revived background session 78b29eb4/);
   });
 
-  test("claude agents says whether a session runs, found by the id it begins with: by its status, else its process", () => {
+  test("claude agents says whether a session is in a turn, found by the id it begins with: by its status, then its process", () => {
     const life = (one: object) =>
       listedLife(agentsListed(JSON.stringify([INTERACTIVE, one]))!, "78b29eb4");
     // Parked: no status and no pid, its state "blocked".
     expect(life(PARKED)).toBe("parked");
-    // Restarted: a status, still no pid, and the same state.
+    // In a turn with no pid, as 2.1.327 listed one: nothing to ask further.
     expect(life(RESPAWNED)).toBe("runs");
-    expect(life({ ...RESPAWNED, status: "idle" })).toBe("runs");
+    expect(life({ ...RESPAWNED, status: "waiting" })).toBe("runs");
+    // Idle at its prompt: a restart cuts nothing, whatever its process.
+    expect(life({ ...RESPAWNED, status: "idle" })).toBe("parked");
+    expect(life(LIVE_IDLE)).toBe("parked");
     // As 2.1.325 and 2.1.326 listed one parked or stopped.
     expect(life({ ...PARKED, status: "done" })).toBe("parked");
-    // A pid is for kill -0 to judge.
-    expect(life({ ...RESPAWNED, pid: 4242 })).toEqual({ pid: 4242 });
+    // In a turn with a pid: kill -0 judges whether that process lives.
+    expect(life({ ...LIVE_IDLE, status: "busy" })).toEqual({ pid: 5151 });
+    // A status Claude Code adds later is taken for a turn until it is known.
+    expect(life({ ...LIVE_IDLE, status: "compacting" })).toEqual({
+      pid: 5151,
+    });
+    // The session open in an interactive window, idle or not: its process.
+    expect(
+      life({ ...INTERACTIVE, sessionId: PARKED.sessionId, pid: 6161 }),
+    ).toEqual({ pid: 6161 });
     // Not listed: claude respawn says why in its own words.
     expect(life({ ...PARKED, sessionId: "85f0618c-0000" })).toBe("parked");
     expect(agentsListed("not json")).toBeNull();
@@ -14239,7 +14464,7 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     ]);
   });
 
-  test("a session whose process still runs is not restarted, and that is said back", async ($, on) => {
+  test("a session in a turn is not restarted, and that is said back", async ($, on) => {
     const w = world(on, { hold: true });
     w.seen.answer = {
       ...base,
@@ -14267,7 +14492,7 @@ describe("a revive: devcorner's page brings a chat's parked background session b
         respawn: "78b29eb4",
       },
     };
-    // Running again after a respawn: a status, and no pid to ask about.
+    // In a turn after a respawn: a status, and no pid to ask about.
     w.seen.claudeRun = {
       exitCode: 0,
       stdout: JSON.stringify([INTERACTIVE, RESPAWNED]),
@@ -14280,14 +14505,16 @@ describe("a revive: devcorner's page brings a chat's parked background session b
       hook_event_name: "LaunchDone",
       launch: "12",
       problem: "running",
-      words: expect.stringMatching(/still runs on this machine/),
+      words: expect.stringMatching(
+        /still runs on this machine, in a turn .*claude attach 78b29eb4 opens it\.$/,
+      ),
     });
     expect(w.seen.runs.some((r) => r.argv.includes("respawn"))).toBe(false);
     expect(w.seen.runs.some((r) => r.argv[0] === "kill")).toBe(false);
-    // One listed with its process, which lives.
+    // One in a turn listed with its process, which lives.
     w.seen.claudeRun = {
       exitCode: 0,
-      stdout: JSON.stringify([{ ...RESPAWNED, pid: 4242 }]),
+      stdout: JSON.stringify([{ ...LIVE_IDLE, status: "waiting" }]),
       stderr: "",
     };
     w.seen.chatAnswers.push(revive);
@@ -14297,7 +14524,7 @@ describe("a revive: devcorner's page brings a chat's parked background session b
       hook_event_name: "LaunchDone",
       launch: "14",
       problem: "running",
-      words: expect.stringMatching(/still runs on this machine/),
+      words: expect.stringMatching(/still runs on this machine, in a turn/),
     });
     expect(w.seen.runs.some((r) => r.argv.includes("respawn"))).toBe(false);
     expect(w.seen.runs.some((r) => r.argv[0] === "kill")).toBe(true);
@@ -14323,6 +14550,63 @@ describe("a revive: devcorner's page brings a chat's parked background session b
       words: expect.stringMatching(/could not say whether/),
     });
     expect(w.seen.runs.some((r) => r.argv.includes("respawn"))).toBe(false);
+  });
+
+  test("a session idle at its prompt is revived, its process alive or not listed", async ($, on) => {
+    const w = world(on, { hold: true });
+    w.seen.answer = {
+      ...base,
+      session: null,
+      conversation: {
+        id: "dc-h2",
+        wakeMessages: 0,
+        wakeMessageId: null,
+        wakes: [],
+        pending: 0,
+      },
+    };
+    await $.session.start(START);
+    await flush(w.clock);
+    await w.clock.advance(IDLE_MS);
+    await flush(w.clock);
+    const revive = {
+      status: 200,
+      body: {
+        ok: true,
+        repo: "acme/shop",
+        folder: null,
+        name: "78b29eb4",
+        prompt: "",
+        respawn: "78b29eb4",
+      },
+    };
+    const revived = async (listed: object, launch: string) => {
+      w.seen.claudeRun = {
+        exitCode: 0,
+        stdout: JSON.stringify([INTERACTIVE, listed]),
+        stderr: "",
+      };
+      const before = w.seen.runs.length;
+      w.seen.chatAnswers.push(revive);
+      w.seen.held.at(-1)!(JSON.stringify({ launch }));
+      await flush(w.clock);
+      expect(w.seen.chats.at(-1)).toMatchObject({
+        hook_event_name: "LaunchDone",
+        launch,
+        problem: null,
+        bg: "78b29eb4",
+      });
+      const ran = w.seen.runs.slice(before);
+      expect(ran.filter((r) => r.argv[0] === "env").map((r) => r.argv)).toEqual(
+        [respawnArgv("78b29eb4")],
+      );
+      expect(ran.some((r) => r.argv[0] === "kill")).toBe(false);
+    };
+    // Alive and idle, as 2.1.332 lists one whose held request devcorner no
+    // longer hears: its pid lives, and it is restarted all the same.
+    await revived(LIVE_IDLE, "31");
+    // Idle with no pid, as 2.1.327 listed one, a paused one keeping it too.
+    await revived({ ...RESPAWNED, status: "idle" }, "32");
   });
 
   test("a restart its own window asked restarts the running session while it is quiet, and leaves it in a turn", async ($, on) => {
@@ -14388,6 +14672,340 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     expect(
       w.seen.runs.filter((r) => r.argv[0] === "env").map((r) => r.argv),
     ).toEqual([respawnArgv("78b29eb4")]);
+  });
+
+  const SESSION = "78b29eb4-58ce-4faf-b0a0-da28905cfc7b";
+  const RESUMED = [
+    "env",
+    "-u",
+    "CLAUDECODE",
+    "-u",
+    "CLAUDE_CODE_SESSION_ID",
+    "claude",
+    "--bg",
+    "--resume",
+    SESSION,
+  ];
+
+  test("a background revive is always claude respawn, never a flag; a window of its own is resumed on its chat's model and effort", () => {
+    const revival = revivalOf({
+      respawn: "78b29eb4",
+      session: SESSION,
+      model: "claude-sonnet-5-5",
+      effort: "max",
+      folder: "/work/shop",
+    })!;
+    expect(revival).toEqual({
+      respawn: "78b29eb4",
+      session: SESSION,
+      model: "claude-sonnet-5-5",
+      effort: "max",
+      alias: null,
+      own: false,
+      folder: "/work/shop",
+      restart: false,
+    });
+    expect(revivalOf({ name: "x", prompt: "/dc chat" })).toBeNull();
+    // Claude Code 2.1.332 starts a copy when --bg --resume of a stopped
+    // background session passes any flag: it comes back on its saved options.
+    expect(reviveArgv(revival)).toEqual(respawnArgv("78b29eb4"));
+    // A window of its own has no saved options: resumed on the chat's.
+    expect(reviveArgv({ ...revival, own: true })).toEqual([
+      ...RESUMED,
+      "--model",
+      "claude-sonnet-5-5",
+      "--effort",
+      "max",
+    ]);
+    expect(
+      reviveArgv({ ...revival, own: true, model: null, effort: null }),
+    ).toEqual(RESUMED);
+    expect(reviveArgv({ ...revival, own: true, session: null })).toBeNull();
+    // A model or effort claude would not take as one word is left out.
+    expect(
+      reviveArgv({
+        ...revival,
+        own: true,
+        model: "--dangerously",
+        effort: "huge",
+      }),
+    ).toEqual(RESUMED);
+  });
+
+  test("a respawned session's saved options are said plainly when they name another model or effort than its chat", () => {
+    const revival = revivalOf({
+      respawn: "78b29eb4",
+      session: SESSION,
+      model: "claude-sonnet-5-5",
+      effort: "max",
+      alias: "sonnet",
+    })!;
+    // The same, a model saved by the alias that names it now among them.
+    expect(
+      savedOptionsSay(revival, { model: "sonnet", effort: "max" }),
+    ).toBeNull();
+    expect(
+      savedOptionsSay(revival, { model: "claude-sonnet-5-5", effort: "max" }),
+    ).toBeNull();
+    // Another model, or no effort while the chat named one.
+    expect(savedOptionsSay(revival, { model: "opus", effort: "max" })).toBe(
+      "It came back on the options it was started with (opus, max effort); its chat last ran on claude-sonnet-5-5, max effort. /model and /effort in the chat switch it.",
+    );
+    expect(savedOptionsSay(revival, { model: "sonnet", effort: null })).toMatch(
+      /^It came back on the options it was started with \(sonnet, Claude Code's default effort\)/,
+    );
+    // Options it could not read, or a chat whose window never said: nothing.
+    expect(savedOptionsSay(revival, null)).toBeNull();
+    expect(
+      savedOptionsSay(
+        { ...revival, model: null, effort: null },
+        { model: "opus", effort: null },
+      ),
+    ).toBeNull();
+  });
+
+  test("a saved model is the chat's when it is the same id, or the alias devcorner says names it now", () => {
+    expect(sameModel("claude-opus-5-5", "claude-opus-5-5", "opus")).toBe(true);
+    expect(sameModel("opus", "claude-opus-5-5", "opus")).toBe(true);
+    expect(sameModel("Sonnet[1m]", "claude-sonnet-5-5[1m]", "sonnet[1m]")).toBe(
+      true,
+    );
+    expect(sameModel("sonnet", "claude-sonnet-5-5[1m]", "sonnet[1m]")).toBe(
+      false,
+    );
+    expect(sameModel("opus", "claude-sonnet-5-5", "sonnet")).toBe(false);
+    // An older model of a family: its alias names another now.
+    expect(sameModel("opus", "claude-opus-4-8", null)).toBe(false);
+    // devcorner names the alias with the chat's model.
+    const revival = revivalOf({
+      respawn: "78b29eb4",
+      session: SESSION,
+      model: "claude-sonnet-5-5",
+      effort: "max",
+      alias: "sonnet",
+    })!;
+    expect(revival.alias).toBe("sonnet");
+  });
+
+  test("the saved options are read as a list of words or one line", () => {
+    expect(
+      savedRunsOn(JSON.stringify({ respawnFlags: ["--model", "opus"] })),
+    ).toEqual({ model: "opus", effort: null });
+    expect(
+      savedRunsOn(
+        JSON.stringify({ respawnFlags: "--effort=high --model sonnet[1m]" }),
+      ),
+    ).toEqual({ model: "sonnet[1m]", effort: "high" });
+    expect(savedRunsOn(JSON.stringify({ cwd: "/work" }))).toBeNull();
+    expect(savedRunsOn("not json")).toBeNull();
+  });
+
+  test("a resume reads as the session itself, or as a copy said with how to stop it", () => {
+    expect(
+      resumeOutcome(
+        {
+          exitCode: 0,
+          stdout: "backgrounded · 78b29eb4 · Fix the cart",
+          stderr: "",
+        },
+        SESSION,
+      ),
+    ).toEqual({ problem: null, words: null, bg: "78b29eb4" });
+    expect(
+      resumeOutcome({ exitCode: 0, stdout: "", stderr: "" }, SESSION),
+    ).toEqual({ problem: null, words: null, bg: "78b29eb4" });
+    expect(
+      resumeOutcome(
+        { exitCode: 0, stdout: "backgrounded · 1f2e3d4c · copy", stderr: "" },
+        SESSION,
+      ),
+    ).toEqual({
+      problem: "failed",
+      words: expect.stringMatching(/claude stop 1f2e3d4c/),
+      bg: null,
+    });
+  });
+
+  test("a Revive all's chats come back two at a time, the lead's round first", () => {
+    expect(launchesAfter([32, 33, "x", -1, 34])).toEqual(["32", "33", "34"]);
+    expect(launchesAfter(undefined)).toEqual([]);
+    expect(reviveRounds(["32", "33", "34", "35"])).toEqual([
+      ["32"],
+      ["33", "34"],
+      ["35"],
+    ]);
+  });
+
+  test("a revive whose saved options name another model respawns all the same and says so", async ($, on) => {
+    const w = world(on, {
+      hold: true,
+      home: "/home/ann",
+      files: [
+        [
+          "/home/ann/.claude/jobs/78b29eb4/state.json",
+          JSON.stringify({ respawnFlags: ["--model", "opus"] }),
+        ],
+      ],
+    });
+    w.seen.answer = {
+      ...base,
+      session: null,
+      conversation: {
+        id: "dc-h2",
+        wakeMessages: 0,
+        wakeMessageId: null,
+        wakes: [],
+        pending: 0,
+      },
+    };
+    await $.session.start(START);
+    await flush(w.clock);
+    await w.clock.advance(IDLE_MS);
+    await flush(w.clock);
+    w.seen.claudeRun = {
+      exitCode: 0,
+      stdout: JSON.stringify([INTERACTIVE, PARKED]),
+      stderr: "",
+    };
+    w.seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        repo: "acme/shop",
+        folder: "/work/shop",
+        name: "78b29eb4",
+        prompt: "",
+        respawn: "78b29eb4",
+        session: SESSION,
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        own: false,
+        batch: [],
+      },
+    });
+    w.seen.held.at(-1)!(JSON.stringify({ launch: "15" }));
+    await flush(w.clock);
+    const ran = w.seen.runs.filter((r) => r.argv[0] === "env");
+    expect(ran.map((r) => r.argv)).toEqual([respawnArgv("78b29eb4")]);
+    expect(w.seen.chats.at(-1)).toMatchObject({
+      hook_event_name: "LaunchDone",
+      launch: "15",
+      problem: null,
+      bg: "78b29eb4",
+      words:
+        "It came back on the options it was started with (opus, Claude Code's default effort); its chat last ran on claude-sonnet-5-5, high effort. /model and /effort in the chat switch it.",
+    });
+    expect(w.seen.toasts.at(-1)).toMatch(
+      /revived background session 78b29eb4 .*It came back on the options it was started with/,
+    );
+  });
+
+  test("a Revive all's lead takes the rest of its machine's chats itself, two at a time, settling between rounds", async ($, on) => {
+    const w = world(on, { hold: true });
+    w.seen.answer = {
+      ...base,
+      session: null,
+      conversation: {
+        id: "dc-h2",
+        wakeMessages: 0,
+        wakeMessageId: null,
+        wakes: [],
+        pending: 0,
+      },
+    };
+    await $.session.start(START);
+    await flush(w.clock);
+    await w.clock.advance(IDLE_MS);
+    await flush(w.clock);
+    w.seen.claudeRun = {
+      exitCode: 0,
+      stdout: JSON.stringify([INTERACTIVE, PARKED]),
+      stderr: "",
+    };
+    const revive = {
+      ok: true,
+      repo: "acme/shop",
+      folder: null,
+      name: "78b29eb4",
+      prompt: "",
+      respawn: "78b29eb4",
+    };
+    w.seen.chatAnswers.push({
+      status: 200,
+      body: { ...revive, batch: [32, 33, 34] },
+    });
+    // Each member's take, and every outcome posted, answers a plain revive.
+    w.seen.chatAnswer = { status: 200, body: { ...revive, batch: [] } };
+    w.seen.held.at(-1)!(JSON.stringify({ launch: "31" }));
+    await flush(w.clock);
+    const taken = () =>
+      w.seen.chats
+        .filter((c) => c.hook_event_name === "LaunchTake")
+        .map((c) => c.launch);
+    // The lead and the first after it.
+    expect(taken()).toEqual(["31", "32"]);
+    await w.clock.advance(10_000);
+    await flush(w.clock);
+    expect(taken()).toEqual(["31", "32", "33", "34"]);
+    expect(
+      w.seen.chats
+        .filter((c) => c.hook_event_name === "LaunchDone")
+        .map((c) => c.launch)
+        .sort(),
+    ).toEqual(["31", "32", "33", "34"]);
+  });
+
+  test("a slow round of a Revive all never holds the next past devcorner's time for it", async ($, on) => {
+    const w = world(on, { hold: true });
+    w.seen.answer = {
+      ...base,
+      session: null,
+      conversation: {
+        id: "dc-h2",
+        wakeMessages: 0,
+        wakeMessageId: null,
+        wakes: [],
+        pending: 0,
+      },
+    };
+    await $.session.start(START);
+    await flush(w.clock);
+    await w.clock.advance(IDLE_MS);
+    await flush(w.clock);
+    w.seen.claudeRun = {
+      exitCode: 0,
+      stdout: JSON.stringify([INTERACTIVE, PARKED]),
+      stderr: "",
+    };
+    const revive = {
+      ok: true,
+      repo: "acme/shop",
+      folder: null,
+      name: "78b29eb4",
+      prompt: "",
+      respawn: "78b29eb4",
+    };
+    w.seen.chatAnswers.push(
+      { status: 200, body: { ...revive, batch: [42, 43, 44] } },
+      // The first chat after the lead: its take is never answered.
+      "held",
+    );
+    w.seen.chatAnswer = { status: 200, body: { ...revive, batch: [] } };
+    w.seen.held.at(-1)!(JSON.stringify({ launch: "41" }));
+    await flush(w.clock);
+    const taken = () =>
+      w.seen.chats
+        .filter((c) => c.hook_event_name === "LaunchTake")
+        .map((c) => c.launch);
+    expect(taken()).toEqual(["41", "42"]);
+    // The round is still under way after its settle: the next waits.
+    await w.clock.advance(30_000);
+    await flush(w.clock);
+    expect(taken()).toEqual(["41", "42"]);
+    // 40 s after the round began, the next starts anyway.
+    await w.clock.advance(10_000);
+    await flush(w.clock);
+    expect(taken()).toEqual(["41", "42", "43", "44"]);
   });
 
   test("/dc chat says whether its window is a background session, and offers /rename by the chat's id", async ($, on) => {
