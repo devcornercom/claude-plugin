@@ -539,6 +539,12 @@ declare module "claude-code" {
        * took it or was refused with a code, and once another chat opened.
        */
       rejoining: string | null;
+      /**
+       * The tool a subagent asks to use while its ask waits for devcorner's
+       * page because nobody can see this window, which the row says in place
+       * of devcorner's line; null while no ask waits so.
+       */
+      unseenAsk: string | null;
     };
   }
 }

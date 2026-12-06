@@ -2,6 +2,28 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.92.0 — 2026-12-04
+
+- A window chat's page runs shell lines in its window. A message that begins with `!`, which devcorner hands the window marked as your own line (never an agent's message, a `tell`, or words a chat moved in from elsewhere), runs alone in the window's own shell (`$SHELL`) in its folder, once the window is idle, with nothing on its input and for at most 2 minutes: it is never typed in for the model. The line and what it printed (its errors folded in, its start and end kept when it is long) come back to the chat as a turn of their own, with its exit status when it was not 0; the window says so on a toast as it starts one. A turn you begin in the window meanwhile goes first, and the line's turn follows it. A line runs once: one whose chat was turned off as it ended keeps its output until the chat is on in a window again, which posts it then, and a window reloaded or restarted never runs again a line it ran before.
+- A line devcorner refused as the window took it, because shell lines were turned off for the machine while it waited, runs nothing: the window says why on a toast, and the chat keeps the line with why it was not run.
+- `/dc shell on`, `/dc shell off` and `/dc shell status` turn this machine's shell lines from its window chat pages on or off at the laptop, or say which, as the page's own Turn on and Turn off do.
+
+## 0.91.13 — 2026-12-04
+
+- A call to devcorner's `artifact` tool from a window is filled with that window's session, as calls to its other tools that take one are, so a picture an agent takes of a page counts toward its own session's run, as a rendered web read does.
+
+## 0.91.12 — 2026-12-03
+
+- The `/devcorner:how-we-work` skill says a run's model and effort go by the work it does, such as a build, a fix or a re-review, and that a dispatch takes "review" for a review or a re-review and "work", the default, for any other run, rather than calling each a kind, which sessions passed as a dispatch's kind and had refused.
+
+## 0.91.11 — 2026-12-02
+
+- A subagent's permission ask in a window chat's window nobody can see can be answered from devcorner's page. A window nobody can see is a terminal that says it is not focused, or a `screen` or `tmux` session with no client attached (`screen -ls $STY` says `(Detached)`, or tmux's `#{session_attached}` is 0). There the ask waits for the page's Allow or Deny, as a background session's does, and a line above the prompt says to answer it on the page or click the window. Claude Code draws a subagent's dialog only once the plugin's hook returns (still so on 2.1.333), so the moment the window gains focus, or a client attaches (looked at every 2.5 seconds while such an ask waits, a local command with no devcorner call), the ask goes back to the window, whose dialog shows at once, and the page's card turns to the window's alone. A terminal that says nothing of its focus outside a multiplexer, background sessions and the main loop's asks are as before. This is a patch on 0.91.9 and stays below 0.92.0, the first version whose windows run shell lines.
+
+## 0.91.10 — 2026-12-02
+
+- Nothing changes for anyone running the plugin: what it shows, says and sends devcorner is the same, word for word. Its wake, hand-over and toast words, the line above the prompt, what `/dc` and its subcommands say, and the body of every event it sends devcorner now come from modules shared with devcorner's plugins for other agent tools, so those tools say and send the same. This is a patch on 0.91.9 and stays below 0.92.0, the first version whose windows run shell lines.
+
 ## 0.91.9 — 2026-11-29
 
 - A window chat started or continued from devcorner's page starts on the model and effort devcorner knows for it (`claude --bg -n <name> --model <model> --effort <effort>`), so the options Claude Code saves for the session carry both, and a later revive brings it back on them.

@@ -10,27 +10,100 @@ import type {
   TurnStepChunk,
 } from "claude-code";
 
-import type {
-  LaptopLine,
-  SignIn,
-  Status,
-  StatusConversation,
-  StatusInFlight,
-  StatusLight,
-  StatusOvernight,
-  StatusPaste,
-  StatusOther,
-  StatusSession,
-  StatusWindow,
-  StatusWait,
-  StatusWake,
-} from "../types";
+import type { SignIn, Status, StatusLight, StatusPaste } from "../types";
 import { DEVCORNER_TOOL, SESSION_TOOL } from "./session-tools";
 import {
   PAGE_FILE_SCRIPT,
   PAGE_FILE_SECONDS,
   pageFileProblem,
 } from "./page-file";
+import {
+  dcText,
+  mutedText,
+  nowText,
+  nudgePrompt,
+  SHELL_USAGE,
+  sessionsText,
+  shellArg,
+  shellText,
+  waitsText,
+  widest,
+} from "./dc-text";
+import type { TurnBy } from "./events";
+import {
+  askEvent,
+  capacityEvent,
+  chatCloseEvent,
+  chatContinueEvent,
+  chatFileEvent,
+  chatOpenEvent,
+  chatPartsEvent,
+  chatRejoinEvent,
+  chatRestartEvent,
+  childBeginEvent,
+  childEndEvent,
+  childResumeEvent,
+  launchDoneEvent,
+  launchTakeEvent,
+  machineEvent,
+  memoryEvent,
+  muteEvent,
+  nameEvent,
+  pasteEvent,
+  pastesEvent,
+  recallEvent,
+  recalledEvent,
+  sendEvent,
+  shellEvent,
+  signOutEvent,
+  statusEvent,
+  subagentTokenEvent,
+  turnEvent,
+  waitEvent,
+  whoEvent,
+} from "./events";
+import { MESSAGE, PASTE_ID } from "./ids";
+import type { LinkEnv } from "./row";
+import {
+  hyperlinksIn,
+  nudgeSegments,
+  rowSegments,
+  unseenAskSegments,
+} from "./row";
+import { SHELL_LINE_MS, shellArgv, shellEnd, shellLine } from "./shell";
+import type { Segment } from "./text";
+import { agoText, cutAtWord, oneLine, sizeText } from "./text";
+import type { WokenStatus } from "./wakes";
+import {
+  IDLE_MS,
+  WAITING_MS,
+  handOverLine,
+  handOverToast,
+  isHandOver,
+  nextStep,
+  noticeToast,
+  wakePrompt,
+  wakeToast,
+  withCursor,
+  wokenOf,
+} from "./wakes";
+import type { Held, StateEnv } from "./wire";
+import {
+  DOWN_MS,
+  UPDATING_GRACE_MS,
+  UPDATING_LINE,
+  backoff,
+  folderOf,
+  isStatus,
+  isStatusLight,
+  markerFile,
+  markerText,
+  readHeld,
+  remoteOf,
+  stateDir,
+  updatingFor,
+  withLight,
+} from "./wire";
 
 const status = atom({ plugin: "devcorner", key: "status" } as const, null);
 const dismissed = atom({ plugin: "devcorner", key: "dismissed" } as const, []);
@@ -50,6 +123,10 @@ const windowKey = atom(
 );
 const rejoining = atom(
   { plugin: "devcorner", key: "rejoining" } as const,
+  null,
+);
+const unseenAsk = atom(
+  { plugin: "devcorner", key: "unseenAsk" } as const,
   null,
 );
 
@@ -80,15 +157,7 @@ const DEFAULT_URL = "https://devcorner.devcorner.workers.dev";
  * so devcorner shows which windows run a plugin behind the one
  * on disk, and a reload's new copy confirms the version it loaded.
  */
-export const PLUGIN_VERSION = "0.91.9";
-
-/** How often an idle conversation asks devcorner while its session waits on its person. */
-export const WAITING_MS = 15_000;
-/** And while it waits on nobody: its person may still write to it. */
-export const IDLE_MS = 60_000;
-/** After a failed ask: a minute, as the hook script waits, doubling up to ten. */
-export const DOWN_MS = 60_000;
-export const MAX_DOWN_MS = 10 * 60_000;
+export const PLUGIN_VERSION = "0.92.0";
 /** After a held request fails, the poll has the conversation to itself this long. */
 export const WAIT_RETRY_MS = 5 * 60_000;
 /**
@@ -112,436 +181,6 @@ export const QUICK_MAX = 3;
  */
 export const WAKE_SETTLE_MS = 2 * 60_000;
 
-/** What a run ended as, or that it waits for room, in the words a wake says it: "run dc-r3 finished". */
-const RUN_NEWS: Record<string, string> = {
-  done: "finished",
-  partial: "finished as partial",
-  abandoned: "finished as abandoned",
-  expired: "expired",
-  lost: "ended without finishing",
-  cancelled: "was cancelled",
-  // Not an end: an OA's run that waits for room on its accounts (dc-t254).
-  held: "waits for room",
-  // Not an end: a run dispatched to the session, the person's own request
-  // (dc-t576).
-  dispatch: "was dispatched here",
-};
-
-/**
- * A devcorner id in any form devcorner gives one: in a key (ra-r3, me-t5,
- * ra-t5-q2, ra-t5@rangojs), or as an older devcorner wrote it (dc-r3,
- * dc-q3@acme).
- */
-const ID =
-  /^[a-z][a-z0-9]{0,9}-[a-z]\d{1,9}(?:-[a-z]\d{1,9})?(?:@[a-z0-9-]{1,40})?$/;
-
-/** A conversation's id, in a key (me-h3) or as an older devcorner wrote it (dc-h3). */
-const CONVERSATION = /^(?:me|dc)-h\d{1,12}$/;
-
-/** A message's id, in any form (`ID`): me-m9, ra-m9, dc-m9@acme. */
-const MESSAGE = /^[a-z][a-z0-9]{0,9}-m\d{1,12}(?:@[a-z0-9-]{1,40})?$/i;
-
-/**
- * A paste's id: always the person's own store's, in its key (me-p4) or as an
- * older devcorner wrote it (dc-p4).
- */
-const PASTE_ID = /^(?:me|dc)-p\d{1,12}$/i;
-
-/**
- * What a wake names an item by: a pull request as #210, a devcorner id as it
- * is (ra-r3, ra-t3-q2, me-t5). Null for anything of another shape, so nothing but
- * an id or a number reaches a wake's words.
- */
-function itemName(item: string | null): string | null {
-  if (item === null) return null;
-  const pull = /^[\w.-]{1,100}\/[\w.-]{1,100}#(\d{1,9})$/.exec(item);
-  if (pull) return `#${pull[1]}`;
-  return ID.test(item) ? item : null;
-}
-
-/** A plain branch name, as devcorner gives one (`refName`), else null. */
-const branchName = (name: string | null) =>
-  name !== null && /^[\w.][\w./-]{0,199}$/.test(name) ? name : null;
-
-/** A GitHub login, as GitHub allows one, else null. */
-const loginName = (name: string | null) =>
-  name !== null && /^[A-Za-z\d](?:[A-Za-z\d]|-(?=[A-Za-z\d])){0,38}$/.test(name)
-    ? name
-    : null;
-
-/**
- * What one message that wakes the session is, in a few words (dc-t204):
- * "GitHub — #210 conflicts with main", "run dc-r312 finished", "your answer
- * to dc-q110". Built from devcorner's `wakes` alone, its kinds and ids, never
- * from a message's text, so the words may stand in the wake's prompt. Only a
- * message the person wrote says "your": to them on the toast, and "your
- * user's" to the agent in the prompt. Null for what this version cannot name.
- */
-export function wakeWords(
-  w: StatusWake,
-  reader: "person" | "agent",
-): string | null {
-  const item = itemName(w.item);
-  const your = reader === "person" ? "your" : "your user's";
-  const you = reader === "person" ? "you" : "your user";
-  if (w.from === "run") {
-    const news = RUN_NEWS[w.what];
-    return item && news ? `run ${item} ${news}` : null;
-  }
-  if (w.from === "github") {
-    if (w.what !== "conflict" || !item) return null;
-    return `GitHub — ${item} conflicts with ${branchName(w.detail) ?? "its base branch"}`;
-  }
-  // Another of the person's sessions on their word (dc-t312), named by the
-  // conversation it was sent from.
-  if (w.from === "relay") {
-    const from = item && CONVERSATION.test(item) ? item : null;
-    if (reader === "person") {
-      return `${from ?? "another conversation"} sent this on your word`;
-    }
-    return `a message ${from ? `${from} sent` : "sent"} on your user's word`;
-  }
-  // Another of the person's sessions answering what woke it (dc-t585): on
-  // nobody's word, so it never says "your". An answer to the person's own
-  // ask (dc-t611) says whose ask it answers.
-  if (w.from === "reply") {
-    const from = item && CONVERSATION.test(item) ? item : null;
-    return w.what === "answer"
-      ? `${from ?? "another conversation"} answered ${your} ask`
-      : `${from ?? "another conversation"} replied`;
-  }
-  // Another of the person's sessions on its own, not on their word: named
-  // by the conversation it was sent from, as a reply is.
-  if (w.from === "agent") {
-    const from = item && CONVERSATION.test(item) ? item : null;
-    return reader === "person"
-      ? `${from ?? "another conversation"} sent this`
-      : `a message ${from ? `${from} sent` : "sent"} on its own, not on ${your} word`;
-  }
-  // A project chat of the person's, its coordinator on its own: named by
-  // the chat's conversation, never on the person's word.
-  if (w.from === "chat") {
-    const from = item && CONVERSATION.test(item) ? item : null;
-    return reader === "person"
-      ? `${from ?? "a project chat"} (chat) sent this`
-      : `a message ${from ? `${from}, a project chat,` : "a project chat"} sent on its own, not on ${your} word`;
-  }
-  // An OA the session gave, with news it must act on: asking its person a
-  // question (dc-t576), named by the question; its mind's stop, its end or a
-  // checkpoint that waits on the person's go (dc-t536), named by the OA.
-  if (w.from === "oa") {
-    if (!item) return null;
-    switch (w.what) {
-      case "asked":
-        return `an OA asks ${you} ${item}`;
-      case "mind-stopped":
-        return `${item}'s mind stopped`;
-      case "ended":
-        return `${item} ended`;
-      case "checkpoint":
-        return `${item} waits on ${your} go`;
-      default:
-        return null;
-    }
-  }
-  if (w.from !== "person" && w.from !== "member") return null;
-  const own = w.from === "person";
-  if (w.what === "github-comment") {
-    if (!item) return null;
-    if (own) return `GitHub — ${your} comment on ${item}`;
-    const login = loginName(w.detail);
-    return `GitHub — ${login ? `@${login}` : "a comment"} on ${item}`;
-  }
-  if (own && w.what === "message") return `${your} message`;
-  if (own && w.what === "answer") return `${your} answer`;
-  if (!item) return null;
-  switch (w.what) {
-    case "comment":
-      return own ? `${your} comment on ${item}` : null;
-    case "decided":
-      return `${own ? your : "an"} answer to ${item}`;
-    case "changed":
-      return `${own ? your : "a"} changed answer to ${item}`;
-    case "reopened":
-      return own ? `${you} reopened ${item}` : `${item} reopened`;
-    case "post":
-      return `${own ? your : "a"} post on ${item}`;
-    default:
-      return null;
-  }
-}
-
-/**
- * What a wake is for: the live session the conversation works as, or the
- * conversation itself when it works as none (dc-t312), whose own mail wakes
- * it as a session's does.
- */
-type Woken = StatusSession | StatusConversation;
-
-/**
- * What a read says of the session a conversation works as: a full Status, or
- * the light one a read on a timer takes.
- */
-type WokenStatus = {
-  session: StatusSession | null;
-  conversation?: StatusConversation | null;
-};
-
-/** What a wake goes by: the session, else the conversation with no session; null with neither. */
-export function wokenOf(s: WokenStatus): Woken | null {
-  return s.session ?? s.conversation ?? null;
-}
-
-/** Whether a wake is for a conversation with no session (dc-h3), not a session. */
-const isConversation = (w: Woken) => CONVERSATION.test(w.id);
-
-/** How many stores' cursors are kept: the person's own, and the workspaces' a session may be kept in. */
-const CURSORS_KEPT = 8;
-
-/**
- * The held request's cursors with `id` woken for (dc-t312): the newest id of
- * each store, by the label it is written with (dc-m9@acme is acme's, dc-m9
- * the person's own), since each store numbers its own messages and the held
- * request holds on two. Only message ids are kept.
- */
-export function withCursor(kept: readonly string[], id: string): string[] {
-  if (!MESSAGE.test(id)) return [...kept];
-  // The store an id is of: what is left of it without its number, its key
-  // and any @slug (me, ra, ra@rangojs; dc and dc@acme as an older devcorner
-  // wrote them).
-  const store = (c: string) => c.toLowerCase().replace(/-m\d+/, "");
-  const others = kept.filter((c) => !MESSAGE.test(c) || store(c) !== store(id));
-  return [...others, id].slice(-CURSORS_KEPT);
-}
-
-/** How many messages wake the session: at least the one a wake is for. */
-const wakeCount = (session: Woken) => Math.max(1, session.wakeMessages ?? 1);
-
-/**
- * What came, for a wake (dc-t204): "GitHub — #210 conflicts with main", or
- * "run dc-r3 finished; your answer to dc-q4; and 1 more" for several. Null
- * from an older devcorner, or when this version can name none of them.
- */
-export function wakeLine(
-  session: Woken,
-  reader: "person" | "agent",
-): string | null {
-  const words = (session.wakes ?? [])
-    .map((w) => wakeWords(w, reader))
-    .filter((w) => w !== null);
-  if (words.length === 0) return null;
-  const more = wakeCount(session) - words.length;
-  return `${words.join("; ")}${more > 0 ? `; and ${more} more` : ""}`;
-}
-
-/** The toast a wake shows its person: "dc: run dc-r3 finished", "dc: 2 messages: …". */
-export function wakeToast(session: Woken): string {
-  const count = wakeCount(session);
-  const line = wakeLine(session, "person");
-  const many = `${count} messages`;
-  if (line === null) {
-    return `dc: ${count === 1 ? "a message" : many} woke ${session.id}`;
-  }
-  return `dc: ${count === 1 ? line : `${many}: ${line}`}`;
-}
-
-/**
- * The prompt a wake submits, naming what came (`wakeLine`). It never holds a
- * message's text: the hook on this prompt hands the messages over, fenced as
- * someone else's text, so no text from devcorner becomes a turn of its own.
- */
-export function wakePrompt(session: Woken): string {
-  const count = wakeCount(session);
-  const line = wakeLine(session, "agent");
-  const what = line === null ? "" : `: ${line}`;
-  // A conversation with no session is handed its mail by this prompt's hook,
-  // and starts a session before it replies (dc-t312).
-  const alone = isConversation(session);
-  const idle = alone
-    ? "this conversation, which works as no devcorner session,"
-    : "this session";
-  const missing = alone ? "call start, then check" : "call check";
-  return count === 1
-    ? `While ${idle} was idle, a devcorner message woke it${what}. It comes with this prompt as a devcorner message: read it and carry on from it, and if it ends with "…", read it whole with show(its id) first. If it is not there, ${missing}.`
-    : `While ${idle} was idle, ${count} devcorner messages woke it${what}. They come with this prompt as devcorner messages: read them and carry on from them, and if one ends with "…", read it whole with show(its id) first. If they are not there, ${missing}.`;
-}
-
-/**
- * The toast for mail the conversation is told of without a turn (dc-t312):
- * the held request's `notice`, which carries the message's id alone. The
- * next prompt's hook hands it over.
- */
-export function noticeToast(id: string): string {
-  const named = MESSAGE.test(id) ? ` (${id})` : "";
-  return `dc: a message waits for this conversation${named}; your next prompt hands it over`;
-}
-
-/**
- * A line of a hand-over of messages, as devcorner writes one for the hook
- * script (`formatDelivery` in src/hub/format.ts), that names the messages or
- * the work the person sent. A hand-over opens with one; two the script joins
- * (what an ask in the background kept, and the hook's own) have one each.
- */
-const HAND_OVER =
-  /^devcorner: (?:\d+ new messages? for |your user sent work to )/;
-
-/** How many messages a hand-over's line names. */
-const HANDED_COUNT = /^devcorner: (\d+) new messages? for /;
-
-/** A fence's head, on a line of its own, its attributes between. */
-const FENCE_HEAD = /^<devcorner-message (.*)>$/;
-
-/** How many characters of the first message's words a hand-over's toast shows. */
-export const HANDED_WORDS = 60;
-
-/** Whether a hook's text is devcorner's hand-over of messages. */
-export function isHandOver(text: string): boolean {
-  return HAND_OVER.test(text);
-}
-
-/** Attribute `name` of a fence's head, or "" when it has none. */
-const fenceAttr = (head: string, name: string) =>
-  new RegExp(` ${name}="([^"]*)"`).exec(` ${head}`)?.[1] ?? "";
-
-/**
- * What a hand-over says: its lines that name the messages and the work sent,
- * and each fence's kind, sender and first line of words. Only lines outside
- * the fences are read as devcorner's own: devcorner escapes a fence's tags in
- * a message's words, so none can open or close one, but a message may hold a
- * line that reads like a hand-over's.
- */
-function handOverParts(text: string): {
-  heads: string[];
-  fences: { kind: string; from: string; first: string }[];
-} {
-  const heads: string[] = [];
-  const fences: { kind: string; from: string; first: string }[] = [];
-  let open: { kind: string; from: string; first: string | null } | null = null;
-  for (const line of text.split("\n")) {
-    if (open !== null) {
-      if (line === "</devcorner-message>") {
-        fences.push({ ...open, first: open.first ?? "" });
-        open = null;
-      } else if (open.first === null) {
-        open.first = line;
-      }
-      continue;
-    }
-    const head = FENCE_HEAD.exec(line)?.[1];
-    if (head !== undefined) {
-      open = {
-        kind: fenceAttr(head, "kind"),
-        from: fenceAttr(head, "from"),
-        first: null,
-      };
-    } else if (HAND_OVER.test(line)) {
-      heads.push(line);
-    }
-  }
-  return { heads, fences };
-}
-
-/**
- * The toast for a hand-over of messages: how many, from whom and the first
- * words of the first, on one line, as `dc: question from dc-s3: eu or us?` or
- * `dc: 3 messages from dc-s3, your user +1: Rebase on main first.` The person
- * sees this and never the text, which goes to the model whole. A sender is
- * named up to its first comma (`dc-s3, your child session` is dc-s3).
- */
-export function handOverToast(text: string): string {
-  const { heads, fences } = handOverParts(text);
-  // A dispatch's line gives no count: its fence counts it.
-  const count =
-    heads.reduce(
-      (n, line) => n + Number(HANDED_COUNT.exec(line)?.[1] ?? 0),
-      0,
-    ) + fences.filter((f) => f.kind === "dispatch").length;
-  const first = fences[0];
-  if (first === undefined) {
-    const line = (heads[0] ?? text.split("\n", 1)[0]!).replace(
-      /^devcorner: /,
-      "",
-    );
-    return `dc: ${cutAtWord(line, 100) ?? line.slice(0, 100)}`;
-  }
-  const senders = [...new Set(fences.map((f) => f.from.split(", ")[0]!))];
-  const who =
-    senders.length > 2
-      ? `${senders.slice(0, 2).join(", ")} +${senders.length - 2}`
-      : senders.join(", ");
-  const said = first.first.replace(/\s+/g, " ").trim();
-  const words =
-    cutAtWord(said, HANDED_WORDS) ?? `${said.slice(0, HANDED_WORDS - 1)}…`;
-  const what =
-    count <= 1
-      ? first.kind === "chat"
-        ? "message"
-        : first.kind
-      : `${count} messages`;
-  return `dc: ${what} from ${who}${words ? `: ${words}` : ""}`;
-}
-
-/**
- * What the person reads of a hand-over the model was given whole just before
- * it: its lines that name the messages and the work sent, each to the end of
- * its first sentence, which names them (what follows is for the model: how to
- * weigh them, what to do with a dispatch), and where their text is.
- */
-export function handOverLine(text: string): string {
-  const { heads } = handOverParts(text);
-  const named = heads.map((line) => {
-    const end = line.indexOf(". ");
-    return end === -1 ? line : line.slice(0, end + 1);
-  });
-  return `${named.join(" ")} Their whole text came just before this line.`;
-}
-
-/**
- * The marker the prompt hooks read (dc-t173): how many messages a prompt's
- * hook would hand the conversation's session now, as devcorner's Status last
- * said, and when (unix seconds), on one line: "2 1760000000". "unknown" when
- * the module could not tell: no answer, or a devcorner too old to count them,
- * and the hooks then ask as before. While it says 0 the hooks stay quiet, and
- * ask anyway once it and their own last ask are five minutes old
- * (DEVCORNER_HOOK_FALLBACK in hooks/devcorner.sh).
- */
-export function markerText(pending: number | null, nowMs: number): string {
-  const at = Math.floor(nowMs / 1000);
-  return `${pending === null ? "unknown" : Math.max(0, Math.floor(pending))} ${at}\n`;
-}
-
-/**
- * Where the marker for conversation `id` goes: where the hook script reads
- * it (`markers` in hooks/devcorner.sh), named from the same variables. The
- * module cannot read the CLAUDE_PLUGIN_DATA a command hook is given, so the
- * marker is not kept beside the script's stamps there. Undefined with no
- * home to keep it in, or an id the hook would not read.
- */
-export function markerFile(id: string, env: StateEnv): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) return undefined;
-  const base = stateDir(env);
-  return base ? `${base}/waiting/${id}.waiting` : undefined;
-}
-
-/** The variables the plugin's folder is named from. */
-type StateEnv = { state?: string; cache?: string; home?: string };
-
-/**
- * The folder the plugin keeps its files in, named as the hook script names it
- * (`markers` in hooks/devcorner.sh): DEVCORNER_HOOK_STATE, else
- * $XDG_CACHE_HOME/devcorner, else ~/.cache/devcorner. Undefined with no home.
- */
-export function stateDir(env: StateEnv): string | undefined {
-  return (
-    env.state ||
-    (env.cache
-      ? `${env.cache}/devcorner`
-      : env.home
-        ? `${env.home}/.cache/devcorner`
-        : undefined)
-  );
-}
-
 /** The hooks' folder's variables, as this Claude Code has them. */
 async function stateEnvOf($: Engine): Promise<StateEnv> {
   return {
@@ -551,460 +190,8 @@ async function stateEnvOf($: Engine): Promise<StateEnv> {
   };
 }
 
-/** What the row says while devcorner is updating, after a deploy. */
-export const UPDATING_LINE = "devcorner is updating, back in a moment";
-/** The longest a "try again in" from devcorner is waited, in case one is wrong. */
-export const MAX_UPDATING_MS = 5 * 60_000;
-/** How long past that wait the row still says devcorner is updating, unless it answers again. */
-export const UPDATING_GRACE_MS = 15_000;
-
-/**
- * How long devcorner asked to be left alone, in ms, when it answered that it
- * is updating: for about a minute after a deploy that changed what it and its
- * stores say to each other, every call is answered 503 with Retry-After and
- * `{ "error": "updating", "retryAfter": N }` (devcorner's src/hub/updating.ts).
- * Null for any other answer, which is a failure as before.
- */
-export function updatingFor(res: {
-  status: number;
-  headers: Record<string, string>;
-  text: string;
-}): number | null {
-  if (res.status !== 503) return null;
-  let body: unknown;
-  try {
-    body = JSON.parse(res.text);
-  } catch {
-    return null;
-  }
-  if ((body as { error?: unknown } | null)?.error !== "updating") return null;
-  const said = Number(
-    res.headers["retry-after"] ?? (body as { retryAfter?: unknown }).retryAfter,
-  );
-  const seconds = Number.isFinite(said) && said > 0 ? said : 5;
-  return Math.min(seconds * 1000, MAX_UPDATING_MS);
-}
-
-/**
- * The remote git prints for origin (dc-t565): devcorner folds it into the
- * repo's name, owner/name on GitHub and with its host on another, as
- * bitbucket.org/acme/shop, so the plugin never drops the host. A user or a
- * token an https remote holds is left out, as the hook script leaves it
- * out. Undefined when git printed none.
- */
-export function remoteOf(printed: string): string | undefined {
-  const remote = printed
-    .trim()
-    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/\s]*@/i, "$1");
-  return remote && !/\s/.test(remote) ? remote : undefined;
-}
-
 /** How many folders a remote that is a folder is followed through to the remote its repo came from. */
 const FOLDER_HOPS = 3;
-
-/**
- * The folder a remote names when it is one on this machine, as git prints
- * it: an absolute path, as a clone of a folder keeps, or a file:/// URL
- * (dc-t565). devcorner names no repo for it, so the plugin reads the remote
- * that folder's repo came from in its place, as the hook script does.
- * Undefined for a remote on a host, and for a relative path, which git
- * reads from the repo's own top folder, not the conversation's.
- */
-export function folderOf(printed: string): string | undefined {
-  const remote = printed.trim();
-  const file = /^file:\/\/(\/.+)$/i.exec(remote);
-  if (file) return file[1];
-  return /^(?:\/|[a-z]:[\\/])./i.test(remote) ? remote : undefined;
-}
-
-/**
- * A piece of the row above the prompt (dc-t533): its words, and the page it
- * links to when devcorner named one.
- */
-type Segment = { text: string; href?: string };
-
-/** A piece of the row, linked when devcorner named a page for it. */
-const piece = (text: string, href?: string | null): Segment =>
-  href ? { text, href } : { text };
-
-/** A row's words, links or not. */
-export const lineText = (line: Segment[]) =>
-  line.map((segment) => segment.text).join("");
-
-/**
- * Characters a terminal draws two cells wide (Unicode's East Asian Wide and
- * Full-width, emoji presented as emoji): Hangul, CJK, full-width and vertical
- * forms, and every symbol and pictograph plane, its few narrow ones counted
- * wide too, since a line counted too wide is only cut sooner.
- */
-const WIDE: [number, number][] = [
-  [0x1100, 0x115f],
-  [0x231a, 0x231b],
-  [0x2329, 0x232a],
-  [0x23e9, 0x23ec],
-  [0x23f0, 0x23f0],
-  [0x23f3, 0x23f3],
-  [0x25fd, 0x25fe],
-  [0x2614, 0x2615],
-  [0x2648, 0x2653],
-  [0x267f, 0x267f],
-  [0x2693, 0x2693],
-  [0x26a1, 0x26a1],
-  [0x26aa, 0x26ab],
-  [0x26bd, 0x26be],
-  [0x26c4, 0x26c5],
-  [0x26ce, 0x26ce],
-  [0x26d4, 0x26d4],
-  [0x26ea, 0x26ea],
-  [0x26f2, 0x26f3],
-  [0x26f5, 0x26f5],
-  [0x26fa, 0x26fa],
-  [0x26fd, 0x26fd],
-  [0x2705, 0x2705],
-  [0x270a, 0x270b],
-  [0x2728, 0x2728],
-  [0x274c, 0x274c],
-  [0x274e, 0x274e],
-  [0x2753, 0x2755],
-  [0x2757, 0x2757],
-  [0x2795, 0x2797],
-  [0x27b0, 0x27b0],
-  [0x27bf, 0x27bf],
-  [0x2b1b, 0x2b1c],
-  [0x2b50, 0x2b50],
-  [0x2b55, 0x2b55],
-  [0x2e80, 0x303e],
-  [0x3041, 0x33ff],
-  [0x3400, 0x4dbf],
-  [0x4e00, 0x9fff],
-  [0xa000, 0xa4cf],
-  [0xa960, 0xa97f],
-  [0xac00, 0xd7a3],
-  [0xf900, 0xfaff],
-  [0xfe10, 0xfe19],
-  [0xfe30, 0xfe6f],
-  [0xff00, 0xff60],
-  [0xffe0, 0xffe6],
-  [0x16fe0, 0x1b2ff],
-  [0x1f000, 0x1faff],
-  [0x20000, 0x3fffd],
-];
-
-/** A character's cells: two when wide, else one. */
-const cellsOf = (c: number) =>
-  WIDE.some(([from, to]) => c >= from && c <= to) ? 2 : 1;
-
-/**
- * How many terminal cells a text takes (dc-t487): two for a wide character,
- * none for a combining mark or a joiner, else one; a narrow symbol that a
- * variation selector shows as an emoji (❤️) takes two.
- */
-export function cells(text: string): number {
-  let n = 0;
-  let last = 0;
-  for (const ch of text) {
-    const c = ch.codePointAt(0)!;
-    if (c === 0xfe0f) {
-      if (last === 1) n += 1;
-      last = 2;
-      continue;
-    }
-    if ((c >= 0x300 && c <= 0x36f) || c === 0x200d || c === 0xfe0e) continue;
-    last = cellsOf(c);
-    n += last;
-  }
-  return n;
-}
-
-/**
- * Text from devcorner as the row draws it, on one line: control characters
- * (a newline, a tab, an escape) and runs of spaces become one space, so no
- * title breaks the row or is measured short.
- */
-const oneLine = (text: string) =>
-  Array.from(text, (ch) => {
-    const c = ch.codePointAt(0)!;
-    return c < 0x20 || (c >= 0x7f && c <= 0x9f) ? " " : ch;
-  })
-    .join("")
-    .replace(/\s+/g, " ")
-    .trim();
-
-/** What a text cut short ends with before its "…": spaces and separators. */
-const TRAILING = /[\s,;:·]+$/u;
-
-/**
- * A text cut at a word to fit `room` cells (dc-t533): whole when it fits,
- * else the words that fit with "…" after them, the spaces and separators
- * before it trimmed; null when not even its first word fits so.
- */
-export function cutAtWord(text: string, room: number): string | null {
-  if (cells(text) <= room) return text;
-  for (
-    let end = text.lastIndexOf(" ");
-    end > 0;
-    end = text.lastIndexOf(" ", end - 1)
-  ) {
-    const kept = text.slice(0, end).replace(TRAILING, "");
-    if (kept && cells(kept) + cells("…") <= room) return `${kept}…`;
-  }
-  return null;
-}
-
-/** A size Claude Code gave, when it is one. */
-const sizeOf = (n: number | undefined) =>
-  n !== undefined && Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
-
-/** An id without its store's tail: dc-s7@acme as dc-s7; null for an id with none. */
-const shortId = (id: string) => (id.includes("@") ? id.split("@")[0]! : null);
-
-/** What devcorner could not read for the answer (dc-t137); none from an older devcorner. */
-const unreadOf = (s: Status) => s.couldNotRead ?? [];
-
-/**
- * How many things wait on the person, as the row says it: the count, or with
- * a part of devcorner unread (dc-t137) "2+", or "?" for none of what it read,
- * since what it could not read may hold some.
- */
-function waitingCount(s: Status): string {
-  if (unreadOf(s).length === 0) return String(s.waiting);
-  return s.waiting > 0 ? `${s.waiting}+` : "?";
-}
-
-/** The page "devcorner" opens: the project's place, else the workspace's or Personal's, as devcorner named them. */
-const projectHome = (s: Status) => s.links?.project ?? s.links?.place;
-
-/** What the row draws before its words. */
-const BULLET = "● ";
-
-/**
- * The short id of the session the conversation works as (dc-t533): s7, of
- * dc-s7@acme, acme-s7 or me-s7; an id of another shape without its store's
- * tail.
- */
-export function shortSession(id: string): string {
-  return /-(s\d+)(?:@|$)/.exec(id)?.[1] ?? shortId(id) ?? id;
-}
-
-/**
- * The window's name as /dc and /dc sessions say it (dc-t589): devcorner's
- * label for it, else, from an older devcorner, which gives none, the
- * conversation's own name; null for neither.
- */
-const windowName = (s: Status): string | null =>
-  s.label ?? s.thisConversation?.name ?? null;
-
-/**
- * The row above the prompt (dc-t533): one line of links, and nothing to
- * press. "devcorner" opens the project's home (else the workspace's place,
- * or Personal's for a repo in none); the short id of the session the
- * conversation works as opens that session's page; and "waiting N" opens the
- * inbox of the repo's place, said only while something waits there, "2+" or
- * "?" with a part of devcorner unread (dc-t137). A part devcorner named no
- * page for is plain. A message the loop cap holds for this conversation
- * comes last, in plain text (`heldLine`), until a typed turn releases it.
- *
- * The window's label (dc-t589), the conversation's `/dc name` else its
- * machine and place, comes first, in plain text, then the id: "devcorner ·
- * MacBook Air 1 (Web) · s213 · waiting 2", and with no session the label
- * alone, since it names the window. With none, as from an older devcorner or
- * on a token that names no machine, the row is as it was: the id with the
- * conversation's name after it, "devcorner · s7 reviewer · waiting 2", and
- * with no session neither. Given the cells Claude Code lays the row out in,
- * the label or the name is cut at a word, "(Web)" first, else left out, so
- * the line never wraps; nothing else is cut, the id never.
- */
-export function rowSegments(
-  s: Status,
-  columns?: number,
-  chat: LaptopLine | null = null,
-): Segment[] {
-  const head = piece("devcorner", projectHome(s));
-  const id = s.session
-    ? [piece(" · "), piece(shortSession(s.session.id), s.links?.session)]
-    : [];
-  const held = heldLine(s);
-  const turned = turnedDownLine(s);
-  const waiting = [
-    ...(s.waiting > 0 || unreadOf(s).length > 0
-      ? [piece(" · "), piece(`waiting ${waitingCount(s)}`, s.links?.inbox)]
-      : []),
-    ...(held === null ? [] : [piece(" · "), piece(held)]),
-    ...(turned === null ? [] : [piece(" · "), piece(turned)]),
-    ...(chat === null
-      ? []
-      : [piece(" · "), piece(laptopLineText(chat), chat.url ?? undefined)]),
-  ];
-  const room = sizeOf(columns);
-  const fixed = cells(BULLET) + cells(lineText([head, ...id, ...waiting]));
-  /** The words cut to the room left after the rest and `before`, which comes before them. */
-  const fitted = (words: string, before: string) =>
-    room === undefined ? words : cutAtWord(words, room - fixed - cells(before));
-  const label = s.label ? oneLine(s.label) : "";
-  if (label) {
-    const cut = fitted(label, " · ");
-    return [
-      head,
-      ...(cut ? [piece(" · "), piece(cut)] : []),
-      ...id,
-      ...waiting,
-    ];
-  }
-  const name =
-    s.session && s.thisConversation?.name
-      ? oneLine(s.thisConversation.name)
-      : "";
-  const cut = name ? fitted(name, " ") : null;
-  return [head, ...id, ...(cut ? [piece(` ${cut}`)] : []), ...waiting];
-}
-
-/** What the row says of the window chat this window mirrors: its id, and whether it reaches devcorner now. */
-export function laptopLineText(chat: LaptopLine): string {
-  return `window chat ${chat.thread} ${chat.reconnecting ? "reconnecting…" : "live"}`;
-}
-
-/**
- * The row in a repo devcorner does not know (dc-t533): what sets it up and
- * what hides this, as commands, since the row has nothing to press, and
- * "devcorner" linked as the row's own is.
- */
-export function nudgeSegments(s: Status): Segment[] {
-  return [
-    piece("devcorner", projectHome(s)),
-    piece(" · new project here · /dc setup sets it up · /dc hide hides this"),
-  ];
-}
-
-/**
- * The environment variables Claude Code reads to decide whether its terminal
- * draws links (dc-t577), each undefined while unset.
- */
-export type LinkEnv = Readonly<Record<string, string | undefined>>;
-
-/** The terminals Claude Code takes to draw links by their name alone. */
-const LINK_TERMINALS = [
-  "ghostty",
-  "Hyper",
-  "kitty",
-  "alacritty",
-  "iTerm.app",
-  "iTerm2",
-  "WarpTerminal",
-];
-
-/** CI services whose logs draw colour, as Claude Code's colour check names them. */
-const COLOUR_CI = [
-  "TRAVIS",
-  "CIRCLECI",
-  "APPVEYOR",
-  "GITLAB_CI",
-  "GITHUB_ACTIONS",
-  "BUILDKITE",
-];
-
-/**
- * A terminal's version as Claude Code's link check reads it: "3.5.0" as
- * 3 and 5, and VTE's "6003" as 0 and 60. A part it cannot read is NaN, which
- * no comparison holds.
- */
-function versionOf(text: string): { major: number; minor: number } {
-  const vte = /^\d{3,4}$/.test(text) ? /(\d{1,2})(\d{2})/.exec(text) : null;
-  if (vte) return { major: 0, minor: parseInt(vte[1]!, 10) };
-  const [major, minor] = text.split(".").map((part) => parseInt(part, 10));
-  return { major: major ?? NaN, minor: minor ?? NaN };
-}
-
-/**
- * Whether Claude Code draws colour on its terminal (the `supports-color`
- * package it bundles, for a TTY): links are drawn only where colour is.
- */
-function coloursIn(env: LinkEnv): boolean {
-  const force = env.FORCE_COLOR;
-  const forced =
-    force === undefined
-      ? undefined
-      : force === "true" || force === ""
-        ? 1
-        : force === "false"
-          ? 0
-          : Math.min(parseInt(force, 10), 3);
-  if (forced === 0) return false;
-  const floor = Boolean(forced);
-  const term = env.TERM ?? "";
-  if (term === "dumb") return floor;
-  if (env.CI !== undefined) {
-    return (
-      COLOUR_CI.some((name) => env[name] !== undefined) ||
-      env.CI_NAME === "codeship" ||
-      floor
-    );
-  }
-  if (env.TEAMCITY_VERSION !== undefined) {
-    return /^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/.test(env.TEAMCITY_VERSION);
-  }
-  return (
-    env.COLORTERM !== undefined ||
-    env.TERM_PROGRAM === "iTerm.app" ||
-    env.TERM_PROGRAM === "Apple_Terminal" ||
-    /-256(color)?$/i.test(term) ||
-    /^screen|^xterm|^vt100|^vt220|^rxvt|color|ansi|cygwin|linux/i.test(term) ||
-    floor
-  );
-}
-
-/**
- * The `supports-hyperlinks` package's answer for Claude Code's terminal, a
- * TTY, as Claude Code bundles it: FORCE_HYPERLINK first, then colour, then
- * the terminal's name and version.
- */
-function hyperlinkPackage(env: LinkEnv): boolean {
-  if (env.FORCE_HYPERLINK) return parseInt(env.FORCE_HYPERLINK, 10) !== 0;
-  if (env.NETLIFY) return true;
-  if (!coloursIn(env)) return false;
-  if (env.WT_SESSION !== undefined) return true;
-  if (env.CI || env.TEAMCITY_VERSION) return false;
-  const version = versionOf(env.TERM_PROGRAM_VERSION ?? "");
-  switch (env.TERM_PROGRAM) {
-    case "iTerm.app":
-      return version.major === 3 ? version.minor >= 1 : version.major > 3;
-    case "WezTerm":
-      return version.major >= 20200620;
-    case "vscode":
-      return version.major > 1 || (version.major === 1 && version.minor >= 72);
-    case "ghostty":
-      return true;
-  }
-  if (env.VTE_VERSION) {
-    if (env.VTE_VERSION === "0.50.0") return false;
-    const vte = versionOf(env.VTE_VERSION);
-    return vte.major > 0 || vte.minor >= 50;
-  }
-  return env.TERM === "alacritty";
-}
-
-/**
- * Whether Claude Code draws a `Link` on its terminal as a link (dc-t577), by
- * its own rule (Claude Code 2.1.312), which the plugin API does not expose:
- * where it does not, a `Link` is drawn as its words then its whole address,
- * so the row draws plain words there. The rule's parts a plugin cannot read
- * are left out: what an attached client says it draws, which comes first,
- * and the command-line flags it reads from Claude Code's own (such as
- * `--no-hyperlink`, `--hyperlink=never` and `--no-color`).
- */
-export function hyperlinksIn(env: LinkEnv): boolean {
-  if (env.FORCE_HYPERLINK !== undefined) return hyperlinkPackage(env);
-  if (hyperlinkPackage(env)) return true;
-  const program = env.TERM_PROGRAM;
-  if (program && LINK_TERMINALS.includes(program)) return true;
-  if (env.TERMINAL_EMULATOR === "JetBrains-JediTerm") return true;
-  if (env.WT_SESSION && program !== "tmux" && !env.TMUX) return true;
-  if (program === "tmux") {
-    const { major, minor } = versionOf(env.TERM_PROGRAM_VERSION ?? "");
-    if (major > 3 || (major === 3 && minor >= 4)) return true;
-  }
-  if (env.LC_TERMINAL && LINK_TERMINALS.includes(env.LC_TERMINAL)) return true;
-  return env.TERM?.includes("kitty") ?? false;
-}
 
 /** The variables `hyperlinksIn` reads, from Claude Code's environment, each named as written so `claude plugin validate` lists it. */
 async function linkEnv($: Engine): Promise<LinkEnv> {
@@ -1054,209 +241,6 @@ function terminalLinks($: Engine, kept: LinksRead): Promise<boolean> {
   });
 }
 
-/** The width of the label column in /dc's text (dc-t313): one lower-case label a line, its value after it. */
-export const LABEL_WIDTH = 8;
-
-/** A label in the label column; "" for a line that goes on from the one above. */
-const labelled = (name: string) => name.padEnd(LABEL_WIDTH);
-
-/** "3 sessions", "1 run": a count and its noun. */
-const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-
-/** The longest of some ids. */
-const widest = (ids: string[]) => Math.max(0, ...ids.map((id) => id.length));
-
-/** A paste's size in a few characters (dc-t490): "840 chars", "1.2k chars". */
-export function sizeText(length: number): string {
-  const n = Math.max(0, Math.floor(length));
-  if (n < 1000) return `${n} char${n === 1 ? "" : "s"}`;
-  const k = (n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(/\.0$/, "");
-  return `${k}k chars`;
-}
-
-const DAY_MS = 24 * 60 * 60_000;
-
-/** How long until a paste expires (dc-t490): "expires in 6 d", "expires today". */
-export function expiresText(expiresAt: number, now: number): string {
-  const days = Math.floor((expiresAt - now) / DAY_MS);
-  return days >= 1 ? `expires in ${days} d` : "expires today";
-}
-
-/**
- * How many things wait on the person in their other places (dc-t518), as
- * /dc says it after what waits here: " (+3 elsewhere)"; empty when none
- * does, and from an older devcorner, whose `waiting` counts every place's.
- */
-function elsewhereText(s: Status): string {
-  const n = s.waitingElsewhere ?? 0;
-  return n > 0 ? ` (+${n} elsewhere)` : "";
-}
-
-/**
- * The work in flight /dc says (In flight, its moving line): what every read
- * says (dc-t508), else its picture's, which is all an older devcorner says.
- */
-const inFlightIn = (s: Status): StatusInFlight | null =>
-  s.inFlight ?? s.expanded?.inFlight ?? null;
-
-/**
- * Who this conversation is, as /dc and /dc now open with it: "devcorner",
- * the session it works as, else the conversation's own id (dc-t312, part 5),
- * with the window's label (dc-t589, `windowName`), then the pause of its
- * relays on the person's word when there is one: "devcorner · dc-s7@acme
- * MacBook Air 1 (Web)".
- */
-function whoHead(s: Status): string {
-  const here = s.thisConversation;
-  const id = s.session?.id ?? here?.id ?? null;
-  const label = windowName(s);
-  const name = label ? ` ${oneLine(label)}` : "";
-  const paused = pausedLine(s);
-  return [
-    "devcorner",
-    ...(id === null ? [] : [`${id}${name}`]),
-    ...(paused === null ? [] : [paused]),
-  ].join(" · ");
-}
-
-/**
- * The pause of this conversation's chain of relays on the person's word
- * (dc-t312): "dc-h3 ↔ dc-h4 paused after 4 wakes, type to continue", from
- * devcorner's `paused`, ids of a conversation's shape alone. Null when it is
- * not paused, or an older devcorner says nothing of it.
- */
-export function pausedLine(s: Status): string | null {
-  const here = s.thisConversation?.id;
-  const paused = s.paused;
-  const shape = CONVERSATION;
-  if (!here || !paused || !shape.test(here) || !shape.test(paused.with)) {
-    return null;
-  }
-  const wakes =
-    Number.isInteger(paused.wakes) && paused.wakes > 0 ? paused.wakes : null;
-  return `${here} ↔ ${paused.with} paused${wakes === null ? "" : ` after ${wakes} wakes`}, type to continue`;
-}
-
-/**
- * What waits without waking this conversation, as the row says it: the
- * messages held past the hour's wakes, "3 held · hour's wakes spent · type
- * to release", which its person's next typed turn hands. An older devcorner
- * said the loop cap's held message instead: "me-m9 from me-h4 held after 4
- * wakes · type to release", with "(+1)" for each other held. Ids of a
- * message's and a conversation's shape alone; null when none is held.
- */
-export function heldLine(s: Status): string | null {
-  // A session's count holds its conversation's too; a conversation with no
-  // session says its own.
-  const over = (s.session?.overBudget ?? s.conversation?.overBudget)?.count;
-  if (Number.isInteger(over) && over! > 0)
-    return `${over} held · hour's wakes spent · type to release`;
-  const held = (s.held ?? []).filter(
-    (h) => MESSAGE.test(h.message) && CONVERSATION.test(h.from),
-  );
-  const last = held.at(-1);
-  if (last === undefined) return null;
-  const wakes =
-    Number.isInteger(last.wakes) && last.wakes > 0
-      ? ` after ${last.wakes} wakes`
-      : "";
-  const more = held.length > 1 ? ` (+${held.length - 1})` : "";
-  return `${last.message} from ${last.from} held${wakes}${more} · type to release`;
-}
-
-/**
- * What this conversation turned down, as the row says it, by short id:
- * "muted s12, r3 · quiet s9", a family's with a "+" ("muted s12+"), every
- * sender as "all". Null when nothing is, or from an older devcorner.
- */
-export function turnedDownLine(s: Status): string | null {
-  const on = (s.turnedDown ?? []).filter(
-    (v) =>
-      typeof v.from === "string" && (v.level === "mute" || v.level === "quiet"),
-  );
-  const named = (level: "mute" | "quiet") =>
-    on
-      .filter((v) => v.level === level)
-      .map((v) =>
-        v.from === "all"
-          ? "all"
-          : `${/-([srh]\d+)(?:@|$)/.exec(v.from)?.[1] ?? v.from}${v.family === true ? "+" : ""}`,
-      );
-  const muted = named("mute");
-  const quiet = named("quiet");
-  const parts = [
-    ...(muted.length > 0 ? [`muted ${muted.join(", ")}`] : []),
-    ...(quiet.length > 0 ? [`quiet ${quiet.join(", ")}`] : []),
-  ];
-  return parts.length === 0 ? null : parts.join(" · ");
-}
-
-/**
- * A sender as the person types it back: the row shows short ids ("muted
- * s12+, r3"), so "s12" is dc-s12. A whole id, a run, a conversation or
- * "all" goes as it is.
- */
-export function senderId(word: string): string {
-  const typed = word.trim();
-  return /^[srh]\d+$/.test(typed) ? `dc-${typed}` : typed;
-}
-
-/**
- * What /dc mute and /dc quiet are given: the sender (a session, a run, a
- * conversation or "all"), then a time ("30m", "2h", "1h30m", or minutes
- * alone), then "family" for the sessions below a session too, in any order
- * after the sender. A refusal's words when there is no sender or a word is
- * neither.
- */
-export function muteArgs(
-  words: string,
-): { from: string; minutes?: number; family: boolean } | string {
-  const [from, ...rest] = words.trim().split(/\s+/).filter(Boolean);
-  if (from === undefined) {
-    return "Name who to turn down: /dc mute <session, run, conversation or all> [30m] [family].";
-  }
-  // No time typed is no time sent: devcorner's own default lasts (MUTE_MINUTES_DEFAULT).
-  let minutes: number | undefined = undefined;
-  let family = false;
-  for (const word of rest) {
-    if (word === "family") {
-      family = true;
-      continue;
-    }
-    const time = /^(?:(\d+)h)?(?:(\d+)m?)?$/.exec(word);
-    if (time === null || (time[1] === undefined && time[2] === undefined)) {
-      return `"${word}" is neither a time (30m, 2h, 1h30m) nor "family". Nothing was changed.`;
-    }
-    minutes = Number(time[1] ?? 0) * 60 + Number(time[2] ?? 0);
-  }
-  return { from, ...(minutes === undefined ? {} : { minutes }), family };
-}
-
-/**
- * What /dc mute, /dc quiet, /dc unmute and /dc mutes answer, from devcorner's
- * answer to Mute: its words, what it did and what is on, or that nothing is.
- * An older devcorner knows no Mute, and answers 204.
- */
-export function mutedText(status: number, body: unknown): string {
-  const answer = (body ?? {}) as {
-    ok?: unknown;
-    text?: unknown;
-    error?: unknown;
-  };
-  if (status === 200 && answer.ok === true) {
-    return typeof answer.text === "string" && answer.text
-      ? answer.text
-      : "Nothing is turned down in this conversation. /dc mute <id> [30m] or /dc quiet <id> turns a sender down.";
-  }
-  if (status === 204 || status === 404) {
-    return "This devcorner does not take /dc mute yet, so nothing was changed.";
-  }
-  const why = typeof answer.error === "string" ? answer.error : null;
-  return why
-    ? `devcorner did not change it: ${why}`
-    : `devcorner did not change it (HTTP ${status}), so nothing was changed.`;
-}
-
 /**
  * /dc mute, /dc quiet, /dc unmute and /dc mutes: turns a sender down for
  * this conversation and its session, the person's own word, posted as the
@@ -1268,14 +252,8 @@ async function muteHere(
   change: "mute" | "quiet" | "unmute" | "mutes",
   words: string,
 ): Promise<string> {
-  let event: Record<string, unknown> = { hook_event_name: "Mute" };
-  if (change === "mute" || change === "quiet") {
-    const args = muteArgs(words);
-    if (typeof args === "string") return args;
-    event = { ...event, ...args, from: senderId(args.from), level: change };
-  } else if (change === "unmute") {
-    event = { ...event, lift: senderId(words) || "all" };
-  }
+  const event = muteEvent(change, words);
+  if (typeof event === "string") return event;
   const posted = await postAsYou($, event, {
     command: `/dc ${change}`,
     nothing: "nothing was changed",
@@ -1285,470 +263,6 @@ async function muteHere(
     await refresh($, true).catch(() => undefined);
   }
   return mutedText(posted.status, posted.body);
-}
-
-/** A ticket after its label: its id, as wide as `width`, then its title. */
-const ticketText = (t: { id: string; title: string }, width: number) =>
-  `${t.id.padEnd(width)} ${oneLine(t.title)}`;
-
-/**
- * The newest paste of this conversation's sessions (dc-t490), as /dc says
- * it: its id and title, its size, when it expires (given the time) and how
- * many more of theirs are kept.
- */
-function pasteText(paste: StatusPaste, time?: number): string {
-  const more = Math.max(0, paste.count - 1);
-  return [
-    `${paste.id} ${oneLine(paste.title)}`,
-    sizeText(paste.length),
-    ...(time === undefined ? [] : [expiresText(paste.expiresAt, time)]),
-    ...(more > 0 ? [`${more} more`] : []),
-  ].join(" · ");
-}
-
-/** An other session's facts after its id, as devcorner words them (dc-t491): "acme/shop, waits on you". */
-const otherFacts = (o: StatusOther) =>
-  [o.repo, o.state].filter((fact) => fact).map((fact) => oneLine(fact!));
-
-/**
- * The person's other live sessions (dc-t491), as /dc says them: each its id,
- * its conversation's name, its repo and how it stands, "acme-s4 reviewer
- * acme/shop, waits on you · me-s9 a/notes, idle 2 h", then how many more
- * devcorner counted than it named.
- */
-function othersText(items: StatusOther[], total: number): string {
-  const after = (o: StatusOther) =>
-    [o.name ? oneLine(o.name) : "", otherFacts(o).join(", ")]
-      .filter((words) => words)
-      .map((words) => ` ${words}`)
-      .join("");
-  return [
-    ...items.map((o) => `${o.id}${after(o)}`),
-    ...(total > items.length ? [`${total - items.length} more`] : []),
-  ].join(" · ");
-}
-
-/**
- * The repo's OA (dc-t213), as /dc says it: "dc-o3 Working (lands), 2/7
- * landed, 3 acts, 1 wait on you", and what of it nobody hears (dc-t536).
- */
-function oaText(night: StatusOvernight): string {
-  const facts = [
-    night.room ? oneLine(night.room) : "",
-    night.tasks ? oneLine(night.tasks) : "",
-    ...oneLine(night.counts).split(", "),
-    night.unheard ? oneLine(night.unheard) : "",
-  ].filter((fact) => fact);
-  return [`${night.id} ${oneLine(night.state)}`, ...facts].join(", ");
-}
-
-/** How many work streams /dc names before saying how many more things wait (dc-t492). */
-export const WAITS_SHOWN = 4;
-
-/**
- * What /dc says after the streams it names (dc-t492): the things waiting in
- * the streams it does not name, which `/dc waits` lists as far as devcorner
- * lists them, and the inbox whole.
- */
-const WAITS_MORE_TEXT = (n: number) => `${n} more, in /dc waits and the inbox`;
-
-/** How many things wait in these streams (dc-t492). */
-const thingsIn = (streams: StatusWait[]) =>
-  streams.reduce((n, w) => n + w.count, 0);
-
-/**
- * How many things wait on the person over every stream (dc-t492), listed or
- * not, as devcorner counts them; from a devcorner that does not count them,
- * those of the streams it lists.
- */
-const waitingThings = (s: Status, waits: StatusWait[]) =>
-  Math.max(s.expanded?.waitingThings ?? 0, thingsIn(waits));
-
-/**
- * How a work stream's thing is named under it (dc-t492): by what of its id
- * the stream's does not say ("q4" for dc-t423-q4 under dc-t423), by its id
- * without its store's tail when it is on another ticket (dc-t237-q1 under
- * dc-t206, the stream's id saying the store), and by nothing when it is the
- * stream's own ticket, session or run, or no devcorner id (a routine's, an
- * alert's), whose words alone say it.
- */
-export function waitItemName(item: string, stream: string): string | null {
-  if (!ID.test(item)) return null;
-  const own = shortId(item) ?? item;
-  const home = shortId(stream) ?? stream;
-  if (own === home) return null;
-  return own.startsWith(`${home}-`) ? own.slice(home.length + 1) : own;
-}
-
-/**
- * A work stream (dc-t492): its id, as wide as `width`, its title, what it
- * asks, how long ago its newest ask began (given the time), and its repo
- * when it is another's. A stream named by a word, not an id (the setup), is
- * said by it: its title would say it again.
- */
-function streamText(
-  w: StatusWait,
-  width: number,
-  s: Status,
-  time: number | undefined,
-): string {
-  const titled = ID.test(w.id);
-  const facts = [
-    oneLine(w.asks),
-    time === undefined ? "" : agoText(w.at, time),
-    w.repo && w.repo !== s.repo ? oneLine(w.repo) : "",
-  ].filter((fact) => fact);
-  return [
-    w.id.padEnd(width),
-    ...(titled ? [` ${oneLine(w.title)}`] : []),
-    ...facts.map((fact, i) => `${i === 0 && !titled ? " " : " · "}${fact}`),
-  ].join("");
-}
-
-/**
- * A work stream's things, for the line under it (dc-t492), from its title's
- * column: each named (`waitItemName`) and said in its words, the newest
- * first, then how many more it asks than devcorner named. Null for a stream
- * devcorner named no thing of.
- */
-function itemsText(w: StatusWait, width: number): string | null {
-  if (w.items.length === 0) return null;
-  const more = w.count - w.items.length;
-  const said = w.items.map((item) => {
-    const name = waitItemName(item.id, w.id);
-    const words = oneLine(item.title);
-    return name ? `${name} ${words}` : words;
-  });
-  return `${" ".repeat(width + 1)}${[...said, ...(more > 0 ? [`${more} more`] : [])].join(" · ")}`;
-}
-
-/**
- * What /dc says (dc-t218, dc-t533): the project's picture as text, then the
- * pages its lead items open, since a command's answer draws no links. Also
- * where the picture is when Claude Code's [-] hides the row. Its first line
- * names who this is, the workspace and the project; then Project home,
- * Active actions (what waits on the person, the row's count) and In flight
- * (the work moving now); then one fact a line under its label:
- *
- *   here    ticket dc-t10
- *   paste   me-p14 Reply to the reviewer · 1.2k chars · expires in 6 d
- *   others  acme-s4 acme/shop, waits on you · me-s9 a/notes, idle 2 h
- *   waits   dc-t4 Rate limits · Decide 2 · 2 d ago
- *           dc-t9 Tidy the docs · Yours 1 · 3 d ago
- *           5 more, in /dc waits and the inbox
- *   oa      dc-o3 Working (lands), 2/7 landed, 3 acts, 1 wait on you
- *   moving  3 live sessions · 1 run · 1 pull request
- *   cloud   dc-s9 Max · 3 of 5 runs · 2 workers
- *   next    dc-t5 Export
- *   code    main at ccccccc · deployed bbbbbbb 3 h ago
- *
- * Each fact is said once: next leaves out a ticket whose stream the waits
- * lines name, or the first of what waits from an older devcorner, which
- * lists no streams. A fact devcorner said nothing of is left out; the
- * picture's come only from a read that asked for it.
- */
-export function dcText(s: Status, time?: number): string {
-  const links = s.links;
-  const more = s.expanded ?? null;
-  const flight = inFlightIn(s);
-  const lines = [
-    `repo: ${s.repo}${s.known ? "" : " (new to devcorner)"}`,
-    [
-      whoHead(s),
-      oneLine(s.workspace?.name ?? "personal"),
-      ...(s.project ? [oneLine(s.project.name)] : []),
-    ].join(" · "),
-    [
-      "Project home",
-      `Active actions: ${waitingCount(s)}${elsewhereText(s)}`,
-      flight ? `In flight: ${flight.count}` : "In flight",
-    ].join(" · "),
-  ];
-  if (s.session?.ticket) {
-    lines.push(`${labelled("here")}ticket ${s.session.ticket}`);
-  }
-  if (s.paste) lines.push(`${labelled("paste")}${pasteText(s.paste, time)}`);
-  const others = s.others ?? null;
-  if (others && others.items.length > 0) {
-    lines.push(
-      `${labelled("others")}${othersText(others.items, others.count)}`,
-    );
-  }
-  // What waits by work stream (dc-t492), in place of the first of it, which
-  // is all an older devcorner names.
-  const listed = more?.waits;
-  const first = listed === undefined ? (more?.firstWaiting ?? null) : null;
-  const streams = (listed ?? []).slice(0, WAITS_SHOWN);
-  const named = new Set([
-    ...(first ? [first.id] : []),
-    ...streams.map((w) => w.id),
-  ]);
-  const next = (more ? more.next : s.next ? [s.next] : []).filter(
-    (t) => !named.has(t.id),
-  );
-  // What waits and Next share the tickets' column.
-  const tickets = widest([...named, ...next.map((t) => t.id)]);
-  if (first) lines.push(`${labelled("first")}${ticketText(first, tickets)}`);
-  streams.forEach((w, i) => {
-    lines.push(
-      `${labelled(i === 0 ? "waits" : "")}${streamText(w, tickets, s, time)}`,
-    );
-  });
-  const rest = waitingThings(s, listed ?? []) - thingsIn(streams);
-  if (streams.length > 0 && rest > 0) {
-    lines.push(`${labelled("")}${WAITS_MORE_TEXT(rest)}`);
-  }
-  const night = s.overnight;
-  if (night) lines.push(`${labelled("oa")}${oaText(night)}`);
-  const moving = flight
-    ? [
-        flight.sessions > 0 ? count(flight.sessions, "live session") : null,
-        flight.runs > 0 ? count(flight.runs, "run") : null,
-        flight.pulls > 0 ? count(flight.pulls, "pull request") : null,
-        // The oa line says it.
-        flight.night && !night ? "an OA" : null,
-      ].filter((fact) => fact !== null)
-    : [];
-  if (moving.length > 0) {
-    lines.push(`${labelled("moving")}${moving.join(" · ")}`);
-  }
-  const cloud = widest((more?.cloud ?? []).map((c) => c.id));
-  (more?.cloud ?? []).forEach((c, i) => {
-    lines.push(
-      `${labelled(i === 0 ? "cloud" : "")}${[
-        `${c.id.padEnd(cloud)} ${oneLine(c.routine)}`,
-        oneLine(c.held),
-        count(c.workers, "worker"),
-      ].join(" · ")}`,
-    );
-  });
-  next.forEach((t, i) => {
-    lines.push(`${labelled(i === 0 ? "next" : "")}${ticketText(t, tickets)}`);
-  });
-  if (more?.code) lines.push(`${labelled("code")}${oneLine(more.code)}`);
-  // Why a count is a part, in devcorner's words (dc-t137).
-  lines.push(...unreadOf(s));
-  const pages = [
-    projectHome(s) ? `project home: ${projectHome(s)}` : null,
-    links?.inbox ? `active actions: ${links.inbox}` : null,
-    links?.work ? `in flight: ${links.work}` : null,
-    s.paste
-      ? `paste: ${s.paste.page ? `${s.paste.page} · ` : ""}/dc paste copies it`
-      : null,
-    `board: ${s.page}`,
-  ].filter((line) => line !== null);
-  return [...lines, ...pages].join("\n");
-}
-
-/** What /dc waits says from a devcorner that lists no work streams (dc-t492). */
-export const WAITS_OLDER =
-  "This devcorner does not list what waits on you by work stream yet; /dc says the first of it.";
-
-/**
- * What /dc waits says (dc-t492): what waits on the person by work stream,
- * the newest first, every stream devcorner listed with its things on the
- * line under it; then how many more the inbox holds, why a count is a part
- * (dc-t137), and the inbox's page, since a command's answer draws no links.
- */
-export function waitsText(s: Status, time?: number): string {
-  const waits = s.expanded?.waits;
-  if (waits === undefined) return WAITS_OLDER;
-  const inbox = s.links?.inbox ? [`inbox: ${s.links.inbox}`] : [];
-  if (waits.length === 0 && s.waiting === 0 && unreadOf(s).length === 0) {
-    return [`${labelled("waits")}nothing waits on you`, ...inbox].join("\n");
-  }
-  const width = widest(waits.map((w) => w.id));
-  const lines = waits.flatMap((w) => {
-    const things = itemsText(w, width);
-    return [
-      `${labelled("")}${streamText(w, width, s, time)}`,
-      ...(things === null ? [] : [`${labelled("")}${things}`]),
-    ];
-  });
-  // Things, as /dc counts them; a part when some of devcorner was not read
-  // (dc-t137).
-  const things = waitingThings(s, waits);
-  const rest = things - thingsIn(waits);
-  const counted =
-    unreadOf(s).length === 0 ? String(things) : things > 0 ? `${things}+` : "?";
-  return [
-    `${labelled("waits")}${counted} on you, by work stream, latest first`,
-    ...lines,
-    ...(rest > 0 ? [`${labelled("")}and ${rest} more, in the inbox`] : []),
-    ...unreadOf(s),
-    ...inbox,
-  ].join("\n");
-}
-
-/**
- * Why /dc now has nothing of the session to say (dc-t489): the conversation
- * works as no session, devcorner is too old to say it, or it did not say it
- * this time.
- */
-function nowMissing(s: Status): string {
-  if (!s.session) return "this conversation works as no devcorner session";
-  return s.now === undefined
-    ? "this devcorner does not say what a session is on yet"
-    : "devcorner did not say what this session is on this time";
-}
-
-/**
- * What /dc now says (dc-t489): who this is with how the session stands, then
- * one fact a line under its label, in devcorner's words (`Status.now`, the
- * rule `show(<session>:now)` writes too), then the session's page, since a
- * command's answer draws no links:
- *
- *   on      dc-t9 Export the row
- *   doing   Wiring the plugin row · noted 5 min ago
- *   lately  6 min ago  commit a1b2c3d: Status gives the now
- *           7 min ago  Drew the row
- *   asked   2 open · Label · Width
- *   runs    dc-r5 dc-t8 Review the row · picked up by dc-s9
- *
- * A fact it has none of is left out; with nothing of the session, a line
- * says why (`nowMissing`).
- */
-export function nowText(s: Status): string {
-  const now = s.now ?? null;
-  const lines = [
-    [whoHead(s), ...(now ? [oneLine(now.state)] : [])].join(" · "),
-  ];
-  if (!now) {
-    lines.push(`${labelled("now")}${nowMissing(s)}`);
-    return lines.join("\n");
-  }
-  lines.push(
-    `${labelled("on")}${now.ticket ? ticketText(now.ticket, 0) : "no ticket"}`,
-    `${labelled("doing")}${oneLine(now.doing.text)} · ${
-      now.doing.from === "note"
-        ? `noted ${now.doing.when}`
-        : "its goal, no note yet"
-    }`,
-  );
-  now.lately.forEach((move, i) => {
-    lines.push(
-      `${labelled(i === 0 ? "lately" : "")}${oneLine(move.when)}  ${oneLine(move.text)}`,
-    );
-  });
-  const more = (shown: number, total: number) =>
-    total > shown ? [`${total - shown} more`] : [];
-  if (now.asked.count > 0) {
-    lines.push(
-      `${labelled("asked")}${[
-        `${now.asked.count} open`,
-        ...now.asked.items.map((q) => oneLine(q.title)),
-        ...more(now.asked.items.length, now.asked.count),
-      ].join(" · ")}`,
-    );
-  }
-  const runs = widest(now.runs.items.map((r) => r.id));
-  now.runs.items.forEach((run, i, all) => {
-    lines.push(
-      `${labelled(i === 0 ? "runs" : "")}${[
-        ticketText(run, runs),
-        oneLine(run.state),
-        ...(i === all.length - 1 ? more(all.length, now.runs.count) : []),
-      ].join(" · ")}`,
-    );
-  });
-  if (now.page) lines.push(`session page: ${now.page}`);
-  return lines.join("\n");
-}
-
-/** What /dc sessions ends with: how to message one of them (dc-t491), or have one do something and answer here (dc-t611). */
-export const SESSIONS_SEND =
-  "message one: /dc send <id> <text>; have one do something and answer here: /dc ask <id> <task>";
-
-/**
- * What /dc sessions says (dc-t491): this conversation's session with the
- * window's label (dc-t589, `windowName`), then every other live session of
- * the person's, in every project, one a line under the labels, each with
- * where it runs (its cloud routine, else its conversation's name, then "this
- * machine" for one on this machine), its title
- * (dc-t627), its repo, how it stands, its ticket and whether a
- * /dc send wakes it (dc-t610), in devcorner's words; then their other
- * windows that work as no session; then how to message one. Or why
- * devcorner listed none: an older one lists no sessions, and a read that
- * could not list them says so.
- */
-export function sessionsText(s: Status): string {
-  const hereId = s.session?.id ?? s.thisConversation?.id ?? null;
-  const label = windowName(s);
-  const hereName = label ? ` ${oneLine(label)}` : "";
-  const here =
-    hereId === null
-      ? `${labelled("here")}this conversation, unknown to devcorner yet`
-      : `${labelled("here")}${hereId}${hereName}  ${[
-          s.repo,
-          s.session ? null : "no session",
-          s.session?.ticket ? `on ${s.session.ticket}` : null,
-        ]
-          .filter((fact) => fact !== null)
-          .join(" · ")}`;
-  if (s.others === undefined) {
-    return `${here}\nThis devcorner does not list your other sessions yet.`;
-  }
-  if (s.others === null) {
-    return `${here}\ndevcorner did not list your other sessions this time.`;
-  }
-  const { items, count: total } = s.others;
-  // A devcorner before dc-t610 names no windows.
-  const windows = s.others.windows ?? [];
-  const idle = windowLines(windows);
-  if (items.length === 0) {
-    const none = `${here}\n${labelled("others")}none live, in any project`;
-    return idle.length === 0 ? none : [none, ...idle, SESSIONS_SEND].join("\n");
-  }
-  const width = widest(items.map((o) => o.id));
-  const lines = items.map((o, i) => {
-    const facts = [
-      ...otherFacts(o),
-      ...(o.ticket ? [`on ${o.ticket.id}`] : []),
-      // The plugin its window runs; a devcorner before it says none.
-      ...(o.plugin ? [oneLine(o.plugin)] : []),
-      ...(o.reach ? [oneLine(o.reach)] : []),
-    ].join(" · ");
-    // Where it runs (dc-t627): its cloud routine, else its conversation's
-    // name; a devcorner before it names the conversation only.
-    const where = o.where === undefined ? o.name : o.where;
-    const name = where ? ` ${oneLine(where)}` : "";
-    // Its title (dc-t627); a devcorner before it names none.
-    const title = o.title ? `"${oneLine(o.title)}" · ` : "";
-    return `${labelled(i === 0 ? "others" : "")}${o.id.padEnd(width)}${name}  ${title}${facts}`;
-  });
-  const rest =
-    total > items.length
-      ? [`${labelled("")}and ${total - items.length} more`]
-      : [];
-  return [here, ...lines, ...rest, ...idle, SESSIONS_SEND].join("\n");
-}
-
-/**
- * The person's other windows that work as no session (dc-t610), as /dc
- * sessions says them under `windows`: each its id, where it runs (its name,
- * then "this machine" when it runs on this one; from a devcorner
- * before it, its name), its repo, when it was last heard from and that a
- * /dc send wakes it, in devcorner's words.
- */
-function windowLines(windows: StatusWindow[]): string[] {
-  const width = widest(windows.map((w) => w.id));
-  return windows.map((w, i) => {
-    const facts = [w.repo, w.state, w.plugin, w.reach]
-      .filter((fact) => fact)
-      .map((fact) => oneLine(fact!))
-      .join(" · ");
-    const where = w.where === undefined ? w.name : w.where;
-    const name = where ? ` ${oneLine(where)}` : "";
-    return `${labelled(i === 0 ? "windows" : "")}${w.id.padEnd(width)}${name}  ${facts}`;
-  });
-}
-
-export function nudgePrompt(s: Status): string {
-  if (s.joinWorkspace) {
-    return `Set this repo up in devcorner: start a session for it, and if it is in no workspace, offer to add it to my workspace ${s.joinWorkspace.slug}. Ask me before changing anything.`;
-  }
-  const slug = s.suggestWorkspace?.slug ?? "a name of your choice";
-  return `Set this repo up in devcorner: start a session for it, and if it is in no workspace, offer me a workspace named ${slug} for it. Ask me before making anything.`;
 }
 
 /**
@@ -1784,143 +298,6 @@ async function hideNudge($: Engine): Promise<string> {
   await update($, dismissed, () => list);
   $.ui.invalidate("ui.render");
   return `The row no longer offers to set ${s.repo} up; /dc setup still does.`;
-}
-
-/**
- * What an idle conversation does with devcorner's answer: wake for a message
- * it has not woken for, or ask again later, sooner while its session waits on
- * its person. A conversation that works as no session is woken by its own
- * mail, its person's word to it (dc-t312). Null stops asking: nothing to
- * wake, or a devcorner too old to say what would wake it. A turn starts the
- * asking again.
- *
- * A delivered message leaves the count, so `wokeFor` matters only when the
- * hook did not hand it over: without it, every ask would wake again.
- */
-export function nextStep(
-  s: WokenStatus,
-  wokeFor: string | null,
-): { wake: string } | { after: number } | null {
-  const woken = wokenOf(s);
-  if (!woken || woken.wakeMessages === undefined) return null;
-  const latest = woken.wakeMessageId;
-  if (woken.wakeMessages > 0 && latest && latest !== wokeFor) {
-    return { wake: latest };
-  }
-  return {
-    after: s.session?.waitingOnPerson ? WAITING_MS : IDLE_MS,
-  };
-}
-
-/**
- * What the server's held request (`Wait`) answered: a message that wakes the
- * session or the conversation (ids only), mail the conversation is told of
- * without a turn (`notice`, dc-t312), nothing yet (`{}`, the hold ran out),
- * or a failure that hands the conversation to the Status poll: no answer, a
- * refusal, an answer not understood, or a conversation devcorner does not
- * know. Or that devcorner is updating, and asks to be left alone `after` ms.
- * Or that the session the conversation works as is not live any more
- * (`notLive`), so nothing would wake it: the window leaves it out of its
- * holds until its next turn or session.
- */
-export type Held =
-  | { kind: "wake"; session: string; id: string }
-  | { kind: "notice"; id: string }
-  | { kind: "claim" }
-  | { kind: "chat"; chat: string }
-  | { kind: "launch"; launch: string }
-  | { kind: "reload" }
-  | { kind: "stop"; chat: string; to: string | null }
-  | { kind: "not-live"; session: string }
-  | { kind: "empty" }
-  | { kind: "failed" }
-  | { kind: "updating"; after: number };
-
-export function readHeld(text: string): Held {
-  try {
-    const v: unknown = JSON.parse(text);
-    if (typeof v !== "object" || v === null || Array.isArray(v)) {
-      return { kind: "failed" };
-    }
-    const o = v as Record<string, unknown>;
-    if ("session" in o && o.session === null) return { kind: "failed" };
-    // The session this conversation works as has ended: no hold would ever
-    // wake it, so the window leaves it out of its holds until its next turn
-    // or session.
-    if (typeof o.notLive === "string")
-      return { kind: "not-live", session: o.notLive };
-    if (typeof o.wake === "string" && typeof o.id === "string") {
-      return { kind: "wake", session: o.wake, id: o.id };
-    }
-    if (typeof o.notice === "string") return { kind: "notice", id: o.notice };
-    // The session the conversation works as changed (dc-t588): a Status says
-    // the one it kept from its start.
-    if (typeof o.claim === "string") return { kind: "claim" };
-    // Words from devcorner's page wait for this window's window chat: ids
-    // only, fetched with ChatParts.
-    if (typeof o.chat === "string") return { kind: "chat", chat: o.chat };
-    // A window chat to start on this machine, asked from devcorner's page:
-    // the launch's number alone, taken with LaunchTake.
-    if (typeof o.launch === "string")
-      return { kind: "launch", launch: o.launch };
-    // Its person asked this window to reload its plugin: a Status
-    // says the ask, which `reloadWhenIdle` takes.
-    if (typeof o.reload === "string") return { kind: "reload" };
-    // devcorner's page moves the window chat this window mirrors to
-    // devcorner, or to a window on another machine (`to`, its name), and its
-    // person stopped this window first: what `stopForMove` acts on. A
-    // devcorner that names no machine moved it to devcorner.
-    if (typeof o.stop === "string")
-      return {
-        kind: "stop",
-        chat: o.stop,
-        to: typeof o.to === "string" ? o.to : null,
-      };
-    return { kind: "empty" };
-  } catch {
-    return { kind: "failed" };
-  }
-}
-
-/** How long to leave devcorner alone after `failures` failed asks in a row. */
-export function backoff(failures: number): number {
-  return Math.min(DOWN_MS * 2 ** Math.max(0, failures - 1), MAX_DOWN_MS);
-}
-
-function isStatus(v: unknown): v is Status {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    typeof (v as Status).known === "boolean"
-  );
-}
-
-/** Whether devcorner's answer is a light status: the session part alone, for a read on a timer. */
-function isStatusLight(v: unknown): v is StatusLight {
-  return (
-    typeof v === "object" && v !== null && (v as StatusLight).light === true
-  );
-}
-
-/**
- * A stored status with what a light read said: its session, its
- * mail and the reload ask. Null for no stored status yet, which only a full
- * read fills.
- */
-export function withLight(
-  before: Status | null,
-  light: StatusLight,
-): Status | null {
-  if (before === null) return null;
-  return {
-    ...before,
-    repo: light.repo,
-    session: light.session,
-    waitingChat: light.waitingChat ?? null,
-    waitingChatAt: light.waitingChatAt ?? null,
-    conversation: light.conversation ?? null,
-    ...(light.reload !== undefined ? { reload: light.reload } : {}),
-  };
 }
 
 let lastAt = 0;
@@ -3017,7 +1394,7 @@ async function signOut($: Engine): Promise<string> {
         Authorization: `Bearer ${held.token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ hook_event_name: "SignOut" }),
+      body: JSON.stringify(signOutEvent()),
     });
     // Only devcorner's own word counts: an older one, which knows no
     // SignOut, answers 204 and revokes nothing.
@@ -3097,7 +1474,7 @@ async function whoLine($: Engine, held: Token): Promise<string | null> {
         Authorization: `Bearer ${held.token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ hook_event_name: "Who" }),
+      body: JSON.stringify(whoEvent()),
     });
     if (!res.ok) return null;
     return whoText(JSON.parse(res.text), held.from);
@@ -3246,11 +1623,10 @@ function sentText(status: number, body: unknown): string {
 async function sendAsYou($: Engine, words: string): Promise<string> {
   const read = readSend(words);
   if (!read) return SEND_USAGE;
-  const posted = await postAsYou(
-    $,
-    { hook_event_name: "Send", ...sendBody(read) },
-    { command: "/dc send", nothing: "nothing was sent" },
-  );
+  const posted = await postAsYou($, sendEvent(sendBody(read)), {
+    command: "/dc send",
+    nothing: "nothing was sent",
+  });
   return typeof posted === "string"
     ? posted
     : sentText(posted.status, posted.body);
@@ -3320,11 +1696,10 @@ function askedText(status: number, body: unknown): string {
 async function askAsYou($: Engine, words: string): Promise<string> {
   const read = readAsk(words);
   if (!read) return ASK_USAGE;
-  const posted = await postAsYou(
-    $,
-    { hook_event_name: "Send", ...read, ask: true },
-    { command: "/dc ask", nothing: "nothing was asked" },
-  );
+  const posted = await postAsYou($, askEvent(read), {
+    command: "/dc ask",
+    nothing: "nothing was asked",
+  });
   return typeof posted === "string"
     ? posted
     : askedText(posted.status, posted.body);
@@ -3379,18 +1754,6 @@ async function postEvent(
   });
 }
 
-/**
- * Who started a turn, as `Turn` says it (dc-t312): the plugin's wake, for the
- * message its prompt was submitted for; the harness, for a prompt Claude Code
- * or another plugin made (`turnWords`), which is no turn the person typed and
- * so never starts the hour's wakes over; else the person, by typing or by
- * `/dc <words>`, which are their own words. Only a message id is sent.
- */
-export type TurnBy =
-  | { by: "wake"; for: string }
-  | { by: "person" }
-  | { by: "harness" };
-
 /** The plugin's wake as a turn's `TurnBy`, for the message its prompt was submitted for; null when no wake started it. */
 export function wakeBy(
   wakingFor: string | null,
@@ -3413,11 +1776,7 @@ async function postTurn($: Engine, turnId: string, by: TurnBy): Promise<void> {
   try {
     const held = await tokenOf($);
     if (!held) return;
-    const res = await postEvent($, held.token, {
-      hook_event_name: "Turn",
-      turn_id: turnId,
-      ...by,
-    });
+    const res = await postEvent($, held.token, turnEvent(turnId, by));
     if (res.status !== 200) return;
     const answer = JSON.parse(res.text) as { cleared?: unknown };
     if (Array.isArray(answer.cleared) && answer.cleared.length > 0) {
@@ -3463,11 +1822,10 @@ function namedText(status: number, body: unknown): string {
  */
 async function nameHere($: Engine, words: string): Promise<string> {
   const name = words.trim();
-  const posted = await postAsYou(
-    $,
-    { hook_event_name: "Name", name },
-    { command: "/dc name", nothing: "nothing was named" },
-  );
+  const posted = await postAsYou($, nameEvent(name), {
+    command: "/dc name",
+    nothing: "nothing was named",
+  });
   if (typeof posted === "string") return posted;
   if (posted.status === 200) await refresh($, true).catch(() => undefined);
   return namedText(posted.status, posted.body);
@@ -3537,7 +1895,7 @@ async function machineHere($: Engine, words: string): Promise<string> {
   const name = words.trim();
   const posted = await postAsYou(
     $,
-    { hook_event_name: "Machine", ...(name ? { name } : {}) },
+    machineEvent(name),
     name
       ? { command: "/dc machine", nothing: "nothing was renamed" }
       : { command: "/dc machine", nothing: "its name could not be read" },
@@ -3547,6 +1905,24 @@ async function machineHere($: Engine, words: string): Promise<string> {
     await refresh($, true).catch(() => undefined);
   }
   return machineText(posted.status, posted.body, name !== "");
+}
+
+/**
+ * /dc shell on, off and status: turns this machine's switch for shell lines
+ * from its window chat pages on or off, the person's word at the laptop,
+ * posted as the hook route's Shell with the machine's own token, the one way
+ * besides the page's own Turn on and Turn off; alone or with status, says it.
+ */
+async function shellHere($: Engine, words: string): Promise<string> {
+  const asked = shellArg(words);
+  if (asked === undefined) return SHELL_USAGE;
+  const posted = await postAsYou($, shellEvent(asked), {
+    command: "/dc shell",
+    nothing:
+      asked === null ? "its switch could not be read" : "nothing was changed",
+  });
+  if (typeof posted === "string") return posted;
+  return shellText(posted.status, posted.body, asked);
 }
 
 /** A paste whole, as the hook route's Paste gives it (dc-t490). */
@@ -3593,11 +1969,10 @@ export function pasteRead(v: unknown): PasteRead | null {
  * conversation's sessions wrote, else the person's newest.
  */
 async function readPaste($: Engine, id?: string): Promise<PasteGot> {
-  const posted = await postAsYou(
-    $,
-    { hook_event_name: "Paste", ...(id ? { id } : {}) },
-    { command: "/dc paste", nothing: "nothing was copied" },
-  );
+  const posted = await postAsYou($, pasteEvent(id), {
+    command: "/dc paste",
+    nothing: "nothing was copied",
+  });
   if (typeof posted === "string") return { problem: posted };
   const answer = (posted.body ?? {}) as { paste?: unknown; error?: unknown };
   if (posted.status === 200) {
@@ -3652,15 +2027,6 @@ async function copyPaste(
 /** A title on one line, cut at a word to `max` cells (`cutAtWord`). */
 const clip = (text: string, max: number) =>
   cutAtWord(oneLine(text), max) ?? "…";
-
-/** How long ago, in a few characters: "just now", "5 min ago", "2 h ago", "3 d ago". */
-export function agoText(at: number, now: number): string {
-  const minutes = Math.floor((now - at) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours} h ago` : `${Math.floor(hours / 24)} d ago`;
-}
 
 /** What /dc paste says when its words are not a paste's id. */
 export const PASTE_USAGE =
@@ -3766,11 +2132,10 @@ export function pastesText(
 
 /** /dc pastes (dc-t490): the person's kept pastes, from the hook route's Pastes. */
 async function listPastes($: Engine): Promise<string> {
-  const posted = await postAsYou(
-    $,
-    { hook_event_name: "Pastes" },
-    { command: "/dc pastes", nothing: "nothing was listed" },
-  );
+  const posted = await postAsYou($, pastesEvent(), {
+    command: "/dc pastes",
+    nothing: "nothing was listed",
+  });
   if (typeof posted === "string") return posted;
   const now = await $.clock.now().catch(() => undefined);
   return pastesText(posted.status, posted.body, now);
@@ -4346,6 +2711,7 @@ async function reloadIdle($: Engine): Promise<boolean> {
     wokeAt !== null ||
     typedHolding(await $.clock.now()) ||
     commandFromPage !== null ||
+    shellFromPage !== null ||
     pageWords.length > 0 ||
     asks.size > 0
   )
@@ -4542,23 +2908,24 @@ async function fetchStatus(
         Authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        hook_event_name: "Status",
-        repo,
-        session_id: sessionId,
-        cwd,
-        ...(moved ? { branch } : {}),
-        ...(stated !== null ? { claim: stated } : {}),
-        ...(guessed ? { claim_from: "call" } : {}),
-        ...(saysPlugin ? { plugin: PLUGIN_VERSION } : {}),
-        ...(reloaded !== null ? { reloaded } : {}),
-        ...(asks.picture ? { expanded: true } : {}),
-        ...(asks.now ? { now: true } : {}),
-        ...(asks.others ? { others: true } : {}),
-        ...(idleMirror ? { waitingChat: true } : {}),
-        ...(light ? { light: true } : {}),
-        ...(telling !== null ? { delivery: telling } : {}),
-      }),
+      body: JSON.stringify(
+        statusEvent({
+          repo,
+          sessionId,
+          cwd,
+          branch: moved ? branch! : null,
+          claim: stated,
+          claimFromCall: guessed,
+          plugin: saysPlugin ? PLUGIN_VERSION : null,
+          reloaded,
+          expanded: asks.picture === true,
+          now: asks.now === true,
+          others: asks.others === true,
+          waitingChat: idleMirror,
+          light,
+          delivery: telling,
+        }),
+      ),
     });
     // Said once: a helper that ended again is said again.
     if (telling !== null && res.ok) {
@@ -4848,31 +3215,16 @@ async function waitOnce($: Engine): Promise<Held> {
         Authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        hook_event_name: "Wait",
-        session_id: await $.session.id(),
-        timeout: HOLD_MS,
-        // This plugin can start Claude Code sessions for window chats
-        // (`takeLaunch`), and revive a chat's parked background session
-        // (`claude respawn`): devcorner keeps this window as a launcher of
-        // the machine its token is.
-        launcher: true,
-        revive: true,
-        // The window chat it mirrors, which only this copy keeps online, and
-        // the turn it still owes devcorner.
-        ...(said !== null ? { mirror: said } : {}),
-        // This plugin reads the answer that says the session it works as is
-        // not live (`{notLive}`), and leaves that session out of its next
-        // holds (`aside`).
-        readsNotLive: true,
-        // The session devcorner said is not live, left out of the hold while
-        // the conversation alone is held (`sessionAside`).
-        ...(sessionAside !== null ? { aside: sessionAside } : {}),
-        ...(from ? { cursor: from } : {}),
-        // The newest woken for in each store (dc-t312): the held request
-        // holds on two, each of which reads only its own ids.
-        ...(each.length > 0 ? { cursors: each } : {}),
-      }),
+      body: JSON.stringify(
+        waitEvent({
+          sessionId: await $.session.id(),
+          timeout: HOLD_MS,
+          mirror: said,
+          aside: sessionAside,
+          cursor: from,
+          cursors: each,
+        }),
+      ),
     });
     if (res.ok) return readHeld(res.text);
     const after = updatingFor(res);
@@ -5523,12 +3875,14 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     // Never over what the person is typing: their own prompt's hook hands
     // the message over, and if they leave the draft, the next ask wakes.
     // Nor while a command from the page runs alone: a switch it asks the
-    // page about holds its turn until the person answers there.
+    // page about holds its turn until the person answers there; nor while a
+    // shell line from the page runs, which runs alone.
     const draft = await $.prompt.read();
     if (
       draft.text.trim() === "" &&
       (await read($, turn)) === null &&
-      commandFromPage === null
+      commandFromPage === null &&
+      shellFromPage === null
     ) {
       // The session, or the conversation with none (dc-t312): `nextStep`
       // woke for one of them.
@@ -5644,11 +3998,7 @@ async function flushCapacity($: Engine): Promise<void> {
         Authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        hook_event_name: "Capacity",
-        session_id: await $.session.id(),
-        rate_limits: body,
-      }),
+      body: JSON.stringify(capacityEvent(await $.session.id(), body)),
     });
     if (!res.ok) {
       capacityNext = at + DOWN_MS;
@@ -5896,13 +4246,11 @@ async function recallFor(
       recalling.add(key);
       mine = true;
     }
-    return await askLine($, held.token, {
-      hook_event_name: "Recall",
-      session_id: await $.session.id(),
-      ...(call.agentId ? { agent_id: call.agentId } : {}),
-      ...(call.tool_use_id ? { tool_use_id: call.tool_use_id } : {}),
-      ...asked,
-    });
+    return await askLine(
+      $,
+      held.token,
+      recallEvent(await $.session.id(), call, asked),
+    );
   } catch {
     await quietRecalls($);
     return null;
@@ -6038,11 +4386,11 @@ async function askMemory(
     if ((await $.clock.now()) < recallQuietUntil) return null;
     const held = await tokenOf($);
     if (!held) return null;
-    return await askLine($, held.token, {
-      hook_event_name: "Memory",
-      session_id: await $.session.id(),
-      ...(call.agentId ? { agent_id: call.agentId } : {}),
-    });
+    return await askLine(
+      $,
+      held.token,
+      memoryEvent(await $.session.id(), call),
+    );
   } catch {
     await quietRecalls($);
     return null;
@@ -6094,13 +4442,11 @@ async function delivered(
   try {
     const held = await tokenOf($);
     if (!held || items.length === 0) return;
-    await postHook($, held.token, {
-      hook_event_name: "Recall",
-      delivered: true,
-      session_id: await $.session.id(),
-      ...(window ? { agent_id: window } : {}),
-      items,
-    });
+    await postHook(
+      $,
+      held.token,
+      recalledEvent(await $.session.id(), window, items),
+    );
   } catch {
     // Unsaid is safe.
   }
@@ -6487,13 +4833,19 @@ interface PageCommand {
 /**
  * The person's words from devcorner's page, as a post's answer gives them:
  * what to type, and the files to fetch first; or a slash command, which the
- * window runs alone (`runPageCommand`), never typed in.
+ * window runs alone (`runPageCommand`), never typed in; or a shell line,
+ * which the window runs alone in its shell (`runPageShell`), never typed in
+ * either, or one devcorner refused, which runs nothing.
  */
 interface PageWords {
   key: string;
   text: string;
   files: PageFile[];
   command: PageCommand | null;
+  /** The command of a shell line devcorner marked as the person's own (`WindowWords.shell`): what follows the `!`. Null for words and a slash command. */
+  shell: string | null;
+  /** Why devcorner refused a shell line it held for the window (the answer's `refused`): it runs nothing, and the window says why. Null for any other. */
+  refused: string | null;
   /** When the person said them, by devcorner's clock (ms); null from an older devcorner. */
   at: number | null;
 }
@@ -7773,23 +6125,11 @@ async function postMirror(
   try {
     const says = await saysOfWindow($, m, payload);
     const holds = pageHeld !== null;
-    const res = await postEvent($, held.token, {
-      hook_event_name: "ChatParts",
-      thread: payload.thread,
-      turn: payload.turn,
-      ...(payload.begin ? { begin: payload.begin } : {}),
-      ...(payload.join.length > 0 ? { join: payload.join } : {}),
-      ...(Object.keys(payload.held).length > 0 ? { held: payload.held } : {}),
-      parts: payload.parts,
-      post: payload.post,
-      ...(payload.end ? { end: payload.end } : {}),
-      // Every post says whether a Stop in the window holds the page's words,
-      // so the page can tell its person to type there (`tellHolds`).
-      holds,
-      // The copy that posts: devcorner refuses one the chat is not bound to.
-      generation: GENERATION,
-      ...says,
-    });
+    const res = await postEvent(
+      $,
+      held.token,
+      chatPartsEvent(payload, holds, GENERATION, says),
+    );
     // devcorner refused the post itself (its shape, its size): it would
     // refuse it again, so it is not tried again and held ahead of the posts
     // after it. A turn's end lost so is said on the page (`mirrorSaid`).
@@ -7798,6 +6138,7 @@ async function postMirror(
       stop?: unknown;
       background?: unknown;
       words?: unknown;
+      refused?: unknown;
       answers?: unknown;
       code?: unknown;
       error?: unknown;
@@ -7874,8 +6215,14 @@ async function postMirror(
       const now = await $.clock.now();
       // One the window took alone, or joined to its turn, is never taken
       // again, though an answer sent before devcorner heard of it names it.
-      pageWords = pageWordsOf(body.words).filter(
-        (w) => !takenAlone.has(w.key) && !handedFromPage.has(w.key),
+      pageWords = [
+        ...pageWordsOf(body.words),
+        ...pageRefusalsOf(body.refused),
+      ].filter(
+        (w) =>
+          !takenAlone.has(w.key) &&
+          !handedFromPage.has(w.key) &&
+          !shellsRun.has(w.key),
       );
       for (const w of pageWords)
         if (!pageHeardAt.has(w.key)) pageHeardAt.set(w.key, now);
@@ -8283,13 +6630,22 @@ function endSession($: Engine): void {
 // A background agent's permission in a window is the exception: Claude Code
 // draws its dialog only once every PermissionRequest hook has returned, so a
 // hook that waited on the page kept the window blank for as long as it
-// waited (2 min 42 s on 2.1.326). Such an ask goes to the page as one
-// answered in the window alone (`windowOnly`), and the hook returns at once.
-// Every subagent's ask in a window is: nothing the plugin hears says for sure
-// whether an agent runs in the background (its definition may force it,
-// Ctrl+B may move it there mid-run), and a dialog held for the page is the
-// window left blank, while one the page cannot answer is only the page's
-// loss. A background session (`claude --bg`) has no window anyone watches,
+// waited (2 min 42 s on 2.1.326, still so on 2.1.333). Such an ask goes to
+// the page as one answered in the window alone (`windowOnly`), and the hook
+// returns at once. Every subagent's ask in a window someone can see is:
+// nothing the plugin hears says for sure whether an agent runs in the
+// background (its definition may force it, Ctrl+B may move it there
+// mid-run), and a dialog held for the page is the window left blank, while
+// one the page cannot answer is only the page's loss. A window nobody can see
+// has nobody to leave blank (`windowUnseen`): its terminal says it is not
+// focused, or it runs in a `screen` or `tmux` session with no client
+// attached. There a subagent's ask waits for the page, with a row above the
+// prompt saying so (`unseenAsk`), until the window is seen again: the
+// engine's `focus` turning `focused`, heard at once, or a look every
+// `UNSEEN_LOOK_MS` (`lookUnseen`) finding it focused or attached, hands it to
+// the window (`giveAskToWindow`), whose dialog then shows at once. A terminal
+// that says nothing of its focus (`unknown`) outside a multiplexer counts as
+// seen. A background session (`claude --bg`) has no window anyone watches,
 // so there the reason does not hold: its subagent's asks wait for the page as
 // the main loop's do (`Mirror.background`), but only up to
 // `BACKGROUND_ASK_HOLD_MS`: Claude Code draws that dialog once the hook
@@ -8312,15 +6668,20 @@ function endSession($: Engine): void {
 // posts a look that takes it (`holdForPage`): a hook's own time is bounded
 // (10 s) but time inside a `$` call is not, so the page may answer for as
 // long as the window's dialog waits (a background session's subagent's ask,
-// which has no dialog until its hook returns, for `BACKGROUND_ASK_HOLD_MS`).
+// or one in a window nobody sees, which has no dialog until its hook
+// returns, for `BACKGROUND_ASK_HOLD_MS`).
 // Only a tool's name and its label go, never its input whole nor anything it
 // read or wrote.
 
 /** Where holds fail, how soon a turn asks devcorner for the page's answer instead; each look after waits half as long again, up to `ASK_LOOK_MAX_MS`. */
 export const ASK_LOOK_MS = 1_500;
 export const ASK_LOOK_MAX_MS = 15_000;
-/** How long a background session's subagent's permission ask waits for the page before its hook returns and the session's own dialog takes it. Long, as the person is often away and the page is where they answer. */
+/** How long a subagent's permission ask in a background session, or in a window nobody sees, waits for the page before its hook returns and the window's own dialog takes it. Long, as the person is often away and the page is where they answer. */
 export const BACKGROUND_ASK_HOLD_MS = 30 * 60_000;
+/** How often a subagent's ask held for the page while nobody sees its window looks again whether anyone does (`windowUnseen`): an engine read and a local command, never a devcorner call. */
+export const UNSEEN_LOOK_MS = 2_500;
+/** How long a multiplexer's answer to whether a client is attached may take; past it, or failing, the window counts as seen. */
+const ATTACHED_RUN_MS = 2_000;
 /** The most questions, options of one, and characters of one option's label the page is sent, as devcorner keeps no more (src/agent/laptop-asks.ts): a question past them is answered in the window alone. */
 const ASK_MAX_QUESTIONS = 4;
 const ASK_MAX_OPTIONS = 4;
@@ -8566,8 +6927,9 @@ async function holdWhile(
 
 /**
  * Turns an ask still waiting on the page into the window's alone, as its hold
- * ran out (`BACKGROUND_ASK_HOLD_MS`): the page is told, so it drops its buttons
- * for an answer that can no longer land, and the hook's wait ends.
+ * ran out (`BACKGROUND_ASK_HOLD_MS`) or its window was seen again
+ * (`windowSeen`): the page is told, so it drops its buttons for an answer
+ * that can no longer land, and the hook's wait ends.
  */
 function giveAskToWindow($: Engine, id: string): void {
   const pending = asks.get(id);
@@ -8580,6 +6942,120 @@ function giveAskToWindow($: Engine, id: string): void {
   pending.ask = { ...pending.ask, windowOnly: true };
   sayAsk($, { id, state: "open", ask: pending.ask });
   pending.done(null);
+}
+
+/** The subagents' permission asks held for the page while nobody sees this window, each by its id with its tool; the row above the prompt names the first. */
+const unseenAsks = new Map<string, string>();
+let unseenLook: Timer | undefined;
+
+/**
+ * Whether nobody can see this window: its terminal says it is not focused, or
+ * it runs in a `screen` or `tmux` session no client is attached to, whatever
+ * focus its terminal last reported before the client went. A terminal that
+ * says nothing of its focus (`unknown`, as inside `screen`) counts as seen
+ * outside a multiplexer, so a window nobody can explain is never left blank.
+ * Measured on Claude Code 2.1.333.
+ */
+async function windowUnseen($: Engine): Promise<boolean> {
+  const focus = await $.state
+    .get({ plugin: "engine", key: "focus" })
+    .catch((error: unknown) => {
+      $.ui.log(`reading the terminal's focus failed: ${errorText(error)}`, {
+        to: "debug",
+      });
+      return "unknown";
+    });
+  return focus === "blurred" || (await multiplexerDetached($));
+}
+
+/**
+ * Whether the `screen` or `tmux` session this window runs in has no client
+ * attached: `screen -ls <STY>` says `(Detached)` (`(Multi, detached)` for a
+ * multiuser one), or tmux's
+ * `#{session_attached}` is 0. False outside one, and when the command fails
+ * or is slow, so a doubt leaves the ask to the window.
+ */
+async function multiplexerDetached($: Engine): Promise<boolean> {
+  const [sty, tmux, pane] = await Promise.all([
+    $.env.get("STY"),
+    $.env.get("TMUX"),
+    $.env.get("TMUX_PANE"),
+  ]);
+  const argv = sty
+    ? ["screen", "-ls", sty]
+    : tmux
+      ? [
+          "tmux",
+          "display-message",
+          "-p",
+          ...(pane ? ["-t", pane] : []),
+          "#{session_attached}",
+        ]
+      : null;
+  if (argv === null) return false;
+  try {
+    const ran = await $.process.run(argv, { timeoutMs: ATTACHED_RUN_MS });
+    // `screen -ls` exits non-zero even as it lists the session, so its words
+    // alone tell.
+    if (sty) return /detached\)/i.test(ran.stdout);
+    return ran.exitCode === 0 && ran.stdout.trim() === "0";
+  } catch (error) {
+    $.ui.log(
+      `asking ${argv[0]} whether it is attached failed: ${errorText(error)}`,
+      {
+        to: "debug",
+      },
+    );
+    return false;
+  }
+}
+
+/** Holds ask `id`, of `tool`, for the page while nobody sees the window: the row above the prompt says so, and the window is looked at until it is seen. */
+async function holdUnseen($: Engine, id: string, tool: string): Promise<void> {
+  unseenAsks.set(id, tool);
+  lookUnseen($);
+  await sayUnseen($);
+}
+
+/** Lets go of ask `id` held while nobody saw the window, once its wait ended however it did. */
+async function letGoUnseen($: Engine, id: string): Promise<void> {
+  if (!unseenAsks.delete(id)) return;
+  if (unseenAsks.size === 0) {
+    unseenLook?.cancel();
+    unseenLook = undefined;
+  }
+  await sayUnseen($);
+}
+
+/**
+ * Says the first held ask's tool on the row above the prompt, or nothing. A
+ * write that fails costs only the row, never the ask's wait or the page's
+ * answer, so it is logged and the hook goes on.
+ */
+async function sayUnseen($: Engine): Promise<void> {
+  const first = unseenAsks.values().next();
+  await update($, unseenAsk, () => (first.done ? null : first.value)).catch(
+    (error: unknown) =>
+      $.ui.log(`the row's held ask was not said: ${errorText(error)}`, {
+        to: "debug",
+      }),
+  );
+}
+
+/** Looks again in `UNSEEN_LOOK_MS` whether anyone sees the window, while an ask is held for that, handing every such ask to the window once someone does. */
+function lookUnseen($: Engine): void {
+  if (unseenLook !== undefined) return;
+  unseenLook = $.clock.after(UNSEEN_LOOK_MS, async () => {
+    unseenLook = undefined;
+    if (unseenAsks.size === 0) return;
+    if (await windowUnseen($)) lookUnseen($);
+    else windowSeen($);
+  });
+}
+
+/** Someone sees the window: each ask held for the page meanwhile is the window's, whose dialog shows once its hook returns. */
+function windowSeen($: Engine): void {
+  for (const id of [...unseenAsks.keys()]) giveAskToWindow($, id);
 }
 
 /** Closes an ask still open, saying how to the page: answered (where, and in a few words), or with no answer. */
@@ -9300,6 +7776,7 @@ function pageWordsOf(given: unknown[]): PageWords[] {
       text?: unknown;
       files?: unknown;
       command?: unknown;
+      shell?: unknown;
       at?: unknown;
     } | null;
     if (
@@ -9342,10 +7819,44 @@ function pageWordsOf(given: unknown[]): PageWords[] {
                 args: typeof command.args === "string" ? command.args : "",
               }
             : null,
+        shell:
+          typeof one.shell === "string" && one.shell.trim() !== ""
+            ? one.shell.trim()
+            : null,
+        refused: null,
         at:
           typeof one.at === "number" && Number.isFinite(one.at) ? one.at : null,
       },
     ];
+  });
+}
+
+/**
+ * The person's shell lines devcorner refused as the window took them (the
+ * answer's `refused`: the machine's switch went off while they waited), each
+ * by its key with why. The window takes each alone in its place after the
+ * words (`runPageShell`): it runs nothing, says why, and answers it as a turn
+ * of its own, so the page shows the line and why and it waits no more.
+ */
+function pageRefusalsOf(given: unknown): PageWords[] {
+  return (Array.isArray(given) ? given : []).flatMap((r) => {
+    const one = r as { key?: unknown; why?: unknown } | null;
+    return one !== null &&
+      typeof one === "object" &&
+      typeof one.key === "string" &&
+      typeof one.why === "string"
+      ? [
+          {
+            key: one.key,
+            text: "",
+            files: [],
+            command: null,
+            shell: null,
+            refused: one.why.trim() || "devcorner refused it",
+            at: null,
+          },
+        ]
+      : [];
   });
 }
 
@@ -9389,14 +7900,9 @@ async function fetchPageFile(
   const conversation = await $.session.id();
   const path = pageFilePath(await stateEnvOf($), conversation, file);
   if (!path) return missed("no folder to keep it in");
-  const event = JSON.stringify({
-    hook_event_name: "ChatFile",
-    thread,
-    file: file.id,
-    raw: true,
-    generation: GENERATION,
-    session_id: conversation,
-  });
+  const event = JSON.stringify(
+    chatFileEvent(thread, file.id, GENERATION, conversation),
+  );
   try {
     const ran = await $.process.run(
       [
@@ -9478,6 +7984,7 @@ async function typePageWords($: Engine): Promise<void> {
     (pageWords.length > 0 || movedFromPage !== null) &&
     backgroundedFromPage === null &&
     commandFromPage === null &&
+    shellFromPage === null &&
     pageHeld === null &&
     endingTurn === null &&
     !fetchingPage;
@@ -9532,7 +8039,10 @@ async function typePageWords($: Engine): Promise<void> {
     return;
   }
   if (takesAlone(pageWords[0]!)) {
-    await runPageCommand($, pageWords.shift()!);
+    const alone = pageWords.shift()!;
+    await (alone.shell !== null || alone.refused !== null
+      ? runPageShell($, alone)
+      : runPageCommand($, alone));
     return;
   }
   const message = pageWords.shift()!;
@@ -9809,7 +8319,8 @@ async function joinPageWords<
       stoppedFromPage === at ||
       backgroundedFromPage === at ||
       typedHolding(now) ||
-      commandFromPage !== null
+      commandFromPage !== null ||
+      shellFromPage !== null
     )
       return [];
     const ones: { key: string; text: string }[] = [];
@@ -10016,10 +8527,14 @@ function commandTurn(
  * Whether the window takes one of the page's messages alone, never joined
  * with words: a slash command, and words that begin with a slash all the
  * same (said before devcorner marked commands, or moved here from another
- * chat), which Claude Code refuses from a plugin.
+ * chat), which Claude Code refuses from a plugin; and a shell line, run or
+ * refused.
  */
 const takesAlone = (w: PageWords): boolean =>
-  w.command !== null || w.text.trimStart().startsWith("/");
+  w.command !== null ||
+  w.shell !== null ||
+  w.refused !== null ||
+  w.text.trimStart().startsWith("/");
 
 /** The keys of the page's messages the window took alone (`runPageCommand`), so none is taken twice, though an answer sent before devcorner heard of it names it; dropped as mirroring stops (`leaveMirror`). */
 const takenAlone = new Set<string>();
@@ -10101,6 +8616,262 @@ async function runPageCommand($: Engine, words: PageWords): Promise<void> {
 }
 
 /**
+ * The key of the page's shell line the window runs now, or whose turn waits
+ * to be posted: held from its take until its turn is posted, so no other call
+ * types or joins the page's words meanwhile and the chat keeps the line in
+ * the order it was said. Null while none.
+ */
+let shellFromPage: string | null = null;
+
+/**
+ * The keys of the page's shell lines this window ran, kept for its life:
+ * unlike `takenAlone`, a change of mirror (a rejoin, `/dc chat off` and on)
+ * forgets none, so a line whose turn devcorner never heard of, and still
+ * hands as waiting, is not taken again. A copy a reload started knows them
+ * from the plugin's store (`shellKeptKey`).
+ */
+const shellsRun = new Set<string>();
+
+/** How often a shell line's turn looks again for the window's own turn to end, which it never goes in the middle of. */
+const SHELL_POST_RETRY_MS = 2_000;
+
+/**
+ * The plugin's store key that keeps a shell line this window ran, by its
+ * chat and its key, from just before it starts until devcorner took its
+ * turn: a line whose chat was off as it ended posts its turn when a mirror
+ * of that chat opens again (`postKeptShells`), and a copy a reload or a
+ * restart started, which devcorner still hands the line, never runs it again
+ * (`runPageShell`).
+ */
+const shellKeptKey = (thread: string, key: string) =>
+  `shellRan:${thread}:${key}`;
+
+/** A shell line kept in the plugin's store (`shellKeptKey`): the person's line, when it started, and what it came to, null until it ended. */
+interface KeptShell {
+  line: string;
+  at: number;
+  end: CommandEnd | null;
+}
+
+/**
+ * How long a kept line with no end yet may still be running in another copy
+ * of the plugin on this machine (a window its chat was taken over from):
+ * past its limit and a margin, a reload or a restart cut it off.
+ */
+const SHELL_RUNNING_MS = SHELL_LINE_MS + 30_000;
+
+/** What a kept line whose window stopped as it ran (a reload or a restart) came to: it is never run again. */
+const SHELL_CUT_OFF: CommandEnd = {
+  text: "Not finished in the window: it stopped (a reload or a restart) while the line ran, so its output was not kept. It was not run again.",
+  outcome: "failed",
+};
+
+/** A shell line as the plugin's store kept it, or null for anything else. */
+function keptShellOf(value: unknown): KeptShell | null {
+  const kept = value as { line?: unknown; at?: unknown; end?: unknown } | null;
+  if (
+    kept === null ||
+    typeof kept !== "object" ||
+    typeof kept.line !== "string"
+  )
+    return null;
+  const end = kept.end as { text?: unknown; outcome?: unknown } | null;
+  return {
+    line: kept.line,
+    at: typeof kept.at === "number" ? kept.at : 0,
+    end:
+      end !== null &&
+      typeof end === "object" &&
+      typeof end.text === "string" &&
+      (end.outcome === "done" || end.outcome === "failed")
+        ? { text: end.text, outcome: end.outcome }
+        : null,
+  };
+}
+
+/** What a kept line came to by `now`: its end, `SHELL_CUT_OFF` for one with none past `SHELL_RUNNING_MS`, else null while it may still run. */
+const keptEnd = (kept: KeptShell, now: number): CommandEnd | null =>
+  kept.end ?? (now - kept.at > SHELL_RUNNING_MS ? SHELL_CUT_OFF : null);
+
+/**
+ * As a mirror of a chat opens (`mirrorOpened`), posts the turn of each shell
+ * line the store keeps for it (`shellKeptKey`) that ended: one whose chat
+ * was off, or mirrored by another copy, as it ended, or one a restart cut
+ * off. A line this copy runs or takes now (`runPageShell`) posts its own, and
+ * one that may still run in another copy is left to its handing.
+ */
+async function postKeptShells($: Engine, thread: string): Promise<void> {
+  const prefix = shellKeptKey(thread, "");
+  for (const name of await $.store.keys()) {
+    if (!name.startsWith(prefix)) continue;
+    const key = name.slice(prefix.length);
+    const kept = keptShellOf(await $.store.get(name));
+    if (kept === null || shellFromPage === key || takenAlone.has(key)) continue;
+    const end = keptEnd(kept, await $.clock.now());
+    if (end === null) continue;
+    takenAlone.add(key);
+    shellsRun.add(key);
+    postShellTurn($, thread, key, kept.line, end);
+  }
+}
+
+/**
+ * Takes a shell line from the page alone, once (`takesAlone`): devcorner
+ * marked it as the person's own (`PageWords.shell`), so it runs, alone, in
+ * the window's shell (`runShellLine`), never typed in for the model; or
+ * devcorner refused it as the window took it (`PageWords.refused`), so it
+ * runs nothing and the window says why. Either way the person's line and what
+ * it came to go to the chat as a turn of its own (`commandTurn`), so it never
+ * waits again and the messages after it go on. A line the plugin's store
+ * keeps (`shellKeptKey`) ran already, in this copy before a reload or in
+ * another: it is never run again, and its kept turn is posted once it ended.
+ */
+async function runPageShell($: Engine, words: PageWords): Promise<void> {
+  // Held before any wait: another call that finds the page's words now must
+  // not type the next one while this line starts.
+  const from = mirror;
+  if (from === null) return;
+  // Its chat's opening took it from the store meanwhile (`postKeptShells`).
+  if (takenAlone.has(words.key)) {
+    void typePageWords($);
+    return;
+  }
+  shellFromPage = words.key;
+  takenAlone.add(words.key);
+  heldUntil([words.key], await $.clock.now());
+  if (words.shell === null) {
+    const why = words.refused ?? "devcorner refused it";
+    $.ui.toast(`dc: a shell line from devcorner's page was not run: ${why}`);
+    postShellTurn($, from.thread, words.key, "!", {
+      text: `Not run in the window: ${why}`,
+      outcome: "failed",
+    });
+    return;
+  }
+  const keptAs = shellKeptKey(from.thread, words.key);
+  const keptNow = async () =>
+    keptShellOf(await $.store.get(keptAs).catch(() => undefined));
+  let kept = await keptNow();
+  if (kept !== null) {
+    shellsRun.add(words.key);
+    // One still running in the copy its chat was taken from is waited for.
+    while (kept !== null && keptEnd(kept, await $.clock.now()) === null) {
+      await new Promise<void>((done) =>
+        $.clock.after(SHELL_POST_RETRY_MS, done),
+      );
+      kept = await keptNow();
+    }
+    // Gone meanwhile: the copy that ran it had its turn taken.
+    if (kept === null) {
+      if (shellFromPage === words.key) shellFromPage = null;
+      void typePageWords($);
+      return;
+    }
+    postShellTurn(
+      $,
+      from.thread,
+      words.key,
+      kept.line,
+      keptEnd(kept, await $.clock.now()) ?? SHELL_CUT_OFF,
+    );
+    return;
+  }
+  const line = shellLine(words.shell);
+  shellsRun.add(words.key);
+  // The note is what keeps a reload's copy from running it again, so a line
+  // that cannot be noted is not run.
+  const at = await $.clock.now();
+  const noted = await $.store.set(keptAs, { line, at, end: null }).then(
+    () => true,
+    () => false,
+  );
+  if (!noted) {
+    postShellTurn($, from.thread, words.key, line, {
+      text: "Not run in the window: the plugin could not note it in its store, which keeps a line from running twice.",
+      outcome: "failed",
+    });
+    return;
+  }
+  $.ui.toast(
+    `dc: running ${line} from devcorner's page in this window's shell`,
+  );
+  const end = await runShellLine($, words.shell);
+  // Left with no end when this fails: its kept turn then says it was cut
+  // off, and it is still never run again.
+  await $.store.set(keptAs, { line, at, end }).catch(() => undefined);
+  postShellTurn($, from.thread, words.key, line, end);
+}
+
+/**
+ * Runs a shell line from the page in the window's own shell (`$SHELL`, else
+ * `/bin/sh`), started on the line alone with Claude Code's environment, as a
+ * script runs, not as an interactive terminal: no interactive rc file
+ * (`~/.zshrc`, `~/.bashrc`) is read, though what a shell reads for every
+ * script still is (zsh's `~/.zshenv`, the file `$BASH_ENV` names for bash).
+ * In the window's folder, with nothing on its standard input, for at most
+ * `SHELL_LINE_MS`: what it printed and how it ended (`shellEnd`). Claude Code
+ * stops the line's whole process tree at the limit, and keeps at most its
+ * first 4 MiB of output.
+ */
+async function runShellLine($: Engine, command: string): Promise<CommandEnd> {
+  const cwd = await $.session.cwd().catch(() => undefined);
+  try {
+    const ran = await $.process.run(shellArgv(await loginShellOf($), command), {
+      ...(cwd ? { cwd } : {}),
+      stdin: "",
+      timeoutMs: SHELL_LINE_MS,
+    });
+    return shellEnd(ran);
+  } catch (error) {
+    // Stopped at the limit, or refused ($.process is the CLI's alone).
+    return shellEnd({ error: errorText(error) });
+  }
+}
+
+/**
+ * Posts a shell line's turn, whole, to the chat it came from, once the
+ * window runs no turn of its own: a turn begun beside it would end that one
+ * as interrupted on devcorner's side. A mirror of the same chat that took
+ * over meanwhile (a rejoin) posts it; with one of another chat, or none, the
+ * plugin's store keeps it (`shellKeptKey`) until a mirror of its chat opens
+ * (`postKeptShells`). Its kept line is let go once devcorner answered the
+ * post. Lets go of the hold (`shellFromPage`) as it posts, then types the
+ * page's words that waited.
+ */
+function postShellTurn(
+  $: Engine,
+  thread: string,
+  key: string,
+  line: string,
+  end: CommandEnd,
+): void {
+  const m = mirror;
+  if (m !== null && m.thread === thread && m.turn !== null) {
+    $.clock.after(SHELL_POST_RETRY_MS, () =>
+      postShellTurn($, thread, key, line, end),
+    );
+    return;
+  }
+  if (m !== null && m.thread === thread) {
+    const whole = commandTurn(m, key, line, end);
+    // Taken when it left the queue short of its last try with the chat
+    // still mirrored: one dropped there (`sendUnsent`), or refused for a
+    // chat this window no longer holds, stays kept.
+    void mirrorPost($, { whole })
+      .then(() =>
+        mirror !== m ||
+        m.unsent.includes(whole) ||
+        whole.tries >= MIRROR_END_TRIES
+          ? undefined
+          : $.store.delete(shellKeptKey(thread, key)),
+      )
+      .catch(() => undefined);
+  }
+  if (shellFromPage === key) shellFromPage = null;
+  void typePageWords($);
+}
+
+/**
  * The commands a window chat's page sends that reload the window's plugins:
  * `/reload-plugins`, and `/restart`, which a plugin cannot run: a
  * background session is restarted as itself by another launcher of its
@@ -10175,11 +8946,10 @@ export const RESTART_WAIT_MS = 75_000;
  */
 function restartNow($: Engine, thread: string, line: string): void {
   $.clock.after(0, async () => {
-    const asked = await postAsYou(
-      $,
-      { hook_event_name: "ChatRestart", thread },
-      { command: `the page's ${line}`, nothing: "nothing was restarted" },
-    );
+    const asked = await postAsYou($, chatRestartEvent(thread), {
+      command: `the page's ${line}`,
+      nothing: "nothing was restarted",
+    });
     const body = (typeof asked === "string" ? {} : (asked.body ?? {})) as {
       state?: unknown;
       words?: unknown;
@@ -10568,6 +9338,7 @@ async function mirrorOpened(
     reconnecting: false,
   })).catch(() => undefined);
   if (began) await instructWindow($, id);
+  void postKeptShells($, id).catch(() => undefined);
   // One look, whether or not the opening's answer named any words. devcorner
   // hands a chat's words in the answer of every post until a turn of the
   // window takes them, and a window's opening is often the first post after
@@ -11094,11 +9865,10 @@ async function takeLaunch($: Engine, launch: string): Promise<void> {
   // A Set iterates in insertion order: the first is the oldest.
   if (launching.size > MAX_LAUNCHING)
     launching.delete(launching.values().next().value!);
-  const taken = await postAsYou(
-    $,
-    { hook_event_name: "LaunchTake", launch },
-    { command: "a window chat's launch", nothing: "nothing was started" },
-  );
+  const taken = await postAsYou($, launchTakeEvent(launch), {
+    command: "a window chat's launch",
+    nothing: "nothing was started",
+  });
   if (typeof taken === "string" || taken.status !== 200) return;
   const body = (taken.body ?? {}) as Record<string, unknown> & {
     repo?: unknown;
@@ -11160,18 +9930,10 @@ async function takeLaunch($: Engine, launch: string): Promise<void> {
       }));
     outcome = launchOutcome(ran);
   }
-  await postAsYou(
-    $,
-    {
-      hook_event_name: "LaunchDone",
-      launch,
-      problem: outcome.problem,
-      words: outcome.words,
-      bg: outcome.bg,
-      folder: folder ?? null,
-    },
-    { command: "a window chat's launch", nothing: "its outcome was not said" },
-  );
+  await postAsYou($, launchDoneEvent(launch, outcome, folder ?? null), {
+    command: "a window chat's launch",
+    nothing: "its outcome was not said",
+  });
   $.ui.toast(
     outcome.problem === null
       ? `dc: started ${body.name} in the background for devcorner's page (claude attach "${body.name}")`
@@ -11419,18 +10181,10 @@ async function reviveLaunch(
               `claude agents could not say whether ${kind.toLowerCase()} ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
             )
           : await run();
-  await postAsYou(
-    $,
-    {
-      hook_event_name: "LaunchDone",
-      launch,
-      problem: outcome.problem,
-      words: outcome.words,
-      bg: outcome.bg,
-      folder: null,
-    },
-    { command: "a window chat's revive", nothing: "its outcome was not said" },
-  );
+  await postAsYou($, launchDoneEvent(launch, outcome, null), {
+    command: "a window chat's revive",
+    nothing: "its outcome was not said",
+  });
   $.ui.toast(
     outcome.problem === null
       ? `dc: revived ${revival.own ? `session ${id} in the background` : `background session ${id}`} for devcorner's page (claude attach ${id})${outcome.words === null ? "" : `. ${outcome.words}`}`
@@ -11537,11 +10291,10 @@ async function chatHere($: Engine, words: string): Promise<string> {
   if (arg === "off") {
     if (mirror === null) return "dc: this window mirrors no window chat.";
     const thread = mirror.thread;
-    const posted = await postAsYou(
-      $,
-      { hook_event_name: "ChatClose", thread },
-      { command: "/dc chat off", nothing: "it was not turned off" },
-    );
+    const posted = await postAsYou($, chatCloseEvent(thread), {
+      command: "/dc chat off",
+      nothing: "it was not turned off",
+    });
     if (typeof posted === "string") return posted;
     stopMirror($, null);
     void $.session
@@ -11558,20 +10311,19 @@ async function chatHere($: Engine, words: string): Promise<string> {
   const commands = await windowCommands($);
   const posted = await postAsYou(
     $,
-    {
-      hook_event_name: "ChatOpen",
+    chatOpenEvent({
       title: arg,
-      ...(launch !== null ? { launch } : {}),
-      ...(await boundTo($)),
+      launch,
+      bound: await boundTo($),
       history: exchanges,
       runsOn: await windowModel($),
       commands,
-      ...(await windowWhere($)),
+      where: await windowWhere($),
       repo: cwd
         ? ((await repoIn($, cwd).catch(() => undefined)) ?? null)
         : null,
       background: await background,
-    },
+    }),
     { command: "/dc chat", nothing: "no window chat was opened" },
   );
   if (typeof posted === "string") return posted;
@@ -11632,20 +10384,19 @@ async function continueHere($: Engine, words: string): Promise<string> {
   const commands = await windowCommands($);
   const posted = await postAsYou(
     $,
-    {
-      hook_event_name: "ChatOpen",
+    chatContinueEvent({
       thread,
       takeover,
-      ...(launch !== null ? { launch } : {}),
-      ...(await boundTo($)),
+      launch,
+      bound: await boundTo($),
       runsOn: await windowModel($),
       commands,
-      ...(await windowWhere($)),
+      where: await windowWhere($),
       repo: cwd
         ? ((await repoIn($, cwd).catch(() => undefined)) ?? null)
         : null,
       background: await background,
-    },
+    }),
     { command: "/dc continue", nothing: "nothing was continued" },
   );
   if (typeof posted === "string") return posted;
@@ -11771,19 +10522,15 @@ async function rejoinMirror(
   const commands = await windowCommands($);
   const posted = await postAsYou(
     $,
-    {
-      hook_event_name: "ChatOpen",
+    chatRejoinEvent({
       thread,
-      rejoin: true,
-      ...(await boundTo($)),
-      // Named by this window's own memory, not this session's store: a chat
-      // an older plugin bound with no window key is still this window's.
-      ...(byWindow ? { windowKept: true } : {}),
+      bound: await boundTo($),
+      windowKept: byWindow,
       runsOn: await windowModel($),
       commands,
-      ...(await windowWhere($)),
+      where: await windowWhere($),
       background: await background,
-    },
+    }),
     { command: "the window chat's rejoin", nothing: "it was not rejoined" },
   );
   // A copy a reload replaced meanwhile leaves the chat to the newer copy.
@@ -12669,10 +11416,7 @@ async function subagentTokenOf(
   }
   const token = (async (): Promise<string | { refused: string }> => {
     if (!(await sayClaim($, signal))) return { refused: INTERRUPTED_BEFORE };
-    const res = await postEvent($, hook, {
-      hook_event_name: "SubagentToken",
-      claim: claimed,
-    });
+    const res = await postEvent($, hook, subagentTokenEvent(claimed));
     const body = bodyOf(res);
     return res.status === 200 && typeof body.token === "string"
       ? body.token
@@ -12918,20 +11662,18 @@ async function answerSubagent(
     claimed,
     hook.token,
     ask.resume !== null
-      ? {
-          hook_event_name: "ChildResume",
+      ? childResumeEvent({
           child: ask.resume,
           minutes: ask.minutes,
           budget_usd: ask.budget_usd,
-        }
-      : {
-          hook_event_name: "ChildBegin",
-          subagent_type: ask.kind,
+        })
+      : childBeginEvent({
+          kind: ask.kind,
           description: ask.description,
           minutes: ask.minutes,
           budget_usd: ask.budget_usd,
           branch,
-        },
+        }),
     signal,
   );
   if (typeof begin === "string") return { deny: begin };
@@ -12955,14 +11697,11 @@ async function answerSubagent(
     reason: string | null,
     ms: number,
   ): Promise<void> => {
-    ending ??= postEvent($, token, {
-      hook_event_name: "ChildEnd",
-      child,
-      round: begun.round,
-      outcome,
-      reason,
-      ms,
-    })
+    ending ??= postEvent(
+      $,
+      token,
+      childEndEvent(child, begun.round, outcome, reason, ms),
+    )
       .then((res) => {
         if (res.status !== 200)
           $.ui.log(
@@ -13218,9 +11957,9 @@ export const register: Register = (on) => {
       await $.command.register({
         name: "dc",
         description:
-          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), keep this machine reachable from devcorner's page with every window closed (/dc launcher on, /dc launcher off), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know (/dc setup) or hide that offer (/dc hide), or ask it something (/dc board)",
+          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), keep this machine reachable from devcorner's page with every window closed (/dc launcher on, /dc launcher off), let a window chat's page run shell lines in its window (/dc shell on, /dc shell off, /dc shell status), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know (/dc setup) or hide that offer (/dc hide), or ask it something (/dc board)",
         argumentHint:
-          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | launcher [on | off] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup | hide | what to ask]",
+          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | launcher [on | off] | shell [on | off | status] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup | hide | what to ask]",
       });
     } catch {
       /* stay silent */
@@ -13267,6 +12006,9 @@ export const register: Register = (on) => {
         : null;
     endedMirror = null;
     if (mirror === null) await update($, laptop, () => null).catch(() => {});
+    // A held ask the row names outlives a reload whose copy held it: this
+    // copy holds none it has not said.
+    if (unseenAsks.size === 0) await sayUnseen($);
     void rejoinMirror($, ++sessionLife, kept).catch(() => {});
     // Where this window's repo is on the machine, for a launcher here.
     void noteFolder($).catch(() => {});
@@ -13659,8 +12401,10 @@ export const register: Register = (on) => {
   // holds fail does it wait on the clock, and then the page answers within
   // that budget. A background agent's dialog in a window waits on this hook
   // instead, so there a subagent's ask is the window's alone and the hook
-  // returns as it opens it; a background session has no window to keep
-  // blank, so there the ask waits for the page as the main loop's does.
+  // returns as it opens it; a background session, or a window nobody sees
+  // (`windowUnseen`), has no window to keep blank, so there the ask waits
+  // for the page as the main loop's does, a window nobody saw only until it
+  // is seen.
   on("classic.PermissionRequest", async ($, e, next) => {
     if (mirror === null || WINDOW_ONLY_TOOLS.has(e.tool_name)) return next(e);
     // The session this window runs, read before anything waits: an ask
@@ -13683,7 +12427,9 @@ export const register: Register = (on) => {
       (alike.length === 1 ? alike[0] : undefined);
     if (call !== undefined) call.asked = true;
     const id = call?.id ?? `ask-${++askCount}`;
-    const windowOnly = agent !== null && background !== true;
+    const inWindow = agent !== null && background !== true;
+    const unseen = inWindow && (await windowUnseen($));
+    const windowOnly = inWindow && !unseen;
     const page = openAsk(
       $,
       id,
@@ -13702,15 +12448,18 @@ export const register: Register = (on) => {
     // An answer another post took settles it at once; the hold's request
     // still out then ends by itself. A subagent's ask waits at most
     // `BACKGROUND_ASK_HOLD_MS`: its dialog is drawn only once this returns.
+    // One held while nobody sees the window waits only until someone does.
     const cap =
       agent === null
         ? undefined
         : $.clock.after(BACKGROUND_ASK_HOLD_MS, () => giveAskToWindow($, id));
+    if (unseen && asks.has(id)) await holdUnseen($, id, e.tool_name);
     await Promise.race([page, holdForPage($, id)]);
     // Holds that fail hand the looking to the clock, so the ask may still
     // wait here: the cap stands until it is answered or closed.
     const answer = await page;
     cap?.cancel();
+    await letGoUnseen($, id);
     if (answer === null) return settled;
     if (!("allow" in answer)) {
       closeAsk($, id, "expired");
@@ -13733,6 +12482,15 @@ export const register: Register = (on) => {
             message: "The person denied it from devcorner's page.",
           },
     };
+  });
+
+  // The terminal's focus, which the engine says as it changes: a window that
+  // gains it hands each subagent's ask held for the page while nobody saw it
+  // to its own dialog at once, rather than at the next look.
+  on("state.set", { plugin: "engine", key: "focus" }, async ($, e, next) => {
+    const ran = await next(e);
+    if (e.value === "focused" && unseenAsks.size > 0) windowSeen($);
+    return ran;
   });
 
   // A model switch the page's `/model` makes, after any settings hook had its
@@ -14028,6 +12786,10 @@ export const register: Register = (on) => {
     if (/^machine(?:\s|$)/.test(arg)) {
       return { text: await machineHere($, arg.slice("machine".length)) };
     }
+    // Whether this machine's window chat pages run shell lines, or a turn.
+    if (/^shell(?:\s|$)/.test(arg)) {
+      return { text: await shellHere($, arg.slice("shell".length)) };
+    }
     // What this conversation's session is on and did lately (dc-t489).
     if (arg === "now") {
       const got = await refresh($, true, { now: true });
@@ -14121,6 +12883,21 @@ export const register: Register = (on) => {
           text
         ),
       );
+    // A subagent's ask waits for the page while nobody sees this window, so
+    // its dialog is not drawn: the row says so to whoever looks, and focusing
+    // the window hands the ask back to it (`windowSeen`).
+    const asking = await read($, unseenAsk);
+    if (asking !== null) {
+      const chat = await read($, laptop);
+      return (
+        <Box>
+          <Text color="yellow">● </Text>
+          <Text dimColor>
+            {linked(unseenAskSegments(asking, chat?.url ?? null))}
+          </Text>
+        </Box>
+      );
+    }
     // For the minute after a deploy devcorner answers that it is updating:
     // the row says so, whatever it showed, until devcorner answers again.
     if ((await read($, updating)) !== null) {

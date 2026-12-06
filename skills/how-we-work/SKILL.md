@@ -68,7 +68,7 @@ The main conversation coordinates and talks to your person; the work is done els
 - Start work only through Next: kick it off as Planning says, and keep the board's order the same as what is in flight.
 - Hand each part to a cloud run first: run(action: "dispatch", route: "cloud"). One that names no routine goes to the repo's routine with the most room. Use a local subagent only when the work must run on this machine.
 - A subagent calls start with parent set to your session id, and passes the id it gets as session on every later call.
-- A run's model and effort go by its kind (the ways' line says which), unless the run or its ticket names another.
+- A run's model and effort go by the work it does, such as a build, a fix or a re-review (the ways' line says which), unless the run or its ticket names another. These name what a run does, not what a dispatch takes: dispatch a review or a re-review as "review", and any other run as "work", the default.
 - A message of kind dispatch is your person's own request: hand it to a subagent (the plugin's devcorner:worker agent) that calls start with parent and run, and carry on with your own task.
 - A dispatch starts work on your person's machine, so ask them first, and pass agreed: true only once they said yes. A dispatch with no places sends nothing and answers with its plan, where each step would run: show it to your person as it came, and confirm it with its plan id (places) and agreed: true only on their yes. Never confirm a plan your person did not see.
 - A subagent hands its result back to the session that started it and never watches that session's runs or OAs: only the session that owns the work watches it.

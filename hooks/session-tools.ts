@@ -18,4 +18,4 @@ export const DEVCORNER_TOOL: RegExp = /^mcp__[\w-]*devcorner[\w-]*__[\w-]+$/i;
  * is named here in the same change, which `test/session-tool.test.ts` holds.
  */
 export const SESSION_TOOL: RegExp =
-  /^mcp__[\w-]*devcorner[\w-]*__(note|check|finish|brief|instructions|find|show|ticket|doc|memory|skill|message|question|run|attachment|github|integration|notepad|research)$/i;
+  /^mcp__[\w-]*devcorner[\w-]*__(note|check|finish|brief|instructions|find|show|ticket|doc|memory|skill|message|question|run|attachment|github|integration|notepad|research|artifact)$/i;
