@@ -147,6 +147,7 @@ import {
 import { SESSIONS_SEND, dcText, nowText, nudgePrompt } from "./dc-text";
 import { laptopLineText, rowSegments } from "./row";
 import { cells, lineText } from "./text";
+import { TRAIL_LINES, trailWhy } from "./trail";
 import {
   IDLE_MS,
   WAITING_MS,
@@ -165,7 +166,12 @@ import {
   readHeld,
 } from "./wire";
 import { PAGE_FILE_SCRIPT } from "./page-file";
-import { SHELL_LINE_MS, SHELL_LINE_SCRIPT } from "./shell";
+import {
+  SHELL_ENDED_LINE,
+  SHELL_LINE_MS,
+  SHELL_LINE_SCRIPT,
+  shellGoesOnLine,
+} from "./shell";
 
 const base = {
   repo: "a/b",
@@ -654,7 +660,7 @@ function world(
     shellAnswer: { status: 200, body: {} as unknown } as
       | { status: number; body: unknown }
       | "down",
-    /** How a shell line from the page ends (`SHELL_LINE_SCRIPT`): what it printed and its status, Claude Code's refusal of the run (its limit, or no $.process), or "held" until the test ends it (`heldShells`). */
+    /** How a shell line from the page ends (`SHELL_LINE_SCRIPT`): what it printed and its status, Claude Code's refusal of the run (no $.process), or "held" until the test ends it (`heldShells`), printing meanwhile what the test says (`shellPrints`). */
     shellRun: { exitCode: 0, stdout: "", stderr: "" } as
       | { exitCode: number | null; stdout: string; stderr: string }
       | { refuse: string }
@@ -664,8 +670,19 @@ function world(
       stdout: string;
       stderr: string;
     }) => void)[],
-    /** The time limit each shell line from the page ran under. */
-    shellLimits: [] as (number | undefined)[],
+    /** For each held shell line, beside `heldShells`: prints a text on its output, or on its standard error, where the run's beat goes. */
+    shellPrints: [] as ((text: string, stream?: "stdout" | "stderr") => void)[],
+    /** How many shell lines the window let go of while they ran, which stops them. */
+    shellsLetGo: 0,
+    /** What each Setup carried, and how devcorner answers it. */
+    setups: [] as { body: Record<string, unknown>; token: string }[],
+    setupAnswer: {
+      status: 200,
+      body: {
+        ok: true,
+        text: "Setup · 3 of 5 · next: Runs on your Claude plan",
+      },
+    } as { status: number; body: unknown } | "down",
     /** What each Turn carried (dc-t312, part 4), and how devcorner answers it. */
     turns: [] as { body: Record<string, unknown>; token: string }[],
     turnAnswer: { ok: true, cleared: [] } as Record<string, unknown>,
@@ -810,6 +827,11 @@ function world(
       }
       return reply(seen.shellAnswer.status, seen.shellAnswer.body);
     }
+    if (sent.hook_event_name === "Setup") {
+      seen.setups.push({ body: sent, token: bearer });
+      if (seen.setupAnswer === "down") return { deny: "unreachable" };
+      return reply(seen.setupAnswer.status, seen.setupAnswer.body);
+    }
     if (sent.hook_event_name === "Send") {
       seen.sends.push({ body: sent, token: bearer });
       if (seen.sendAnswer === "down") return { deny: "unreachable" };
@@ -947,6 +969,51 @@ function world(
   // one that lost its sockets for good does, unless `listenRuns` keeps it
   // running with its sockets open until the test settles it.
   on("process.spawn", async function* (_$, e) {
+    // A shell line from the page (SHELL_LINE_SCRIPT, which
+    // test/plugin-core.test.ts runs for real), as the test says it prints
+    // and ends.
+    if (e.argv[0] === "sh" && e.argv[2] === SHELL_LINE_SCRIPT) {
+      seen.runs.push({ argv: e.argv, stdin: e.input, cwd: e.cwd });
+      const answer = seen.shellRun;
+      if (answer !== "held") {
+        if ("refuse" in answer) throw new Error(answer.refuse);
+        if (answer.stdout !== "")
+          yield { stream: "stdout" as const, text: answer.stdout };
+        return { value: { code: answer.exitCode, signal: null } } as never;
+      }
+      type Said =
+        | { stream: "stdout" | "stderr"; text: string }
+        | { end: { exitCode: number | null; stdout: string } };
+      const said: Said[] = [];
+      let wake: (() => void) | undefined;
+      const say = (one: Said) => {
+        said.push(one);
+        wake?.();
+      };
+      seen.heldShells.push((ran) => say({ end: ran }));
+      seen.shellPrints.push((text, stream = "stdout") => say({ stream, text }));
+      let ended = false;
+      try {
+        for (;;) {
+          const next = said.shift();
+          if (next === undefined) {
+            await new Promise<void>((resolve) => (wake = resolve));
+            continue;
+          }
+          if ("end" in next) {
+            if (next.end.stdout !== "")
+              yield { stream: "stdout" as const, text: next.end.stdout };
+            ended = true;
+            return {
+              value: { code: next.end.exitCode, signal: null },
+            } as never;
+          }
+          yield next;
+        }
+      } finally {
+        if (!ended) seen.shellsLetGo += 1;
+      }
+    }
     seen.listens.push({
       argv: e.argv,
       env: e.env ? { ...e.env } : undefined,
@@ -994,27 +1061,6 @@ function world(
           isStderrTruncated: false,
         },
       };
-    // A shell line from the page (SHELL_LINE_SCRIPT, which
-    // test/plugin-core.test.ts runs for real), as the test says it ends.
-    if (e.argv[0] === "sh" && e.argv[2] === SHELL_LINE_SCRIPT) {
-      seen.shellLimits.push(e.init?.timeoutMs);
-      const answer =
-        seen.shellRun === "held"
-          ? await new Promise<{
-              exitCode: number | null;
-              stdout: string;
-              stderr: string;
-            }>((resolve) => seen.heldShells.push(resolve))
-          : seen.shellRun;
-      if ("refuse" in answer) throw new Error(answer.refuse);
-      return {
-        value: {
-          ...answer,
-          isStdoutTruncated: false,
-          isStderrTruncated: false,
-        },
-      };
-    }
     // The fetch of a file the page sent (PAGE_FILE_SCRIPT, which
     // test/page-file.test.ts runs for real): its event is answered as any
     // window chat event is, a 200's body written to the file, and anything
@@ -1676,11 +1722,37 @@ describe("the row above the prompt, drawn (dc-t533)", () => {
       "devcorner at http://dc.test could not be reached.",
     );
     seen.answer = WHOLE;
+    // A repo devcorner knows: its setup steps, as devcorner checks them.
     expect(await $.command.run({ command: "dc", args: "setup" })).toEqual({
-      text: "devcorner knows a/b already.",
+      text: "Setup · 3 of 5 · next: Runs on your Claude plan",
     });
+    expect(seen.setups.map((one) => one.body.repo)).toEqual(["a/b"]);
     await clock.settle();
     expect(seen.submitted).toEqual([]);
+  });
+
+  test("/dc setup check sends the steps' check run as the person, and says devcorner's refusal as it is", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.answer = WHOLE;
+    await $.session.start(START);
+    await clock.settle();
+    seen.setupAnswer = {
+      status: 200,
+      body: { ok: true, run: "dc-r9", text: "Asked: dc-r9." },
+    };
+    expect(await $.command.run({ command: "dc", args: "setup check" })).toEqual(
+      {
+        text: "Check run dc-r9 sent. Asked: dc-r9. /dc setup says when it is done.",
+      },
+    );
+    expect(seen.setups.at(-1)?.body.check).toBe(true);
+    seen.setupAnswer = {
+      status: 400,
+      body: { error: "No project of yours has a repo yet." },
+    };
+    expect(await $.command.run({ command: "dc", args: "setup check" })).toEqual(
+      { text: "No project of yours has a repo yet." },
+    );
   });
 
   test("/dc hide stops the row's offer for that repo and keeps it so; /dc setup still asks", async ($, on) => {
@@ -8653,7 +8725,11 @@ describe("a window chat's mirror", () => {
   const holding = async (
     $: Parameters<TestBody>[0],
     on: On,
-    options: { beforeNow?: () => Promise<void> | undefined } = {},
+    options: {
+      beforeNow?: () => Promise<void> | undefined;
+      home?: string;
+      files?: [string, string][];
+    } = {},
   ) => {
     const w = world(on, { hold: true, ...options });
     w.seen.answer = {
@@ -8681,7 +8757,7 @@ describe("a window chat's mirror", () => {
     return { ...w, waits: w.seen.waitBodies.length };
   };
 
-  test("an idle window that mirrors a chat holds again at the poll's next ask after a failed hold, and later after each more in a row", async ($, on) => {
+  test("an idle window that mirrors a chat holds again at the poll's next ask after a hold devcorner answered with a failure, and later after each more in a row", async ($, on) => {
     const { clock, seen, waits } = await holding($, on);
     const failNext = async () => {
       seen.held.at(-1)!("not json");
@@ -8701,6 +8777,148 @@ describe("a window chat's mirror", () => {
     await clock.advance(DOWN_MS);
     await flush(clock);
     expect(seen.waitBodies).toHaveLength(waits + 3);
+  });
+
+  test("a mirrored window whose hold got no answer, its fetch failed on its way, holds again within seconds, not at the minute's poll, and longer after each more in a row", async ($, on) => {
+    const { clock, seen, waits } = await holding($, on);
+    // The hold fails long before its length (a network error): devcorner may
+    // still hold it and tell it of the page's words, which never arrive, so
+    // only the window's next hold, told as it opens, hears them.
+    seen.held.at(-1)!(HELD_FAILED);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(waits);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(waits + 1);
+    // A second in a row waits twice as long.
+    seen.held.at(-1)!(HELD_FAILED);
+    await flush(clock);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(waits + 1);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(waits + 2);
+  });
+
+  test("a lost hold after holds devcorner answered with a failure still holds again within seconds", async ($, on) => {
+    const { clock, seen, waits } = await holding($, on);
+    // Two failures devcorner answered: the poll holds again at its next ask
+    // each time.
+    for (let i = 0; i < 2; i++) {
+      seen.held.at(-1)!("not json");
+      await flush(clock);
+      await clock.advance(DOWN_MS);
+      await flush(clock);
+    }
+    expect(seen.waitBodies).toHaveLength(waits + 2);
+    // The first lost hold after them waits its own first retry, not a
+    // longer one counted from those.
+    seen.held.at(-1)!(HELD_FAILED);
+    await flush(clock);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(waits + 3);
+  });
+
+  test("a mirrored window keeps a trail of its holds, looks and the words they carried, never their text, and the post that carries them says what failed before it", async ($, on) => {
+    const { clock, seen } = await holding($, on, { home: "/Users/ann" });
+    const file = "/Users/ann/.cache/devcorner/delivery/conversation-1.log";
+    // The hold fails on its way; the next hears the page's words, and the
+    // look it asks fails once before its retry carries them.
+    seen.held.at(-1)!(HELD_FAILED);
+    await flush(clock);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    seen.chatAnswers.push("down");
+    seen.held.at(-1)!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "the private plan" }] },
+    };
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.submitted).toEqual(["the private plan"]);
+    expect(seen.chats.at(-1)).toMatchObject({
+      turn: null,
+      trace: { failed: 2, asked: MIRROR_RETRY_MS },
+    });
+    expect(seen.chats.at(-1)!.trace).toMatchObject({
+      why: expect.stringMatching(/^look: /),
+    });
+    // Within a second the trail is written whole, in order, with no words
+    // of the message; the lines before the failure are the chat's opening.
+    await clock.advance(1_000);
+    await flush(clock);
+    const trail = seen.writes.filter((w) => w.path === file).at(-1)!.text;
+    const kinds = trail
+      .trimEnd()
+      .split("\n")
+      .map((line) => line.split(" ").slice(1, 3).join(" "));
+    expect(kinds.slice(kinds.indexOf("hold failed:"))).toEqual([
+      "hold failed:",
+      "hold next",
+      "hold chat",
+      "look failed:",
+      "look again",
+      "look 200,",
+      "words typed",
+    ]);
+    expect(trail).toContain("carried 1 message(s)");
+    expect(trail).not.toContain("private plan");
+    // A post that went starts the trace afresh: the next look says only
+    // that its frame asked for it.
+    seen.held.at(-1)!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.chats.at(-1)!.trace).toEqual({
+      failed: 0,
+      why: null,
+      asked: 0,
+    });
+  });
+
+  test("a failure a trail keeps leaves out tokens, query strings and paths", async () => {
+    const why = trailWhy(
+      new Error(
+        "fetch https://dc.test/mcp/hooks?token=abc failed: Bearer sk-live-1 open '/Users/ann/notes.txt' key a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6",
+      ),
+    );
+    expect(why).toBe("fetch … failed: Bearer … open '…' key …");
+    // A path joined to the words before it goes too.
+    expect(trailWhy("bad path:/tmp/a.txt")).toBe("bad …");
+    expect(trailWhy("path=/Users/ivo/x")).toBe("…");
+    expect(
+      trailWhy(new Error("Cannot find module file:///Users/ivo/a.js")),
+    ).toBe("Cannot find module …");
+  });
+
+  test("a window's trail goes on from the file it found, and keeps its newest lines alone", async ($, on) => {
+    const file = "/Users/ann/.cache/devcorner/delivery/conversation-1.log";
+    const before = Array.from(
+      { length: 500 },
+      (_, i) => `2026-12-10T06:00:00.000Z hold empty after ${i} ms`,
+    ).join("\n");
+    const { clock, seen } = await holding($, on, {
+      home: "/Users/ann",
+      files: [[file, before]],
+    });
+    seen.held.at(-1)!(HELD_FAILED);
+    await flush(clock);
+    await clock.advance(1_000);
+    await flush(clock);
+    const lines = seen.writes
+      .filter((w) => w.path === file)
+      .at(-1)!
+      .text.trimEnd()
+      .split("\n");
+    expect(lines).toHaveLength(TRAIL_LINES);
+    expect(lines.at(-1)).toMatch(/ hold next in \d+ ms$/);
+    // The oldest it found are gone; the newest it found are kept.
+    expect(lines).not.toContain(
+      "2026-12-10T06:00:00.000Z hold empty after 0 ms",
+    );
+    expect(lines).toContain("2026-12-10T06:00:00.000Z hold empty after 499 ms");
   });
 
   test("a chat frame looks at once each time, but one given at once again and again hands the window to the poll", async ($, on) => {
@@ -9328,6 +9546,13 @@ describe("a window chat's mirror", () => {
   const shellRuns = (seen: {
     runs: { argv: readonly string[]; stdin?: string; cwd?: string }[];
   }) => seen.runs.filter((run) => run.argv[2] === SHELL_LINE_SCRIPT);
+  /** The text a turn's posts drew live, its text deltas in order. */
+  const liveText = (posts: Record<string, unknown>[]) =>
+    posts
+      .flatMap((p) => p.parts as { type: string; delta?: string }[])
+      .filter((part) => part.type === "text-delta")
+      .map((part) => part.delta)
+      .join("");
 
   test("a shell line from the page runs alone in the window's shell and folder once it is idle, never typed in, and the line and its output are the chat's turn", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
@@ -9358,17 +9583,26 @@ describe("a window chat's mirror", () => {
         cwd: "/work/shop",
       },
     ]);
-    expect(seen.shellLimits).toEqual([SHELL_LINE_MS]);
     expect(seen.toasts).toContain(
       "dc: running ! pwd from devcorner's page in this window's shell",
     );
-    expect(parts(seen).find((p) => p.turn === "page-command-s1")).toMatchObject(
-      {
-        begin: { text: "! pwd", from: "page", took: ["s1"] },
-        parts: [],
-        end: { text: "```\n/work/shop\n```", outcome: "done" },
-      },
-    );
+    // Begun as it starts, so the page draws it running, and ended with what
+    // it came to, its output drawn live in between.
+    const turn = parts(seen).filter((p) => p.turn === "page-command-s1");
+    expect(turn[0]).toMatchObject({
+      begin: { text: "! pwd", from: "page", took: ["s1"] },
+    });
+    expect(turn[0]!.end).toBeUndefined();
+    // Its first post marks it running: from when it started to when the
+    // window's limit stops it.
+    const mark = (turn[0]!.parts as { type: string; data?: unknown }[]).find(
+      (part) => part.type === "data-shell",
+    )?.data as { at: number; until: number } | undefined;
+    expect(mark?.until).toBe(mark!.at + SHELL_LINE_MS);
+    expect(turn.at(-1)).toMatchObject({
+      end: { text: "```\n/work/shop\n```", outcome: "done" },
+    });
+    expect(liveText(turn)).toBe("```\n/work/shop\n\n```");
     // Never typed in for the model; the words after it go on at once.
     expect(seen.submitted).toEqual(["after"]);
   });
@@ -9387,7 +9621,7 @@ describe("a window chat's mirror", () => {
     expect(seen.submitted).toEqual(["! rm -rf build"]);
   });
 
-  test("a turn the window begins while the line runs goes first: the line's turn is posted once it ended, and the page's words wait behind it", async ($, on) => {
+  test("a turn the window begins while the line runs ends the line's turn on the chat with what it printed so far, and its whole output is posted once both ended, begun by the plugin's line so the person's is drawn once, the page's words behind it", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     seen.shellRun = "held";
     await $.turn.start({ text: "work", turnId: "t1" });
@@ -9402,27 +9636,131 @@ describe("a window chat's mirror", () => {
     await $.turn.complete(done("t1"));
     await flush(clock);
     expect(seen.heldShells).toHaveLength(1);
-    // The person types in the window meanwhile.
+    seen.shellPrints.at(-1)!("RUN a.test\n");
+    await flush(clock);
+    // The person types in the window meanwhile: the line's turn ends on the
+    // chat with what it printed so far, before the window's begins.
     await $.turn.start({ text: "typed here", turnId: "t2" });
     await flush(clock);
+    const line = () => parts(seen).filter((p) => p.turn === "page-command-s1");
+    expect(line().at(-1)).toMatchObject({
+      end: {
+        text: expect.stringMatching(
+          /^```\nRUN a\.test\n```\n\nStill running in the window, /,
+        ),
+        outcome: "done",
+      },
+    });
+    const turns = () => parts(seen).map((p) => p.turn);
+    expect(turns().lastIndexOf("page-command-s1")).toBeLessThan(
+      turns().indexOf("t2"),
+    );
     seen.heldShells.pop()!({
       exitCode: 2,
       stdout: "FAIL a.test\n",
       stderr: "",
     });
     await flush(clock);
-    expect(parts(seen).some((p) => p.turn === "page-command-s1")).toBe(false);
+    // Its whole output waits for the window's turn to end.
+    const ended = () =>
+      parts(seen).filter((p) => p.turn === "page-command-s1-ended");
+    expect(line()).toHaveLength(2);
+    expect(ended()).toEqual([]);
     expect(seen.submitted).toEqual([]);
     await $.turn.complete(done("t2"));
     await clock.advance(WAITING_MS);
     await flush(clock);
-    const turns = parts(seen).map((p) => p.turn);
-    const line = turns.indexOf("page-command-s1");
-    expect(line).toBeGreaterThan(turns.lastIndexOf("t2"));
-    expect(parts(seen)[line]).toMatchObject({
-      begin: { text: "! make test", from: "page", took: ["s1"] },
-      end: { text: "```\nFAIL a.test\n```\n\nExit 2.", outcome: "failed" },
+    // A turn of its own, begun by the plugin's line: the person's line stays
+    // drawn once, in the turn that took it.
+    expect(line()).toHaveLength(2);
+    expect(turns().lastIndexOf("page-command-s1-ended")).toBeGreaterThan(
+      turns().lastIndexOf("t2"),
+    );
+    expect(ended()).toEqual([
+      expect.objectContaining({
+        begin: {
+          text: SHELL_ENDED_LINE,
+          from: "harness",
+          // Taken again, never drawn again: a turn whose beginning never
+          // reached devcorner left them waiting.
+          took: ["s1"],
+          images: [],
+        },
+        end: expect.objectContaining({
+          text: "```\nRUN a.test\nFAIL a.test\n```\n\nExit 2.",
+          outcome: "failed",
+        }),
+      }),
+    ]);
+    expect(seen.submitted).toEqual(["after"]);
+  });
+
+  test("a line still running once the window's own turn ended begins its turn again, marked running with what it printed so far, and the page's Stop ends it there", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.shellRun = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        words: [shellLine("s1", "make test"), { key: "w2", text: "after" }],
+      },
     });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    seen.shellPrints.at(-1)!("RUN a.test\n");
+    await flush(clock);
+    await $.turn.start({ text: "typed here", turnId: "t2" });
+    await flush(clock);
+    const mark = (posts: Record<string, unknown>[]) =>
+      posts
+        .flatMap((p) => p.parts as { type: string; data?: unknown }[])
+        .find((part) => part.type === "data-shell")?.data;
+    const first = mark(
+      parts(seen).filter((p) => p.turn === "page-command-s1"),
+    ) as { at: number; until: number };
+    seen.shellPrints.at(-1)!("PASS a.test\n");
+    await $.turn.complete(done("t2"));
+    await flush(clock);
+    // Begun again after the window's turn, by the plugin's line, marked
+    // running from when the line started, with all it printed so far.
+    const again = () =>
+      parts(seen).filter((p) => p.turn === "page-command-s1-2");
+    const turns = parts(seen).map((p) => p.turn);
+    expect(turns.indexOf("page-command-s1-2")).toBeGreaterThan(
+      turns.lastIndexOf("t2"),
+    );
+    expect(again()[0]).toMatchObject({
+      begin: {
+        text: shellGoesOnLine("! make test"),
+        from: "harness",
+        took: ["s1"],
+      },
+    });
+    expect(mark(again())).toEqual(first);
+    expect(liveText(again())).toBe("```\nRUN a.test\nPASS a.test\n");
+    // The page's words still wait behind it.
+    expect(seen.submitted).toEqual([]);
+    // The page's Stop reaches it in this turn.
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    seen.shellPrints.at(-1)!("RUN b.test\n");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(1);
+    expect(again().at(-1)).toMatchObject({
+      end: {
+        text: "```\nRUN a.test\nPASS a.test\nRUN b.test\n```\n\nStopped from the page.",
+        outcome: "stopped",
+      },
+    });
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(parts(seen).some((p) => p.turn === "page-command-s1-ended")).toBe(
+      false,
+    );
     expect(seen.submitted).toEqual(["after"]);
   });
 
@@ -9454,9 +9792,16 @@ describe("a window chat's mirror", () => {
     await clock.advance(WAITING_MS);
     await flush(clock);
     expect(shellRuns(seen)).toHaveLength(1);
-    expect(parts(seen).filter((p) => p.turn === "page-command-s1")).toEqual([
+    // Begun live in the chat it left; its end goes whole to the chat opened
+    // again.
+    expect(
+      parts(seen).filter(
+        (p) => p.turn === "page-command-s1" && p.end !== undefined,
+      ),
+    ).toEqual([
       expect.objectContaining({
         thread: "me-k3",
+        begin: expect.objectContaining({ text: "! make", took: ["s1"] }),
         end: expect.objectContaining({ text: "```\nbuilt\n```" }),
       }),
     ]);
@@ -9480,11 +9825,17 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     await clock.advance(WAITING_MS);
     await flush(clock);
-    expect(parts(seen).some((p) => p.turn === "page-command-s1")).toBe(false);
+    expect(
+      parts(seen).some(
+        (p) => p.turn === "page-command-s1" && p.end !== undefined,
+      ),
+    ).toBe(false);
     expect(stored.get("shellRan:me-k3:s1")).toEqual({
       line: "! make",
       at: expect.any(Number),
       end: { text: "```\nbuilt\n```", outcome: "done" },
+      drawn: true,
+      left: false,
     });
     // devcorner, never having heard its turn, hands the line again.
     seen.chatAnswer = {
@@ -9497,7 +9848,11 @@ describe("a window chat's mirror", () => {
     await clock.advance(WAITING_MS);
     await flush(clock);
     expect(shellRuns(seen)).toHaveLength(1);
-    expect(parts(seen).filter((p) => p.turn === "page-command-s1")).toEqual([
+    expect(
+      parts(seen).filter(
+        (p) => p.turn === "page-command-s1" && p.end !== undefined,
+      ),
+    ).toEqual([
       expect.objectContaining({
         thread: "me-k3",
         begin: expect.objectContaining({ text: "! make", took: ["s1"] }),
@@ -9518,6 +9873,13 @@ describe("a window chat's mirror", () => {
         },
         // A restart came while this one ran, long before now.
         "shellRan:me-k3:s2": { line: "! make test", at: 1_000, end: null },
+        // A turn of the window's ended this one's turn on the chat as it ran.
+        "shellRan:me-k3:s3": {
+          line: "! make docs",
+          at: 1_000,
+          end: { text: "```\ndocs\n```", outcome: "done" },
+          left: true,
+        },
       },
     });
     seen.chatAnswers.push(OPENED);
@@ -9525,7 +9887,11 @@ describe("a window chat's mirror", () => {
       status: 200,
       body: {
         ok: true,
-        words: [shellLine("s1", "make"), shellLine("s2", "make test")],
+        words: [
+          shellLine("s1", "make"),
+          shellLine("s2", "make test"),
+          shellLine("s3", "make docs"),
+        ],
       },
     };
     await $.session.start(START);
@@ -9548,8 +9914,16 @@ describe("a window chat's mirror", () => {
         outcome: "failed",
       },
     });
+    // Its line was drawn in the turn that took it: its whole output begins
+    // with the plugin's line.
+    expect(turn("s3")).toBeUndefined();
+    expect(turn("s3-ended")).toMatchObject({
+      begin: { text: SHELL_ENDED_LINE, from: "harness", took: ["s3"] },
+      end: { text: "```\ndocs\n```", outcome: "done" },
+    });
     expect(stored.has("shellRan:me-k3:s1")).toBe(false);
     expect(stored.has("shellRan:me-k3:s2")).toBe(false);
+    expect(stored.has("shellRan:me-k3:s3")).toBe(false);
   });
 
   test("a line still running in the window its chat was taken from is waited for and posted here, never run here", async ($, on) => {
@@ -9588,6 +9962,94 @@ describe("a window chat's mirror", () => {
     ]);
   });
 
+  test("a line still running in another copy, whose live turn took its words so devcorner hands it no more, is waited for and posted once it ends, the page's words going on meanwhile", async ($, on) => {
+    const { clock, seen, stored } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "shellRan:me-k3:s1": {
+          line: "! make",
+          at: 1_000_000,
+          end: null,
+          drawn: true,
+          left: false,
+        },
+      },
+    });
+    seen.chatAnswers.push(OPENED);
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w2", text: "after" }] },
+    };
+    await $.session.start(START);
+    await flush(clock);
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(parts(seen).some((p) => p.turn === "page-command-s1")).toBe(false);
+    // Not held: a restart that killed the line notes no end, and would hold
+    // them for the whole limit.
+    expect(seen.submitted).toEqual(["after"]);
+    // The copy that runs it notes its end.
+    stored.set("shellRan:me-k3:s1", {
+      line: "! make",
+      at: 1_000_000,
+      end: { text: "```\nbuilt\n```", outcome: "done" },
+      drawn: true,
+      left: false,
+    });
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(shellRuns(seen)).toEqual([]);
+    expect(parts(seen).filter((p) => p.turn === "page-command-s1")).toEqual([
+      expect.objectContaining({
+        begin: expect.objectContaining({ text: "! make", took: ["s1"] }),
+        end: expect.objectContaining({
+          text: "```\nbuilt\n```",
+          outcome: "done",
+        }),
+      }),
+    ]);
+    expect(stored.has("shellRan:me-k3:s1")).toBe(false);
+  });
+
+  test("a line another copy runs whose live turn a turn of this window's ended on the chat is posted once both ended, begun by the plugin's line", async ($, on) => {
+    const kept = { line: "! make", at: 1_000_000, drawn: true, left: false };
+    const { clock, seen, stored } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "shellRan:me-k3:s1": { ...kept, end: null },
+      },
+    });
+    seen.chatAnswers.push(OPENED);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    await $.session.start(START);
+    await flush(clock);
+    await $.turn.start({ text: "typed here", turnId: "t1" });
+    await flush(clock);
+    stored.set("shellRan:me-k3:s1", {
+      ...kept,
+      end: { text: "```\nbuilt\n```", outcome: "done" },
+    });
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(parts(seen).some((p) => p.end && p.turn !== "t1")).toBe(false);
+    await $.turn.complete(done("t1"));
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(parts(seen).some((p) => p.turn === "page-command-s1")).toBe(false);
+    expect(
+      parts(seen).filter((p) => p.turn === "page-command-s1-ended"),
+    ).toEqual([
+      expect.objectContaining({
+        begin: expect.objectContaining({
+          text: SHELL_ENDED_LINE,
+          from: "harness",
+          took: ["s1"],
+        }),
+        end: expect.objectContaining({ text: "```\nbuilt\n```" }),
+      }),
+    ]);
+  });
+
   test("a line devcorner refused runs nothing: the window says why, and the chat keeps it as a turn not run", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     const why =
@@ -9617,11 +10079,9 @@ describe("a window chat's mirror", () => {
     expect(seen.submitted).toEqual([]);
   });
 
-  test("a line Claude Code does not run, or stops at the limit, is said not run", async ($, on) => {
+  test("a line Claude Code does not run is said not run", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
-    // The test engine refuses in its own words; Claude Code's own for the
-    // limit are read by `shellEnd` (test/plugin-core.test.ts).
-    seen.shellRun = { refuse: "stopped" };
+    seen.shellRun = { refuse: "no process here" };
     await $.turn.start({ text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push({
@@ -9630,14 +10090,202 @@ describe("a window chat's mirror", () => {
     });
     await $.turn.complete(done("t1"));
     await flush(clock);
-    expect(parts(seen).find((p) => p.turn === "page-command-s1")).toMatchObject(
-      {
-        end: {
-          text: expect.stringMatching(/^Not run in the window: /),
-          outcome: "failed",
-        },
+    expect(
+      parts(seen).find(
+        (p) => p.turn === "page-command-s1" && p.end !== undefined,
+      ),
+    ).toMatchObject({
+      end: {
+        text: expect.stringMatching(/^Not run in the window: /),
+        outcome: "failed",
       },
+    });
+  });
+
+  test("a running line's output reaches the page as it prints, while the page's words wait behind it, and its turn ends with all of it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.shellRun = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        words: [
+          shellLine("s1", "gh auth refresh -s admin:org"),
+          { key: "w2", text: "after" },
+        ],
+      },
+    });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(seen.heldShells).toHaveLength(1);
+    const line = () => parts(seen).filter((p) => p.turn === "page-command-s1");
+    expect(line()).toEqual([
+      expect.objectContaining({
+        begin: expect.objectContaining({ from: "page", took: ["s1"] }),
+      }),
+    ]);
+    seen.shellPrints.at(-1)!("! First copy your one-time code: AB12-CD34\n");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    // Shown within the post's batch, the turn still running.
+    expect(liveText(line())).toBe(
+      "```\n! First copy your one-time code: AB12-CD34\n",
     );
+    expect(line().every((p) => p.end === undefined)).toBe(true);
+    // The run's beat is never its output, and a silent line beats the turn.
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    expect(liveText(line())).toBe(
+      "```\n! First copy your one-time code: AB12-CD34\n",
+    );
+    expect(line().length).toBeGreaterThan(2);
+    expect(seen.submitted).toEqual([]);
+    seen.heldShells.pop()!({
+      exitCode: 0,
+      stdout: "✓ Authentication complete.\n",
+      stderr: "",
+    });
+    await flush(clock);
+    expect(line().at(-1)).toMatchObject({
+      end: {
+        text: "```\n! First copy your one-time code: AB12-CD34\n✓ Authentication complete.\n```",
+        outcome: "done",
+      },
+    });
+    expect(liveText(line()).endsWith("✓ Authentication complete.\n\n```")).toBe(
+      true,
+    );
+    expect(seen.submitted).toEqual(["after"]);
+  });
+
+  test("the page's Stop ends a running line at its next beat, with what it printed", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.shellRun = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [shellLine("s1", "npm run dev")] },
+    });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(seen.heldShells).toHaveLength(1);
+    // The post that carries its output is answered with the page's Stop.
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    seen.shellPrints.at(-1)!("ready on :5173\n");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(0);
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(1);
+    expect(seen.aborted).toEqual([]);
+    expect(
+      parts(seen)
+        .filter((p) => p.turn === "page-command-s1")
+        .at(-1),
+    ).toMatchObject({
+      end: {
+        text: "```\nready on :5173\n```\n\nStopped from the page.",
+        outcome: "stopped",
+      },
+    });
+  });
+
+  test("the page's Stop reaches a line that prints nothing at once: its held request told, the window posts the line's turn and hears it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    seen.shellRun = "held";
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [shellLine("s1", "gh auth refresh")] },
+    };
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.heldShells).toHaveLength(1);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    const before = posts(seen).length;
+    // devcorner tells the window's held request of the Stop, well before
+    // the turn's next beat: the window posts that turn, never a look.
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(posts(seen).slice(before)[0]).toMatchObject({
+      turn: "page-command-s1",
+    });
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(1);
+    expect(
+      parts(seen)
+        .filter((p) => p.turn === "page-command-s1")
+        .at(-1),
+    ).toMatchObject({
+      end: { text: "No output.\n\nStopped from the page.", outcome: "stopped" },
+    });
+  });
+
+  test("a chat terminated from the page while a line runs stops the line, never a turn of the window's", async ($, on) => {
+    const { clock, seen, stored } = await mirrored($, on);
+    seen.shellRun = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [shellLine("s1", "npm run dev")] },
+    });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 409,
+      body: { error: "me-k3 was terminated.", code: "laptop-ended" },
+    });
+    seen.shellPrints.at(-1)!("ready on :5173\n");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(1);
+    expect(seen.aborted).toEqual([]);
+    // No chat mirrored to post it to: the store keeps what it came to.
+    expect(stored.get("shellRan:me-k3:s1")).toMatchObject({
+      end: { outcome: "stopped" },
+    });
+  });
+
+  test("a line still running at the limit is stopped at its next beat, its turn saying so", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.shellRun = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [shellLine("s1", "gh auth refresh")] },
+    });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    await clock.advance(SHELL_LINE_MS - 1);
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(0);
+    await clock.advance(1);
+    seen.shellPrints.at(-1)!(".", "stderr");
+    await flush(clock);
+    expect(seen.shellsLetGo).toBe(1);
+    expect(
+      parts(seen)
+        .filter((p) => p.turn === "page-command-s1")
+        .at(-1),
+    ).toMatchObject({
+      end: {
+        text: expect.stringMatching(
+          /^No output\.\n\nTimed out after 10 minutes: /,
+        ),
+        outcome: "failed",
+      },
+    });
   });
 
   /** The window's commands as `$.command.list()` gives them, and its answers to `$.command.run`: each run kept, then answered, refused, or held until the test lets it go. */
@@ -9933,14 +10581,51 @@ describe("a window chat's mirror", () => {
       begin: { text: "/restart", took: ["c1"] },
       end: { outcome: "done" },
     });
-    expect(said!.end.text).toContain(
-      `devcorner's loads the version on disk (it ran ${PLUGIN_VERSION})`,
+    expect(said!.end.text).toBe(
+      `This window runs in its own terminal, so it can't be restarted from here. Its plugins were reloaded instead, which reconnects devcorner (it was on plugin ${PLUGIN_VERSION}). A full restart can only be typed in that terminal.`,
     );
-    expect(said!.end.text).toContain("type /restart in the window");
     expect(seen.chats.some((c) => c.hook_event_name === "ChatRestart")).toBe(
       false,
     );
   });
+
+  for (const [name, text] of [
+    [
+      "restart",
+      `This window can't be restarted from here. Its plugins were reloaded instead, which reconnects devcorner (it was on plugin ${PLUGIN_VERSION}). A full restart can only be typed in the window.`,
+    ],
+    [
+      "reload-plugins",
+      `Reloading this window's plugins, which reconnects devcorner. The window was on plugin ${PLUGIN_VERSION}; it loads the version on disk and rejoins this chat.`,
+    ],
+  ] as const) {
+    test(`/${name} from the page where claude agents cannot say what the window is claims no terminal`, async ($, on) => {
+      const ran: string[] = [];
+      on("command.list", async () => ({
+        value: [
+          { name: "reload-plugins", description: "", source: "builtin" },
+          { name: "restart", description: "", source: "builtin" },
+        ],
+      }));
+      on("command.run", async (_$, e) => {
+        ran.push(e.command);
+        return {};
+      });
+      const { clock, seen } = await mirrored($, on);
+      seen.claudeRun = { exitCode: 1, stdout: "", stderr: "unknown command" };
+      await $.turn.start({ text: "work", turnId: "t1" });
+      await flush(clock);
+      seen.chatAnswers.push({
+        status: 200,
+        body: { ok: true, words: [command("c1", name)] },
+      });
+      await $.turn.complete(done("t1"));
+      await flush(clock);
+      expect(ran).toEqual(["reload-plugins"]);
+      const said = parts(seen).find((p) => p.turn === "page-command-c1");
+      expect(said!.end).toMatchObject({ text, outcome: "done" });
+    });
+  }
 
   test("/restart from the page in a background session asks devcorner to restart it as itself, once it heard the answer", async ($, on) => {
     const ran: string[] = [];
@@ -10102,6 +10787,87 @@ describe("a window chat's mirror", () => {
       turn: "t2",
       begin: { text: "/hello world", from: "page", took: ["c1"] },
     });
+  });
+
+  test("a skill from the page whose turn begins with Claude Code's block naming it, not with the prompt it handed over, takes the person's line", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen } = await mirrored($, on);
+    window.answers.hello = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [command("c1", "hello", "world")] },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    await $.prompt.submit({
+      text: "Say hello.",
+      origin: { kind: "plugin", name: "devcorner" },
+      command: { name: "hello", args: "world" },
+      wait: false,
+    } as never);
+    window.held.shift()!({});
+    await flush(clock);
+    // A turn naming another command is not this one's.
+    await $.turn.start({
+      text: "<command-name>/simplify</command-name>\n<command-args></command-args>",
+      turnId: "t2",
+    });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t2",
+      begin: { text: "/simplify", from: "window", took: [] },
+    });
+    await $.turn.complete(done("t2"));
+    await flush(clock);
+    await $.turn.start({
+      text: "<command-message>hello</command-message>\n<command-name>/hello</command-name>\n<command-args>world</command-args>",
+      turnId: "t3",
+    });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t3",
+      begin: { text: "/hello world", from: "page", took: ["c1"] },
+    });
+    expect(parts(seen).some((p) => p.turn === "page-command-c1")).toBe(false);
+  });
+
+  test("a skill from the page whose turn begins before its run resolves is taken by that turn alone", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen } = await mirrored($, on);
+    window.answers.hello = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [command("c1", "hello")] },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    await $.prompt.submit({
+      text: "Say hello.",
+      origin: { kind: "plugin", name: "devcorner" },
+      command: { name: "hello", args: "" },
+      wait: false,
+    } as never);
+    await $.turn.start({
+      text: "<command-name>/hello</command-name>\n<command-args></command-args>",
+      turnId: "t2",
+    });
+    await flush(clock);
+    window.held.shift()!({});
+    await flush(clock);
+    // One beginning takes the line, and the run posts no turn of its own.
+    expect(
+      parts(seen)
+        .filter((p) => p.begin !== undefined)
+        .at(-1),
+    ).toMatchObject({
+      turn: "t2",
+      begin: { text: "/hello", from: "page", took: ["c1"] },
+    });
+    expect(parts(seen).some((p) => p.turn === "page-command-c1")).toBe(false);
   });
 
   test("a skill from the page refused once its prompt was handed over is said once, and holds neither the words after it nor the window's next turn", async ($, on) => {

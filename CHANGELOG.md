@@ -2,6 +2,32 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.93.3 — 2026-12-10
+
+- A message sent from a window chat's page to an idle window reaches it within seconds after the window's held request to devcorner failed on its way (a dropped connection, a network change). Before, such a failure left the window to its next status check a minute later, and devcorner, which may still have held the request that failed, told that request of the words, which never arrived: the words waited up to a minute. Now the window holds again 5 s after such a failure, then 10, 20 and on up to 5 minutes while they keep failing, and a devcorner that is down is still left alone as before.
+- A window that mirrors a window chat keeps a small record of how the page's words reach it, in `~/.cache/devcorner/delivery/<conversation>.log` (beside the plugin's other files): each held request and what it answered, each look and post and how many messages its answer carried, each failure and when the window tries again, and where words wait in the window (a draft, a prompt not yet begun). It keeps the last 400 lines, about 60 KB, and holds no message text, path or token. Its next post also tells devcorner how many of its requests failed since one went and how long since it was told words wait, which devcorner logs beside the post that carried them. This is a patch on 0.93.2.
+
+## 0.93.2 — 2026-12-09
+
+- A `/restart` sent from a window chat's page to a window that runs in its own terminal, which nothing can restart from outside, now says so plainly: "This window runs in its own terminal, so it can't be restarted from here. Its plugins were reloaded instead, which reconnects devcorner (it was on plugin 0.93.1). A full restart can only be typed in that terminal." Before, it opened with "Reloading the window's plugins" as if that was what was asked, and its "(it ran …)" read as either the old version or the new one. Where the window cannot tell whether it is a background session, the words claim no terminal. A `/reload-plugins` from the page names the version the window was on the same way. This is a patch on 0.93.1.
+
+## 0.93.1 — 2026-12-08
+
+- `/dc setup` in a repo devcorner knows says your setup steps as devcorner checks them, the same steps the project chat's checklist and Getting started show: each with what devcorner found and its one next action, and the address of devcorner's own form for any step that takes a token or a key. `/dc setup check` sends the steps' check run, a read-only ask on the repo, as your own word. In a repo devcorner does not know, `/dc setup` asks Claude to set it up, as before. This is a patch on 0.91.9 and stays below 0.92.0, the first version whose windows run shell lines.
+
+## 0.93.0 — 2026-12-06
+
+- A shell line sent from a window chat's page shows as running while it runs, with what it printed so far, updating as it prints, so a line that prints something to act on and then waits, as `gh auth refresh` prints a one-time code and waits for it to be entered on GitHub, can be finished from the page. Before, the page showed nothing until the line ended, and the line sat at the chat's end as still waiting, with Send now. When it ends, its turn holds its whole output and how it ended, as before.
+- The line's turn says it is running in the window, for how long, and when the window's limit stops it, in place of the model's thinking: its first post carries when the line started and when the limit ends it (a `data-shell` part), and devcorner's page counts from there.
+- The page's Stop ends a running line at once, though it prints nothing: devcorner tells the window's held request, and the window posts the line's turn, whose answer carries the stop. Its turn keeps what it printed with "Stopped from the page."
+- A line may now run for 10 minutes, the most Claude Code's own Bash tool lets a command run, up from 2, and one that reaches that limit keeps what it printed and says it timed out.
+- A turn the window begins on its own while a line runs (words typed in the window) ends the line's turn on the chat with what it printed so far; the line runs on. Once the window's turn ended, a line still running begins its turn again, by the plugin's own line rather than the person's line again, marked running with what it printed so far, and the page's Stop ends it there; a line that ended first has its whole output posted in a turn of its own, begun the same way. Either way the chat shows the person's line once.
+- A window reloaded, or one that took its chat over from another window on the same machine, while a line runs posts the line's turn once it ends: the line's live turn took its words, so devcorner no longer hands them, and the new copy now waits on the line the plugin's store keeps rather than leaving its end unposted.
+
+## 0.92.1 — 2026-12-06
+
+- A skill or a plugin's command sent from a window chat's page, such as `/devcorner:discuss <question>`, is taken by the turn it begins again. That turn starts with Claude Code's own block naming the command, not with the prompt the command handed over, so since 0.81.0 no turn took the message: the window answered it as a line of its own, and the page kept the sent message at the chat's end as still waiting, with Send now under it, over every later turn. Now the turn that names the command takes it, and the page shows the message once, in its place before the reply to it.
+
 ## 0.92.0 — 2026-12-04
 
 - A window chat's page runs shell lines in its window. A message that begins with `!`, which devcorner hands the window marked as your own line (never an agent's message, a `tell`, or words a chat moved in from elsewhere), runs alone in the window's own shell (`$SHELL`) in its folder, once the window is idle, with nothing on its input and for at most 2 minutes: it is never typed in for the model. The line and what it printed (its errors folded in, its start and end kept when it is long) come back to the chat as a turn of their own, with its exit status when it was not 0; the window says so on a toast as it starts one. A turn you begin in the window meanwhile goes first, and the line's turn follows it. A line runs once: one whose chat was turned off as it ended keeps its output until the chat is on in a window again, which posts it then, and a window reloaded or restarted never runs again a line it ran before.

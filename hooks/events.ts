@@ -190,6 +190,19 @@ export function shellEvent(on: boolean | null) {
   return { hook_event_name: "Shell", ...(on === null ? {} : { on }) };
 }
 
+/**
+ * The person's setup steps as devcorner checks them, about `repo`'s project
+ * (/dc setup), or with `check` the steps' check run sent as their own word
+ * (/dc setup check).
+ */
+export function setupEvent(repo: string | null, check: boolean) {
+  return {
+    hook_event_name: "Setup",
+    ...(repo ? { repo } : {}),
+    ...(check ? { check: true } : {}),
+  };
+}
+
 /** Names this conversation, or with no name clears its name. */
 export function nameEvent(name: string) {
   return { hook_event_name: "Name", name };

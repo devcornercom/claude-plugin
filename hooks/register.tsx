@@ -54,6 +54,7 @@ import {
   recallEvent,
   recalledEvent,
   sendEvent,
+  setupEvent,
   shellEvent,
   signOutEvent,
   statusEvent,
@@ -70,7 +71,23 @@ import {
   rowSegments,
   unseenAskSegments,
 } from "./row";
-import { SHELL_LINE_MS, shellArgv, shellEnd, shellLine } from "./shell";
+import type { ShellEnd, ShellLive, ShellMark, ShellPrinted } from "./shell";
+import {
+  NOTHING_PRINTED,
+  SHELL_ENDED_LINE,
+  SHELL_LINE_MS,
+  SHELL_LIVE_START,
+  keepPrinted,
+  shellArgv,
+  shellEnd,
+  shellGoesOnLine,
+  shellLine,
+  shellLiveEnd,
+  shellLiveParts,
+  shellMark,
+  shellRunning,
+  shellShownAgain,
+} from "./shell";
 import type { Segment } from "./text";
 import { agoText, cutAtWord, oneLine, sizeText } from "./text";
 import type { WokenStatus } from "./wakes";
@@ -87,6 +104,7 @@ import {
   withCursor,
   wokenOf,
 } from "./wakes";
+import { trailWhy, heldSaid, keptTrail, trailFile, trailLine } from "./trail";
 import type { Held, StateEnv } from "./wire";
 import {
   DOWN_MS,
@@ -157,7 +175,7 @@ const DEFAULT_URL = "https://devcorner.devcorner.workers.dev";
  * so devcorner shows which windows run a plugin behind the one
  * on disk, and a reload's new copy confirms the version it loaded.
  */
-export const PLUGIN_VERSION = "0.92.0";
+export const PLUGIN_VERSION = "0.93.3";
 /** After a held request fails, the poll has the conversation to itself this long. */
 export const WAIT_RETRY_MS = 5 * 60_000;
 /**
@@ -278,9 +296,57 @@ async function setUpHere($: Engine): Promise<string> {
   }
   const s = got?.status ?? (await read($, status));
   if (!s) return got?.problem ?? NO_STATUS_LINE;
-  if (s.known) return `devcorner knows ${s.repo} already.`;
+  if (s.known) return setupStepsHere($, s.repo, false);
   askDevcorner($, nudgePrompt(s));
   return `Asking Claude to set ${s.repo} up in devcorner.`;
+}
+
+/**
+ * /dc setup in a repo devcorner knows, and /dc setup check: the person's
+ * setup steps as devcorner checks them, about this repo's project (the hook
+ * route's Setup), the same steps the project chat's checklist and Getting
+ * started show; with `check`, the steps' check run, sent as the person's own
+ * word.
+ */
+async function setupStepsHere(
+  $: Engine,
+  repo: string | null,
+  check: boolean,
+): Promise<string> {
+  const posted = await postAsYou(
+    $,
+    setupEvent(repo, check),
+    check
+      ? { command: "/dc setup check", nothing: "no check run was sent" }
+      : { command: "/dc setup", nothing: "the setup steps could not be read" },
+  );
+  return typeof posted === "string"
+    ? posted
+    : setupStepsText(posted.status, posted.body, check);
+}
+
+/**
+ * What /dc setup says, from devcorner's answer to Setup: the steps in lines,
+ * or the check run sent; devcorner's own words when it refused; and, from a
+ * devcorner that does not take Setup yet, where the steps are instead.
+ */
+export function setupStepsText(
+  status: number,
+  body: unknown,
+  check: boolean,
+): string {
+  const answer = (body ?? {}) as {
+    ok?: unknown;
+    text?: unknown;
+    run?: unknown;
+    error?: unknown;
+  };
+  if (status === 200 && answer.ok === true && typeof answer.text === "string")
+    return check && typeof answer.run === "string"
+      ? `Check run ${answer.run} sent. ${answer.text} /dc setup says when it is done.`
+      : answer.text;
+  if (typeof answer.error === "string" && answer.error) return answer.error;
+  return "This devcorner does not list setup steps here yet: Getting started on its page has them.";
 }
 
 /**
@@ -3081,6 +3147,12 @@ let epoch = 0;
 let quick = 0;
 /** Held requests in a row that failed or answered at once, while mirroring a window chat. */
 let holdFailures = 0;
+/**
+ * Held requests in a row that got no answer at all (`Held.lost`): the lost
+ * hold's own retry counts from these alone, so quick answers before it never
+ * lengthen its first wait; any hold that got an answer ends the run.
+ */
+let lostHolds = 0;
 /** The earliest time a held request may be tried again. */
 let holdAfter = 0;
 /**
@@ -3180,6 +3252,7 @@ function forgetSession(): void {
   claimTaken = undefined;
   quick = 0;
   holdFailures = 0;
+  lostHolds = 0;
   holdAfter = 0;
   cuedMark = null;
   sessionAside = null;
@@ -3192,6 +3265,10 @@ function forgetSession(): void {
   typedWait?.cancel();
   typedWait = undefined;
   lateLines.clear();
+  // The next session's trail is its own conversation's, found afresh; a
+  // write due still writes this one's.
+  trail = null;
+  clearTrace();
   sessionNo += 1;
 }
 
@@ -3201,15 +3278,144 @@ async function pollMs($: Engine): Promise<number> {
   return s?.session?.waitingOnPerson ? WAITING_MS : IDLE_MS;
 }
 
+/** How long after a line the trail is written, so a burst of lines is one write. */
+const TRAIL_WRITE_MS = 1_000;
+
+/**
+ * This conversation's delivery trail (`trail.ts`): its file (none with no
+ * home), what the file holds (read at the first write in this load, so a
+ * window revived or reloaded goes on from its trail before), the lines not
+ * written yet in the order they were noted, the write due, and the write
+ * under way, which the next waits for. Null before its first line, and again
+ * as a session ends.
+ */
+let trail: {
+  file: Promise<string | undefined>;
+  kept: string | null;
+  lines: Promise<string>[];
+  due?: Timer;
+  writing: Promise<void>;
+  failedSaid?: boolean;
+} | null = null;
+
+/**
+ * Adds a line to the delivery trail of a window that mirrors a window chat,
+ * written within `TRAIL_WRITE_MS`. A window that mirrors none keeps none.
+ * Best effort: a trail that cannot be read or written costs the window
+ * nothing.
+ */
+function noteTrail($: Engine, what: string, said: string): void {
+  if (mirror === null) return;
+  const t = (trail ??= {
+    file: handledLater(trailFileOf($)),
+    kept: null,
+    lines: [],
+    writing: Promise.resolve(),
+  });
+  // Taken now, in the order noted; its time is read on the way.
+  t.lines.push(
+    handledLater($.clock.now().then((at) => trailLine(at, what, said))),
+  );
+  t.due ??= $.clock.after(TRAIL_WRITE_MS, () => {
+    t.due = undefined;
+    t.writing = t.writing
+      .then(() => writeTrail($, t))
+      .catch((error) => {
+        // Said once a trail, in the window's log: the window's delivery
+        // goes on without it.
+        if (t.failedSaid) return;
+        t.failedSaid = true;
+        $.ui.log(
+          `devcorner: this window's delivery trail could not be written: ${trailWhy(error)}`,
+        );
+      });
+  });
+}
+
+async function trailFileOf($: Engine): Promise<string | undefined> {
+  return trailFile(stateDir(await stateEnvOf($)), await $.session.id());
+}
+
+async function writeTrail(
+  $: Engine,
+  t: NonNullable<typeof trail>,
+): Promise<void> {
+  const lines = await Promise.all(t.lines.splice(0));
+  const file = await t.file;
+  if (file === undefined || lines.length === 0) return;
+  t.kept ??= (await $.fs.exists(file)) ? String(await $.fs.read(file)) : "";
+  t.kept = keptTrail(t.kept, lines);
+  await $.fs.write(file, t.kept);
+}
+
+/**
+ * The promise itself, marked as handled for now: it is awaited later, by a
+ * write that says its failure, and a rejection before then is no unhandled
+ * one.
+ */
+function handledLater<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => undefined);
+  return promise;
+}
+
+/**
+ * What the window met since its last post that went, which its next post
+ * says (`WindowTrace`) so devcorner's log of the post that carries the page's
+ * words says what held them: how many holds, looks and posts failed, the last
+ * failure, and when a hold's frame or a poll first asked for the words.
+ */
+const trace: { failed: number; why: string | null; askedAt: number | null } = {
+  failed: 0,
+  why: null,
+  askedAt: null,
+};
+
+/** A hold, look or post of a window that mirrors a chat that failed, kept for the next post's trace. */
+function traceFailed(why: string): void {
+  if (mirror === null) return;
+  trace.failed += 1;
+  trace.why = why;
+}
+
+/** The trace a post sent at `at` carries, or none while the window met nothing to say. */
+function traceSaid(at: number | null): {
+  trace?: { failed: number; why: string | null; asked: number | null };
+} {
+  if (trace.failed === 0 && trace.askedAt === null) return {};
+  const asked =
+    trace.askedAt === null || at === null ? null : at - trace.askedAt;
+  return { trace: { failed: trace.failed, why: trace.why, asked } };
+}
+
+/** A mirror's start or end, or a session's, starts the trace afresh. */
+function clearTrace(): void {
+  trace.failed = 0;
+  trace.why = null;
+  trace.askedAt = null;
+}
+
+/** Takes what a post that went carried off the trace, keeping what failed since it was sent. */
+function settleTrace(sent: ReturnType<typeof traceSaid>["trace"]): void {
+  if (sent === undefined) return;
+  trace.failed = Math.max(0, trace.failed - sent.failed);
+  if (trace.failed === 0) trace.why = null;
+  // A frame that asked while this post was on its way keeps its stamp for
+  // the look it asks for.
+  if (sent.asked !== null) trace.askedAt = null;
+}
+
 async function waitOnce($: Engine): Promise<Held> {
+  let url: string;
+  let init: { method: string; headers: Record<string, string>; body: string };
   try {
     const token = (await tokenOf($))?.token;
-    if (!token) return { kind: "failed" };
+    if (!token) return { kind: "failed", why: "no token" };
     const base = await baseOf($);
     const from = (await read($, woke)) ?? undefined;
     const each = await read($, cursors);
     const said = mirrorSaid();
-    const res = await $.http.fetch(`${base}/mcp/hooks/claude-code`, {
+    url = `${base}/mcp/hooks/claude-code`;
+    init = {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -3225,13 +3431,23 @@ async function waitOnce($: Engine): Promise<Held> {
           cursors: each,
         }),
       ),
-    });
-    if (res.ok) return readHeld(res.text);
-    const after = updatingFor(res);
-    return after === null ? { kind: "failed" } : { kind: "updating", after };
-  } catch {
-    return { kind: "failed" };
+    };
+  } catch (error) {
+    return { kind: "failed", why: trailWhy(error) };
   }
+  // Only the request itself failing on its way is `lost`: one this window
+  // never sent leaves nothing for devcorner to hold.
+  let res: Awaited<ReturnType<typeof $.http.fetch>>;
+  try {
+    res = await $.http.fetch(url, init);
+  } catch (error) {
+    return { kind: "failed", why: trailWhy(error), lost: true };
+  }
+  if (res.ok) return readHeld(res.text);
+  const after = updatingFor(res);
+  return after === null
+    ? { kind: "failed", why: `status ${res.status}` }
+    : { kind: "updating", after };
 }
 
 async function hold($: Engine): Promise<void> {
@@ -3253,6 +3469,11 @@ async function hold($: Engine): Promise<void> {
       // hold) touches nothing: not the times, the timer or the row. So the
       // epoch is checked again after every wait below.
       if (mine !== epoch) return;
+      noteTrail($, "hold", `${heldSaid(held)} after ${now - began} ms`);
+      if (held.kind === "failed") traceFailed(`hold ${heldSaid(held)}`);
+      lostHolds =
+        held.kind === "failed" && held.lost === true ? lostHolds + 1 : 0;
+      if (held.kind === "chat") trace.askedAt ??= now;
       const quickly = now - began < QUICK_MS;
       // A request that held a while shows devcorner holds it: the holds that
       // failed or answered at once before it are over.
@@ -3318,8 +3539,15 @@ async function hold($: Engine): Promise<void> {
         // idle, the look's post ending devcorner's frames for them. The look
         // goes even on the frame that hands the window to the poll below: a
         // frame is never dropped, or its words wait for the hold to happen
-        // to reopen.
-        await mirrorPost($, { look: true });
+        // to reopen. While a page's shell line runs as the mirror's turn
+        // (the window holds, its own turn idle), the frame may be the page's
+        // Stop of it (`interruptLaptop`): a post of that turn, whose answer
+        // carries the stop, rather than a look, which names no turn.
+        const line = shellTurn;
+        await mirrorPost(
+          $,
+          line !== null && shellMirrored(line) ? {} : { look: true },
+        );
         if (mine !== epoch) return;
         if (quick < QUICK_MAX) continue;
       }
@@ -3350,14 +3578,33 @@ async function hold($: Engine): Promise<void> {
       // held request, holds again at the poll's next ask after the first such
       // hold, and later after each one more in a row (`backoff`), never past
       // WAIT_RETRY_MS: the poll's good Status resets `failures`, not these.
+      // A hold of such a window that got no answer at all (`lost`) is not
+      // left to the minute's poll: devcorner may still hold it, and tell it
+      // of the page's words, which never arrive, while only the window's
+      // next hold, told as it opens, hears them. So the poll asks again at
+      // that hold's own retry (`MIRROR_RETRY_MS`, doubling with each more
+      // lost in a row, `lostHolds`, up to WAIT_RETRY_MS), and a failed ask of it
+      // backs off as ever. A hold devcorner answered with a failure ended
+      // there, and goes by the poll.
+      const lost =
+        mirror !== null && held.kind === "failed" && held.lost === true;
       quick = 0;
       if (mirror === null) holdAfter = now + WAIT_RETRY_MS;
       else {
         holdFailures += 1;
-        const retry = holdFailures > 1 ? backoff(holdFailures - 1) : 0;
+        const retry = lost
+          ? backoff(lostHolds, MIRROR_RETRY_MS, WAIT_RETRY_MS)
+          : holdFailures > 1
+            ? backoff(holdFailures - 1)
+            : 0;
         holdAfter = now + Math.min(retry, WAIT_RETRY_MS);
       }
-      if (held.kind === "failed") {
+      if (lost) {
+        const wait = holdAfter - now;
+        noteTrail($, "hold", `next in ${wait} ms`);
+        askAfter = now + wait;
+        askIn($, wait, true);
+      } else if (held.kind === "failed") {
         // A down server is left alone as a failed ask leaves it.
         const wait = backoff(++failures);
         askAfter = now + wait;
@@ -3365,6 +3612,11 @@ async function hold($: Engine): Promise<void> {
       } else {
         const ms = await pollMs($);
         if (mine !== epoch) return;
+        noteTrail(
+          $,
+          "hold",
+          `${heldSaid(held)}, ${quick} at once in a row: poll in ${ms} ms`,
+        );
         askIn($, ms, true);
       }
       return;
@@ -3377,6 +3629,7 @@ async function hold($: Engine): Promise<void> {
     $.ui.log(
       `devcorner: the held request failed: ${why}. This window polls devcorner again.`,
     );
+    noteTrail($, "hold", `threw: ${trailWhy(error)}`);
     try {
       const ms = await pollMs($);
       if (mine === epoch) askIn($, ms, true);
@@ -3857,6 +4110,8 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
       cuedMark = cue;
       holdAfter = 0;
       quick = 0;
+      trace.askedAt ??= now;
+      noteTrail($, "poll", `words wait for ${s.waitingChat}: holds now`);
       void hold($);
       return;
     }
@@ -4635,7 +4890,8 @@ export type MirrorPart =
     }
   | { type: "data-ask"; data: AskState }
   | { type: "data-hold"; data: HoldState }
-  | { type: "data-tasks"; data: { tasks: WindowTask[] } };
+  | { type: "data-tasks"; data: { tasks: WindowTask[] } }
+  | ShellMark;
 
 /**
  * What holds this window's turn in place while the page's words wait: a tool
@@ -4792,6 +5048,8 @@ interface TypedPageWords {
   text: string;
   /** The words as submitted, the prompt its turn begins with; "" for a command until its prompt is handed over. */
   prompt: string;
+  /** The page's command, by the name the window lists it by, once its prompt is handed over (`runInWindow`); null before that and for words typed in. */
+  command: string | null;
   /** When the words were typed in (`WAKE_SETTLE_MS` bounds their hold). */
   since: number;
 }
@@ -4799,12 +5057,22 @@ interface TypedPageWords {
 /**
  * Whether the turn a prompt began is the one the page's words were submitted
  * as: the engine gives the turn the same text as its prompt, as it gives every
- * prompt's own turn its words (`seenFor`). Any other turn leaves them for
+ * prompt's own turn its words (`seenFor`). A command's turn is the exception:
+ * it begins with Claude Code's own block naming the command
+ * (`<command-name>/name</command-name>`), not with the prompt its submit
+ * handed over, so it is known by that name. Any other turn leaves them for
  * theirs (`typedFromPage`): the flag of a heard submit alone would hand them to
  * any turn that began next, a folded prompt's included.
  */
 function takesTyped(typed: TypedPageWords | null, text: string): boolean {
-  return typed !== null && typed.prompt !== "" && typed.prompt === text;
+  if (typed === null || typed.prompt === "") return false;
+  if (typed.prompt === text) return true;
+  const named = tagWords(text, "command-name")?.replace(/^\//, "");
+  return (
+    typed.command !== null &&
+    named !== undefined &&
+    named.toLowerCase() === typed.command.toLowerCase()
+  );
 }
 
 /** Whether the page's words a prompt the window holds still wait for its turn (`typedFromPage`), bounded as a wake's is (`WAKE_SETTLE_MS`). */
@@ -5816,6 +6084,7 @@ export function stepParts(
  */
 export const MIRROR_RETRY_MS = 5_000;
 const MIRROR_TRIES = 3;
+
 /**
  * How many retries a post of a turn already over is given before it is
  * given up, each waiting twice the one before it (`mirrorRetryMs`): 5, 10,
@@ -5953,7 +6222,15 @@ async function mirrorPost(
       m.begin !== null ||
       m.parts.length > 0 ||
       m.join.length > 0;
-    if (!what.retry && !fresh && m.unsent.length > 0) return;
+    if (!what.retry && !fresh && m.unsent.length > 0) {
+      if (what.look)
+        noteTrail(
+          $,
+          "look",
+          `waits behind ${m.unsent.length} post(s) not sent, for their retry`,
+        );
+      return;
+    }
     if (!(await sendUnsent($, m, what.retry === true))) return;
     if (ending.length > 0) return;
     if (what.holds && m.holdsSent === (pageHeld !== null)) return;
@@ -5975,11 +6252,19 @@ async function mirrorPost(
         m.lookTries < MIRROR_TRIES
       ) {
         m.lookTries += 1;
+        noteTrail(
+          $,
+          "look",
+          m.retry === undefined
+            ? `again in ${MIRROR_RETRY_MS} ms (retry ${m.lookTries} of ${MIRROR_TRIES})`
+            : `again with the posts' retry already set (retry ${m.lookTries} of ${MIRROR_TRIES})`,
+        );
         m.retry ??= $.clock.after(MIRROR_RETRY_MS, () => {
           m.retry = undefined;
           if (mirror === m) void mirrorPost($, { retry: true });
         });
-      }
+      } else if (mirror === m && (what.look === true || what.retry === true))
+        noteTrail($, "look", "given up: left to the next hold");
       return;
     }
     // Parts past one post's most go in the posts after it.
@@ -6025,6 +6310,12 @@ async function sendUnsent(
       m.begin !== null ||
       m.parts.length > 0 ||
       m.join.length > 0;
+    if (waits && mirror === m && m.retry === undefined)
+      noteTrail(
+        $,
+        "post",
+        `again in ${mirrorRetryMs(m.unsent[0])} ms, ${m.unsent.length} not sent`,
+      );
     if (waits && mirror === m)
       m.retry ??= $.clock.after(mirrorRetryMs(m.unsent[0]), () => {
         m.retry = undefined;
@@ -6120,20 +6411,53 @@ async function postMirror(
   m: Mirror,
   payload: MirrorPayload,
 ): Promise<boolean> {
+  // A look, and a post that begins, joins or ends a turn, go to the trail
+  // whatever comes of them; a post of a reply's parts alone only when it
+  // failed or its answer carried the page's words, so a streamed reply does
+  // not push an idle window's holds out of it.
+  const kind = payload.turn === null && !carries(payload) ? "look" : "post";
+  const loud =
+    kind === "look" ||
+    payload.begin !== null ||
+    payload.end !== null ||
+    payload.join.length > 0;
   const held = await tokenOf($).catch(() => null);
-  if (!held) return false;
+  if (!held) {
+    traceFailed(`${kind}: no token`);
+    noteTrail($, kind, "not sent: no token");
+    return false;
+  }
+  // The clock is read only for a post the trail or its trace times, so a
+  // streamed reply's parts cost no read of their own.
+  const timed = loud || trace.failed > 0 || trace.askedAt !== null;
+  const began = timed ? await $.clock.now().catch(() => null) : null;
+  // Never throws: a post devcorner took is handled whatever the clock does.
+  const took = async () =>
+    began === null
+      ? ""
+      : $.clock
+          .now()
+          .then((now) => ` in ${now - began} ms`)
+          .catch(() => "");
   try {
     const says = await saysOfWindow($, m, payload);
     const holds = pageHeld !== null;
+    const traced = traceSaid(began);
     const res = await postEvent(
       $,
       held.token,
-      chatPartsEvent(payload, holds, GENERATION, says),
+      chatPartsEvent(payload, holds, GENERATION, { ...says, ...traced }),
     );
+    if (res.status !== 200)
+      noteTrail($, kind, `status ${res.status}${await took()}`);
     // devcorner refused the post itself (its shape, its size): it would
     // refuse it again, so it is not tried again and held ahead of the posts
     // after it. A turn's end lost so is said on the page (`mirrorSaid`).
     if (res.status === 400 || res.status === 413) return true;
+    if (res.status !== 200 && res.status !== 409) {
+      traceFailed(`${kind}: status ${res.status}`);
+      return false;
+    }
     const body = JSON.parse(res.text) as {
       stop?: unknown;
       background?: unknown;
@@ -6175,18 +6499,31 @@ async function postMirror(
           // Only a turn devcorner took the beginning of: one it never took
           // began after the terminate, in the window alone (an idle window
           // that missed the frame), and runs on. Stopped once the mirror is
-          // gone, so the turn's end posts nothing.
+          // gone, so the turn's end posts nothing. A page's shell line has
+          // no turn of the window's: its run stops.
           if (
             body.code === "laptop-ended" &&
             under !== null &&
             m.taken === under
-          )
-            await $.turn.abort({ turnId: under }).catch(() => undefined);
+          ) {
+            if (shellTurn?.id === under) shellTurn.stop?.();
+            else await $.turn.abort({ turnId: under }).catch(() => undefined);
+          }
         }
       }
       return true;
     }
-    if (res.status !== 200) return false;
+    if (res.status !== 200) {
+      traceFailed(`${kind}: status ${res.status}`);
+      return false;
+    }
+    const words = Array.isArray(body.words) ? body.words.length : 0;
+    if (loud || words > 0)
+      noteTrail($, kind, `200, carried ${words} message(s)${await took()}`);
+    // devcorner logs the trace beside the post that clears the page's mark:
+    // a look, or one whose answer carried the words. Another keeps it for
+    // that post, and what failed while this one was on its way stays.
+    if (kind === "look" || words > 0) settleTrace(traced.trace);
     m.holdsSent = holds;
     if (says.commands !== undefined)
       m.commandsSent = JSON.stringify(says.commands);
@@ -6201,6 +6538,10 @@ async function postMirror(
       if (askTurn?.id === payload.of) {
         for (const [id, one] of [...asks])
           if (!one.taken) closeAsk($, id, "expired");
+      } else if (shellTurn?.id === payload.of) {
+        // A shell line's turn has no turn of the window's to abort: its run
+        // stops, and its turn ends saying so.
+        shellTurn.stop?.();
       } else {
         stoppedFromPage = payload.of;
         await $.turn.abort({ turnId: payload.of }).catch(() => undefined);
@@ -6253,7 +6594,10 @@ async function postMirror(
     }
     tellHolds($);
     return true;
-  } catch {
+  } catch (error) {
+    const why = trailWhy(error);
+    traceFailed(`${kind}: ${why}`);
+    noteTrail($, kind, `failed: ${why}${await took()}`);
     return false;
   }
 }
@@ -6527,6 +6871,7 @@ function mirrorTasks($: Engine): void {
 
 /** Lets go of the mirror's timers and of its chat's page words, before it stops or another chat takes its place. */
 function leaveMirror(): void {
+  clearTrace();
   mirror?.batch?.cancel();
   mirror?.beat?.cancel();
   typedWait?.cancel();
@@ -7999,6 +8344,12 @@ async function typePageWords($: Engine): Promise<void> {
     typedHolding(now) ? typedFromPage!.since + WAKE_SETTLE_MS : 0,
   );
   if (until > now) {
+    if (typedWait === undefined)
+      noteTrail(
+        $,
+        "words",
+        `${pageWords.length} wait ${until - now} ms for a prompt the window submitted to begin`,
+      );
     typedWait ??= $.clock.after(until - now, () => {
       typedWait = undefined;
       void typePageWords($);
@@ -8010,6 +8361,7 @@ async function typePageWords($: Engine): Promise<void> {
   if ((await read($, turn)) !== null) return;
   const draft = await $.prompt.read().catch(() => ({ text: "x" }));
   if (draft.text.trim() !== "") {
+    noteTrail($, "words", `${pageWords.length} wait for a draft in the prompt`);
     $.clock.after(WAITING_MS, () => void typePageWords($));
     return;
   }
@@ -8100,6 +8452,7 @@ async function typePageWords($: Engine): Promise<void> {
     keys: [message.key],
     text: said,
     prompt: moved === null ? said : `${backgroundNote(moved, true)}\n\n${said}`,
+    command: null,
     // The time the words were taken, read before the waits above: set before
     // any wait between the take and here, so a second call finds them held.
     since: now,
@@ -8108,6 +8461,7 @@ async function typePageWords($: Engine): Promise<void> {
   for (const key of typed.keys) handedFromPage.add(key);
   wokeAt = typed.since;
   wakingFor = null;
+  noteTrail($, "words", `typed one in, ${pageWords.length} more wait`);
   await submitFromPage($, { text: typed.prompt, asUser: true }, () => {
     pageWords = [message, ...pageWords.filter((w) => w.key !== message.key)];
     for (const key of typed.keys) handedFromPage.delete(key);
@@ -8501,19 +8855,30 @@ export function commandRefused(error: unknown): string {
  * A command from the page that began no turn, as one post: the person's
  * line, taking its words by their key, and the window's answer, so the page
  * shows the line as theirs and what it came to under it. It has a turn key of
- * its own, from the words', so a post sent again is the same turn.
+ * its own, from the words', so a post sent again is the same turn. A shell
+ * line whose turn a turn of the window's own ended on the chat while it ran
+ * (`left`, `leaveShellTurn`) drew the person's line there already: its whole
+ * turn begins with the plugin's line (`SHELL_ENDED_LINE`) under a key of its
+ * own, so the person's line is drawn once. It still takes their words, which
+ * a turn whose beginning never reached devcorner left waiting.
  */
 function commandTurn(
   m: Mirror,
   key: string,
   line: string,
-  end: { text: string; outcome: "done" | "failed" },
+  end: { text: string; outcome: "done" | "failed" | "stopped" },
+  left = false,
 ): MirrorPayload {
   return {
     thread: m.thread,
-    turn: `page-command-${key}`,
+    turn: left ? `page-command-${key}-ended` : `page-command-${key}`,
     of: null,
-    begin: { text: line, from: "page", took: [key], images: [] },
+    begin: {
+      text: left ? SHELL_ENDED_LINE : line,
+      from: left ? "harness" : "page",
+      took: [key],
+      images: [],
+    },
     parts: [],
     join: [],
     held: heldFor([key]),
@@ -8646,11 +9011,13 @@ const SHELL_POST_RETRY_MS = 2_000;
 const shellKeptKey = (thread: string, key: string) =>
   `shellRan:${thread}:${key}`;
 
-/** A shell line kept in the plugin's store (`shellKeptKey`): the person's line, when it started, and what it came to, null until it ended. */
+/** A shell line kept in the plugin's store (`shellKeptKey`): the person's line, when it started, what it came to, null until it ended, whether its turn began on the chat as it started (`beginShellTurn`), and whether a turn of the window's ended that turn there as it ran (`ShellTurn.left`). */
 interface KeptShell {
   line: string;
   at: number;
-  end: CommandEnd | null;
+  end: ShellEnd | null;
+  drawn: boolean;
+  left: boolean;
 }
 
 /**
@@ -8661,14 +9028,20 @@ interface KeptShell {
 const SHELL_RUNNING_MS = SHELL_LINE_MS + 30_000;
 
 /** What a kept line whose window stopped as it ran (a reload or a restart) came to: it is never run again. */
-const SHELL_CUT_OFF: CommandEnd = {
+const SHELL_CUT_OFF: ShellEnd = {
   text: "Not finished in the window: it stopped (a reload or a restart) while the line ran, so its output was not kept. It was not run again.",
   outcome: "failed",
 };
 
 /** A shell line as the plugin's store kept it, or null for anything else. */
 function keptShellOf(value: unknown): KeptShell | null {
-  const kept = value as { line?: unknown; at?: unknown; end?: unknown } | null;
+  const kept = value as {
+    line?: unknown;
+    at?: unknown;
+    end?: unknown;
+    drawn?: unknown;
+    left?: unknown;
+  } | null;
   if (
     kept === null ||
     typeof kept !== "object" ||
@@ -8683,22 +9056,29 @@ function keptShellOf(value: unknown): KeptShell | null {
       end !== null &&
       typeof end === "object" &&
       typeof end.text === "string" &&
-      (end.outcome === "done" || end.outcome === "failed")
+      (end.outcome === "done" ||
+        end.outcome === "failed" ||
+        end.outcome === "stopped")
         ? { text: end.text, outcome: end.outcome }
         : null,
+    drawn: kept.drawn === true,
+    left: kept.left === true,
   };
 }
 
 /** What a kept line came to by `now`: its end, `SHELL_CUT_OFF` for one with none past `SHELL_RUNNING_MS`, else null while it may still run. */
-const keptEnd = (kept: KeptShell, now: number): CommandEnd | null =>
+const keptEnd = (kept: KeptShell, now: number): ShellEnd | null =>
   kept.end ?? (now - kept.at > SHELL_RUNNING_MS ? SHELL_CUT_OFF : null);
 
 /**
  * As a mirror of a chat opens (`mirrorOpened`), posts the turn of each shell
- * line the store keeps for it (`shellKeptKey`) that ended: one whose chat
- * was off, or mirrored by another copy, as it ended, or one a restart cut
- * off. A line this copy runs or takes now (`runPageShell`) posts its own, and
- * one that may still run in another copy is left to its handing.
+ * line the store keeps for it (`shellKeptKey`): one that ended (its chat was
+ * off, or mirrored by another copy, as it ended, or a restart cut it off) at
+ * once, and one that may still run in another copy (the copy a reload left,
+ * or the window its chat was taken from) once it ended (`postKeptShell`).
+ * The live turn that other copy began took the line's words, so devcorner
+ * never hands them here again: this is the only copy left to post it. A line
+ * this copy runs or takes now (`runPageShell`) posts its own.
  */
 async function postKeptShells($: Engine, thread: string): Promise<void> {
   const prefix = shellKeptKey(thread, "");
@@ -8706,12 +9086,75 @@ async function postKeptShells($: Engine, thread: string): Promise<void> {
     if (!name.startsWith(prefix)) continue;
     const key = name.slice(prefix.length);
     const kept = keptShellOf(await $.store.get(name));
-    if (kept === null || shellFromPage === key || takenAlone.has(key)) continue;
-    const end = keptEnd(kept, await $.clock.now());
-    if (end === null) continue;
+    if (
+      kept === null ||
+      shellFromPage === key ||
+      takenAlone.has(key) ||
+      keptShellWaits.has(key)
+    )
+      continue;
     takenAlone.add(key);
-    shellsRun.add(key);
-    postShellTurn($, thread, key, kept.line, end);
+    void postKeptShell($, thread, key, kept, kept.drawn);
+  }
+}
+
+/**
+ * The kept lines (`shellKeptKey`) this copy waits on to post
+ * (`postKeptShell`), by key: the chat each came from, whether the other
+ * copy's live turn of it may be on that chat (`drawn`), and whether a turn
+ * of the window's own began there meanwhile (`left`), which ended that live
+ * turn as interrupted, so its whole output is posted as `left`.
+ */
+const keptShellWaits = new Map<
+  string,
+  { thread: string; drawn: boolean; left: boolean }
+>();
+
+/**
+ * Posts the turn of a shell line the plugin's store keeps, which this copy
+ * never runs (`shellsRun`): at once once it ended, else once the copy that
+ * runs it notes its end, read again every `SHELL_POST_RETRY_MS`, or once
+ * `SHELL_RUNNING_MS` says a reload or a restart cut it off. The page's words
+ * are not held meanwhile: a restart that killed the line notes no end, and
+ * would hold them for the whole limit. Gone from the store meanwhile, the
+ * other copy had its turn taken. `drawn`: the other copy's live turn began
+ * on the chat, so a turn of the window's begun there since, or under way as
+ * it is posted, ended it as interrupted, and it is posted as `left`.
+ * `postShellTurn` posts it to the chat it came from, or leaves it kept while
+ * that chat is not mirrored.
+ */
+async function postKeptShell(
+  $: Engine,
+  thread: string,
+  key: string,
+  first: KeptShell,
+  drawn: boolean,
+): Promise<void> {
+  shellsRun.add(key);
+  const keptAs = shellKeptKey(thread, key);
+  const wait = { thread, drawn, left: false };
+  keptShellWaits.set(key, wait);
+  try {
+    let kept: KeptShell | null = first;
+    while (kept !== null && keptEnd(kept, await $.clock.now()) === null) {
+      await new Promise<void>((done) =>
+        $.clock.after(SHELL_POST_RETRY_MS, done),
+      );
+      kept = keptShellOf(await $.store.get(keptAs).catch(() => undefined));
+    }
+    if (kept === null) return;
+    const end = keptEnd(kept, await $.clock.now()) ?? SHELL_CUT_OFF;
+    const under = mirror?.thread === thread && mirror.turn !== null;
+    postShellTurn(
+      $,
+      thread,
+      key,
+      kept.line,
+      end,
+      kept.left || wait.left || (drawn && under),
+    );
+  } finally {
+    keptShellWaits.delete(key);
   }
 }
 
@@ -8749,31 +9192,15 @@ async function runPageShell($: Engine, words: PageWords): Promise<void> {
     return;
   }
   const keptAs = shellKeptKey(from.thread, words.key);
-  const keptNow = async () =>
-    keptShellOf(await $.store.get(keptAs).catch(() => undefined));
-  let kept = await keptNow();
+  const kept = keptShellOf(await $.store.get(keptAs).catch(() => undefined));
+  // Ran in another copy: the page's words go on while it is waited for.
+  // Handed again, so that copy's live turn may never have reached devcorner:
+  // a turn this window begins meanwhile does not make it `left`, which would
+  // leave the person's line undrawn.
   if (kept !== null) {
-    shellsRun.add(words.key);
-    // One still running in the copy its chat was taken from is waited for.
-    while (kept !== null && keptEnd(kept, await $.clock.now()) === null) {
-      await new Promise<void>((done) =>
-        $.clock.after(SHELL_POST_RETRY_MS, done),
-      );
-      kept = await keptNow();
-    }
-    // Gone meanwhile: the copy that ran it had its turn taken.
-    if (kept === null) {
-      if (shellFromPage === words.key) shellFromPage = null;
-      void typePageWords($);
-      return;
-    }
-    postShellTurn(
-      $,
-      from.thread,
-      words.key,
-      kept.line,
-      keptEnd(kept, await $.clock.now()) ?? SHELL_CUT_OFF,
-    );
+    if (shellFromPage === words.key) shellFromPage = null;
+    void typePageWords($);
+    await postKeptShell($, from.thread, words.key, kept, false);
     return;
   }
   const line = shellLine(words.shell);
@@ -8781,10 +9208,12 @@ async function runPageShell($: Engine, words: PageWords): Promise<void> {
   // The note is what keeps a reload's copy from running it again, so a line
   // that cannot be noted is not run.
   const at = await $.clock.now();
-  const noted = await $.store.set(keptAs, { line, at, end: null }).then(
-    () => true,
-    () => false,
-  );
+  const noted = await $.store
+    .set(keptAs, { line, at, end: null, drawn: false, left: false })
+    .then(
+      () => true,
+      () => false,
+    );
   if (!noted) {
     postShellTurn($, from.thread, words.key, line, {
       text: "Not run in the window: the plugin could not note it in its store, which keeps a line from running twice.",
@@ -8795,11 +9224,250 @@ async function runPageShell($: Engine, words: PageWords): Promise<void> {
   $.ui.toast(
     `dc: running ${line} from devcorner's page in this window's shell`,
   );
-  const end = await runShellLine($, words.shell);
-  // Left with no end when this fails: its kept turn then says it was cut
-  // off, and it is still never run again.
-  await $.store.set(keptAs, { line, at, end }).catch(() => undefined);
-  postShellTurn($, from.thread, words.key, line, end);
+  const live = beginShellTurn($, from, words.key, line, at);
+  // Its turn is on the chat: a copy that posts it after a reload knows a
+  // turn of its window's own ends it there (`postKeptShell`).
+  if (live !== null)
+    live.noted = $.store
+      .set(keptAs, { line, at, end: null, drawn: true, left: false })
+      .catch(() => undefined);
+  const end = await runShellLine($, words.shell, live);
+  const drawn = live !== null;
+  const left = live?.left ?? false;
+  // After any note of its turn, so this one is the last. Left with no end
+  // when this fails: its kept turn then says it was cut off, and it is still
+  // never run again.
+  const endKept = (live?.noted ?? Promise.resolve())
+    .then(() => $.store.set(keptAs, { line, at, end, drawn, left }))
+    .catch(() => undefined);
+  // Ended on the chat before any wait, so no turn of the window's begins
+  // between the line's end and its turn's.
+  if (live !== null && endShellTurn($, live, end, endKept)) return;
+  await endKept;
+  postShellTurn($, from.thread, words.key, line, end, left);
+}
+
+/**
+ * A page's shell line whose turn the chat follows while it runs: the
+ * mirror's turn under way (`Mirror.turn` and `Mirror.key`, the key its whole
+ * post would take, `page-command-<key>`), begun as the line starts, so the
+ * page draws it running (`shellMark`) and is sent its output as it prints
+ * (`shellLiveParts`) in the turn's posts and beats, and ended with what it
+ * came to (`endShellTurn`). The person's line and when it started, what it
+ * printed so far, what the page was shown of it, how the page's Stop ends it
+ * once the run started, and whether a turn of the window's own ended its turn
+ * on the chat meanwhile (`leaveShellTurn`), with the store's note of that,
+ * which the line's end waits for so its own note is the last.
+ */
+interface ShellTurn {
+  id: string;
+  key: string;
+  line: string;
+  at: number;
+  mirror: Mirror;
+  printed: ShellPrinted;
+  live: ShellLive;
+  stop: (() => void) | null;
+  left: boolean;
+  noted: Promise<unknown>;
+  /** How many times its turn began on the chat: 1 as it started, one more each time it began again (`resumeShellTurn`). */
+  begun: number;
+}
+
+/** The page's shell line whose turn the chat follows now (`ShellTurn`); null while none. */
+let shellTurn: ShellTurn | null = null;
+
+/**
+ * Begins a shell line's turn on the chat as it starts (`ShellTurn`), as the
+ * mirror's turn, with the person's line taking its words. Only while the
+ * window runs no turn of its own, as it does not when it takes the line:
+ * else null, and the line's turn is posted whole once it ended
+ * (`postShellTurn`). Its first post carries the line's running mark
+ * (`shellMark`), from `at`, when it started.
+ */
+function beginShellTurn(
+  $: Engine,
+  m: Mirror,
+  key: string,
+  line: string,
+  at: number,
+): ShellTurn | null {
+  if (mirror !== m || m.turn !== null) return null;
+  const id = `page-command-${key}`;
+  openShellTurn($, m, id, [shellMark(at)], {
+    text: line,
+    from: "page",
+    took: [key],
+    images: [],
+  });
+  shellTurn = {
+    id,
+    key,
+    line,
+    at,
+    mirror: m,
+    printed: NOTHING_PRINTED,
+    live: SHELL_LIVE_START,
+    stop: null,
+    left: false,
+    noted: Promise.resolve(),
+    begun: 1,
+  };
+  return shellTurn;
+}
+
+/** Whether a shell line's turn is still the turn its chat's mirror follows. */
+const shellMirrored = (s: ShellTurn): boolean =>
+  mirror === s.mirror && s.mirror.turn === s.id;
+
+/** Keeps what a running line printed so far, and sends the page what it printed next (`text`) with the turn's next post. */
+function shellPrinted(
+  $: Engine,
+  s: ShellTurn,
+  text: string,
+  printed: ShellPrinted,
+): void {
+  s.printed = printed;
+  if (!shellMirrored(s)) return;
+  const { live, parts } = shellLiveParts(s.live, text);
+  s.live = live;
+  if (parts.length === 0) return;
+  s.mirror.parts.push(...parts);
+  mirrorSoon($);
+}
+
+/**
+ * Ends a shell line's turn with what it came to, as the turn's last post,
+ * while it is still the turn its chat's mirror follows; then lets go of the
+ * page's words, as `postShellTurn` does. Whether it did: a line whose chat
+ * was turned off, taken over or given a turn of the window's own meanwhile
+ * is posted whole instead. Its kept line is let go once both its post and
+ * the store's note of its end (`noted`) are through.
+ */
+function endShellTurn(
+  $: Engine,
+  s: ShellTurn,
+  end: ShellEnd,
+  noted: Promise<unknown>,
+): boolean {
+  if (shellTurn === s) shellTurn = null;
+  if (!shellMirrored(s)) return false;
+  const m = s.mirror;
+  const posting = closeShellTurn($, s, end);
+  const last = m.unsent.findLast(
+    (payload) => payload.turn === s.id && payload.end !== null,
+  );
+  const thread = m.thread;
+  void Promise.all([posting, noted])
+    .then(() =>
+      mirror !== m ||
+      last === undefined ||
+      m.unsent.includes(last) ||
+      last.tries >= MIRROR_END_TRIES
+        ? undefined
+        : $.store.delete(shellKeptKey(thread, s.key)),
+    )
+    .catch(() => undefined);
+  if (shellFromPage === s.key) shellFromPage = null;
+  // A background agent's ask that came while the line ran is asked again in
+  // a turn begun for it, as after a turn of the window's.
+  void (async () => {
+    if ([...asks.values()].some((one) => !one.taken) && (await beginAskTurn($)))
+      reopenAsks($);
+    void typePageWords($);
+  })();
+  return true;
+}
+
+/**
+ * Ends a running line's turn on the chat as the window begins a turn of its
+ * own, which would end it there as interrupted: what it printed so far, and
+ * that its whole output comes in a turn of its own (`shellRunning`). That is
+ * the line's turn begun again once the window's ended (`resumeShellTurn`),
+ * or, for a line that ended first, its whole output posted then
+ * (`postShellTurn`); either begins with the plugin's line rather than the
+ * person's again (`left`, kept for a copy a reload starts). The line runs
+ * on, and the page is shown no more of it while the window's turn runs.
+ */
+function leaveShellTurn($: Engine): void {
+  const s = shellTurn;
+  if (s === null || !shellMirrored(s)) return;
+  s.left = true;
+  void closeShellTurn($, s, shellRunning(s.printed));
+  const keptAs = shellKeptKey(s.mirror.thread, s.key);
+  // After the note of its turn begun, so this one is the last.
+  s.noted = s.noted
+    .then(() =>
+      $.store.set(keptAs, {
+        line: s.line,
+        at: s.at,
+        end: null,
+        drawn: true,
+        left: true,
+      }),
+    )
+    .catch(() => undefined);
+}
+
+/**
+ * Begins a running line's turn on the chat again once the window's own turn
+ * that ended it there (`leaveShellTurn`) is over and the mirror runs no
+ * turn, so the page marks it running again (`shellMark`, from when it
+ * started), with what it printed so far and what it prints next
+ * (`shellShownAgain`), and its Stop reaches it. A turn of its own each time
+ * (`page-command-<key>-<n>`, `ShellTurn.begun`), since devcorner begins no
+ * turn again under a key it ended, begun by the plugin's line
+ * (`shellGoesOnLine`) so the person's is drawn once; it takes the line's
+ * words, as its whole post would (`commandTurn`). It ends as the line ends
+ * (`endShellTurn`), or is left again by the window's next turn.
+ */
+function resumeShellTurn($: Engine): boolean {
+  const s = shellTurn;
+  const m = mirror;
+  if (s === null || !s.left || m !== s.mirror || m.turn !== null) return false;
+  s.begun += 1;
+  s.id = `page-command-${s.key}-${s.begun}`;
+  const { live, parts } = shellShownAgain(s.printed);
+  s.live = live;
+  openShellTurn($, m, s.id, [shellMark(s.at), ...parts], {
+    text: shellGoesOnLine(s.line),
+    from: "harness",
+    took: [s.key],
+    images: [],
+  });
+  return true;
+}
+
+/** Makes a shell line's turn `id` the mirror's turn under way, its first post carrying `parts` (its running mark first) with its beginning, and beats it while it runs. */
+function openShellTurn(
+  $: Engine,
+  m: Mirror,
+  id: string,
+  parts: MirrorPart[],
+  begin: NonNullable<Mirror["begin"]>,
+): void {
+  m.turn = id;
+  m.part = 0;
+  m.parts = parts;
+  beginPart($, m, id, begin);
+  mirrorBeat($);
+}
+
+/**
+ * Ends a shell line's turn the mirror follows with `end`, its live block
+ * closed, as the turn's last post: the turn is over here before that post
+ * goes, as a window turn's is, so a turn that begins meanwhile is the next
+ * one's.
+ */
+function closeShellTurn($: Engine, s: ShellTurn, end: ShellEnd): Promise<void> {
+  const m = s.mirror;
+  m.parts.push(...shellLiveEnd(s.live));
+  m.beat?.cancel();
+  const posting = mirrorPost($, { turn: m.key, end });
+  m.turn = null;
+  m.key = null;
+  m.next = null;
+  return posting;
 }
 
 /**
@@ -8809,51 +9477,93 @@ async function runPageShell($: Engine, words: PageWords): Promise<void> {
  * (`~/.zshrc`, `~/.bashrc`) is read, though what a shell reads for every
  * script still is (zsh's `~/.zshenv`, the file `$BASH_ENV` names for bash).
  * In the window's folder, with nothing on its standard input, for at most
- * `SHELL_LINE_MS`: what it printed and how it ended (`shellEnd`). Claude Code
- * stops the line's whole process tree at the limit, and keeps at most its
- * first 4 MiB of output.
+ * `SHELL_LINE_MS`, or until the page's Stop: what it printed and how it
+ * ended (`shellEnd`). Its output is read as it prints and kept to what the
+ * chat keeps (`keepPrinted`), and with `live` shown to the page meanwhile
+ * (`shellPrinted`). A stop lets go of the run, which Claude Code answers by
+ * stopping the line's whole process tree; the run's beat
+ * (`SHELL_LINE_SCRIPT`) wakes this read within a second to do it, though the
+ * line prints nothing.
  */
-async function runShellLine($: Engine, command: string): Promise<CommandEnd> {
+async function runShellLine(
+  $: Engine,
+  command: string,
+  live: ShellTurn | null,
+): Promise<ShellEnd> {
   const cwd = await $.session.cwd().catch(() => undefined);
+  let printed = NOTHING_PRINTED;
+  let stopped: "limit" | "page" | null = null;
+  let run: ReturnType<Engine["process"]["spawn"]>;
   try {
-    const ran = await $.process.run(shellArgv(await loginShellOf($), command), {
+    run = $.process.spawn({
+      argv: shellArgv(await loginShellOf($), command),
       ...(cwd ? { cwd } : {}),
-      stdin: "",
-      timeoutMs: SHELL_LINE_MS,
+      input: "",
     });
-    return shellEnd(ran);
   } catch (error) {
-    // Stopped at the limit, or refused ($.process is the CLI's alone).
+    // Refused: $.process is the CLI's alone.
     return shellEnd({ error: errorText(error) });
+  }
+  const stop = (why: "limit" | "page") => {
+    stopped ??= why;
+  };
+  const limit = $.clock.after(SHELL_LINE_MS, () => stop("limit"));
+  if (live !== null) live.stop = () => stop("page");
+  try {
+    for (let step = await run.next(); ; step = await run.next()) {
+      if (step.done) return shellEnd({ printed, exitCode: step.value.code });
+      // Its standard error carries the beat alone: the line's own is folded
+      // into its output.
+      if (step.value.stream === "stdout") {
+        printed = keepPrinted(printed, step.value.text);
+        if (live !== null) shellPrinted($, live, step.value.text, printed);
+      }
+      if (stopped !== null) {
+        // Letting go of the run stops its process tree.
+        await run.return({ code: null, signal: null });
+        return shellEnd({ printed, stopped });
+      }
+    }
+  } catch (error) {
+    return stopped !== null
+      ? shellEnd({ printed, stopped })
+      : shellEnd({ error: errorText(error) });
+  } finally {
+    limit.cancel();
+    if (live !== null) live.stop = null;
   }
 }
 
 /**
  * Posts a shell line's turn, whole, to the chat it came from, once the
  * window runs no turn of its own: a turn begun beside it would end that one
- * as interrupted on devcorner's side. A mirror of the same chat that took
+ * as interrupted on devcorner's side. For a line whose turn the chat did not
+ * follow as it ran (`ShellTurn`), or whose turn a turn of the window's ended
+ * there (`leaveShellTurn`). A mirror of the same chat that took
  * over meanwhile (a rejoin) posts it; with one of another chat, or none, the
  * plugin's store keeps it (`shellKeptKey`) until a mirror of its chat opens
  * (`postKeptShells`). Its kept line is let go once devcorner answered the
  * post. Lets go of the hold (`shellFromPage`) as it posts, then types the
- * page's words that waited.
+ * page's words that waited. `left`: its turn began on the chat and a turn
+ * of the window's ended it there (`commandTurn`).
  */
 function postShellTurn(
   $: Engine,
   thread: string,
   key: string,
   line: string,
-  end: CommandEnd,
+  end: ShellEnd,
+  left = false,
 ): void {
   const m = mirror;
   if (m !== null && m.thread === thread && m.turn !== null) {
     $.clock.after(SHELL_POST_RETRY_MS, () =>
-      postShellTurn($, thread, key, line, end),
+      postShellTurn($, thread, key, line, end, left),
     );
     return;
   }
   if (m !== null && m.thread === thread) {
-    const whole = commandTurn(m, key, line, end);
+    const whole = commandTurn(m, key, line, end, left);
     // Taken when it left the queue short of its last try with the chat
     // still mirrored: one dropped there (`sendUnsent`), or refused for a
     // chat this window no longer holds, stays kept.
@@ -8888,9 +9598,11 @@ const RELOADS_FROM_PAGE: ReadonlySet<string> = new Set([
  * and which runs once devcorner heard that: for a background session's
  * `/restart`, that another launcher of the machine restarts it as itself
  * (`restart`); otherwise that the window reloads its plugins and rejoins the
- * chat (`reload`), and for `/restart` that a restart of the whole session is
- * typed in the window; or, where Claude Code here has no reload, what to
- * type in the window instead (none).
+ * chat (`reload`), naming the plugin version it was on; for `/restart`, also
+ * that the window cannot be restarted from the page and a full restart is
+ * typed in it, naming its own terminal only when `backgroundHere` read it as
+ * not a background session; or, where Claude Code here has no reload, what
+ * to type in the window instead (none).
  */
 async function reloadFromPage(
   $: Engine,
@@ -8908,10 +9620,16 @@ async function reloadFromPage(
       },
       run: null,
     };
-  const reloading = `Reloading the window's plugins: devcorner's loads the version on disk (it ran ${PLUGIN_VERSION}), and the window rejoins this chat on it.`;
   if (name !== "restart")
-    return { end: { text: reloading, outcome: "done" }, run: "reload" };
-  if ((await backgroundHere($)) === true)
+    return {
+      end: {
+        text: `Reloading this window's plugins, which reconnects devcorner. The window was on plugin ${PLUGIN_VERSION}; it loads the version on disk and rejoins this chat.`,
+        outcome: "done",
+      },
+      run: "reload",
+    };
+  const background = await backgroundHere($);
+  if (background === true)
     return {
       end: {
         text: "Restarting this background session as itself: another devcorner window or the launcher of this machine runs claude respawn once it is quiet, and it rejoins this chat with its whole context on the plugin on disk. Where none can, the window reloads its plugins instead.",
@@ -8919,9 +9637,20 @@ async function reloadFromPage(
       },
       run: "restart",
     };
+  // A plugin cannot restart its own session, and only a background session
+  // can be respawned from outside; `backgroundHere` is null when
+  // `claude agents` could not say, so the words claim a terminal only on false.
+  const why =
+    background === false
+      ? "This window runs in its own terminal, so it can't be restarted from here."
+      : "This window can't be restarted from here.";
+  const typed =
+    background === false
+      ? "A full restart can only be typed in that terminal."
+      : "A full restart can only be typed in the window.";
   return {
     end: {
-      text: `${reloading} A plugin cannot restart its own session: to restart it whole, type /restart in the window.`,
+      text: `${why} Its plugins were reloaded instead, which reconnects devcorner (it was on plugin ${PLUGIN_VERSION}). ${typed}`,
       outcome: "done",
     },
     run: "reload",
@@ -9027,6 +9756,7 @@ async function runInWindow(
     keys: [key],
     text: line,
     prompt: "",
+    command: null,
     since: await $.clock.now(),
   };
   const running: NonNullable<typeof commandFromPage> = {
@@ -9067,7 +9797,9 @@ async function runInWindow(
       : undefined;
     let end = await runOnce($, running, command.args, line);
     dialog?.cancel();
-    if (typedFromPage === typed) return null;
+    // Its prompt was handed over: the turn it begins takes the line, whether
+    // that turn began before the run resolved or begins after it.
+    if (typed.prompt !== "") return null;
     wokeAt = null;
     if (running.switching !== null)
       end = await switchOnPage($, key, line, running.switching, () => {
@@ -9107,7 +9839,11 @@ async function runOnce(
     windowEffort = effortSet(running.name, args) ?? windowEffort;
     return { text: commandOutcome(line, ran), outcome: "done" };
   } catch (error) {
-    if (typedFromPage === running.typed) typedFromPage = null;
+    // Handed over and no turn took it: no turn will, so its end says why.
+    if (typedFromPage === running.typed) {
+      typedFromPage = null;
+      running.typed.prompt = "";
+    }
     return {
       text: `Not run in the window: ${commandRefused(error)}.`,
       outcome: "failed",
@@ -11957,9 +12693,9 @@ export const register: Register = (on) => {
       await $.command.register({
         name: "dc",
         description:
-          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), keep this machine reachable from devcorner's page with every window closed (/dc launcher on, /dc launcher off), let a window chat's page run shell lines in its window (/dc shell on, /dc shell off, /dc shell status), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know (/dc setup) or hide that offer (/dc hide), or ask it something (/dc board)",
+          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), keep this machine reachable from devcorner's page with every window closed (/dc launcher on, /dc launcher off), let a window chat's page run shell lines in its window (/dc shell on, /dc shell off, /dc shell status), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know, or say your setup steps in one it knows (/dc setup), send the steps' check run (/dc setup check) or hide the offer (/dc hide), or ask it something (/dc board)",
         argumentHint:
-          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | launcher [on | off] | shell [on | off | status] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup | hide | what to ask]",
+          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | launcher [on | off] | shell [on | off | status] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup [check] | hide | what to ask]",
       });
     } catch {
       /* stay silent */
@@ -12076,6 +12812,7 @@ export const register: Register = (on) => {
       e.command?.name === commandFromPage.name
     ) {
       commandFromPage.typed.prompt = e.text;
+      commandFromPage.typed.command = commandFromPage.name;
       commandFromPage.typed.since = await $.clock.now();
       typedFromPage = commandFromPage.typed;
     }
@@ -12167,8 +12904,13 @@ export const register: Register = (on) => {
     }
     if (mirror !== null) {
       // A turn begun for asks ends first; what still waits is asked again in
-      // this one.
+      // this one. A shell line's from the page ends there too, and runs on.
       endAskTurn($);
+      leaveShellTurn($);
+      // So does the live turn of a line another copy runs, which this one
+      // posts once it ended (`postKeptShell`).
+      for (const wait of keptShellWaits.values())
+        if (wait.drawn && wait.thread === mirror.thread) wait.left = true;
       mirror.turn = e.turnId;
       mirror.part = 0;
       mirror.parts = [];
@@ -12315,9 +13057,12 @@ export const register: Register = (on) => {
         mirror.turn = null;
         mirror.key = null;
         mirror.next = null;
-        // A subagent's ask still waiting in the window (a background agent's)
-        // is asked again in a turn begun for it.
-        if (
+        // A page's shell line this turn left still runs: its turn begins
+        // again, so the page marks it running and can stop it. A subagent's
+        // ask still waiting in the window (a background agent's) is asked
+        // again in it, else in a turn begun for it.
+        if (resumeShellTurn($)) reopenAsks($);
+        else if (
           [...asks.values()].some((one) => !one.taken) &&
           (await beginAskTurn($))
         )
@@ -12836,6 +13581,10 @@ export const register: Register = (on) => {
     // Local subagents on this machine: the person's yes and the install.
     if (arg === "local-agent install") return { text: await localAgentHere($) };
     if (arg === "setup") return { text: await setUpHere($) };
+    if (arg === "setup check") {
+      const s = await read($, status);
+      return { text: await setupStepsHere($, s?.repo ?? null, true) };
+    }
     if (arg === "hide") return { text: await hideNudge($) };
     if (arg) {
       askDevcorner($, `devcorner: ${arg}`);

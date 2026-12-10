@@ -140,7 +140,12 @@ export type Held =
   | { kind: "stop"; chat: string; to: string | null }
   | { kind: "not-live"; session: string }
   | { kind: "empty" }
-  | { kind: "failed" }
+  /**
+   * `why`, when the caller knows it: a status or the fetch's own error, which
+   * a window's delivery trail keeps. `lost` when no answer came at all (the
+   * fetch itself failed): devcorner may still hold that request.
+   */
+  | { kind: "failed"; why?: string; lost?: true }
   | { kind: "updating"; after: number };
 
 export function readHeld(text: string): Held {
@@ -189,9 +194,16 @@ export function readHeld(text: string): Held {
   }
 }
 
-/** How long to leave devcorner alone after `failures` failed asks in a row. */
-export function backoff(failures: number): number {
-  return Math.min(DOWN_MS * 2 ** Math.max(0, failures - 1), MAX_DOWN_MS);
+/**
+ * How long to leave devcorner alone after `failures` failed asks in a row:
+ * `base`, doubling with each more, up to `most`.
+ */
+export function backoff(
+  failures: number,
+  base = DOWN_MS,
+  most = MAX_DOWN_MS,
+): number {
+  return Math.min(base * 2 ** Math.max(0, failures - 1), most);
 }
 
 export function isStatus(v: unknown): v is Status {
