@@ -43,8 +43,6 @@ import {
   childBeginEvent,
   childEndEvent,
   childResumeEvent,
-  launchDoneEvent,
-  launchTakeEvent,
   machineEvent,
   memoryEvent,
   muteEvent,
@@ -64,6 +62,7 @@ import {
   whoEvent,
 } from "./events";
 import { MESSAGE, PASTE_ID } from "./ids";
+import { agentsListed } from "../launcher/claude";
 import type { LinkEnv } from "./row";
 import {
   hyperlinksIn,
@@ -122,6 +121,11 @@ import {
   updatingFor,
   withLight,
 } from "./wire";
+// This plugin's version, which `pnpm build:plugins` writes from the manifest:
+// each Status says it until devcorner says it back, so devcorner shows which
+// windows run a plugin behind the one on disk, and a reload's new copy
+// confirms the version it loaded.
+import { PLUGIN_VERSION } from "./version";
 
 const status = atom({ plugin: "devcorner", key: "status" } as const, null);
 const dismissed = atom({ plugin: "devcorner", key: "dismissed" } as const, []);
@@ -169,13 +173,6 @@ const GENERATION = randomKey();
 const EVERY_MS = 30_000;
 const DEFAULT_URL = "https://devcorner.devcorner.workers.dev";
 
-/**
- * This plugin's version, its manifest's (test/plugin-version.test.ts holds
- * the two the same): each Status says it until devcorner says it back,
- * so devcorner shows which windows run a plugin behind the one
- * on disk, and a reload's new copy confirms the version it loaded.
- */
-export const PLUGIN_VERSION = "0.93.3";
 /** After a held request fails, the poll has the conversation to itself this long. */
 export const WAIT_RETRY_MS = 5 * 60_000;
 /**
@@ -441,7 +438,7 @@ let lastRepo: { cwd: string; repo: string } | undefined;
  * FOLDER_HOPS folders on. Undefined when no remote on a host is reached.
  */
 async function repoIn($: Engine, cwd: string): Promise<string | undefined> {
-  if (lastRepo?.cwd === cwd) return lastRepo.repo;
+  if (!directed && lastRepo?.cwd === cwd) return lastRepo.repo;
   let at: string[] = [];
   let repo: string | undefined;
   for (let hop = 0; hop <= FOLDER_HOPS; hop++) {
@@ -719,10 +716,46 @@ async function baseOf($: Engine): Promise<string> {
 /** The token the plugin sends, and where it came from: the environment wins over the store. */
 type Token = { token: string; from: "env" | "store" };
 
+// A local launch pins this window to one workspace and checkout. The server
+// verifies the header against the machine grant and conversation on each hook.
+let directed: {
+  header: string;
+  root: string;
+  wakes: boolean;
+  notice?: string;
+} | null = null;
+
+function hookHeaders(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    ...(directed && { "X-Devcorner-Launch": directed.header }),
+  };
+}
+
+/**
+ * Whether a directed session sends from `cwd`: its launch's root or a folder
+ * beneath it, as a worktree Claude Code makes for the session
+ * (`.claude/worktrees/<name>`) is, as the command hooks judge it
+ * (hooks/devcorner.sh).
+ */
+const sendsFrom = (cwd: string, root: string) =>
+  cwd === root || cwd.startsWith(`${root}/`);
+
 async function tokenOf($: Engine): Promise<Token | null> {
+  if (
+    directed &&
+    (!directed.root ||
+      !/^[A-Za-z0-9_-]+$/.test(directed.header) ||
+      !sendsFrom(await $.session.cwd(), directed.root))
+  )
+    return null;
   const set = await $.env.get("DEVCORNER_TOKEN");
   if (set) return { token: set, from: "env" };
-  const kept = await keptToken($, await baseOf($));
+  const base = await baseOf($);
+  // --plugin-dir has its own store. Use exactly the command hooks' grant
+  // for a directed launch, even when the inline store holds an older one.
+  const kept = directed ? await handedToken($, base) : await keptToken($, base);
   return kept ? { token: kept, from: "store" } : null;
 }
 
@@ -835,7 +868,10 @@ async function keepToken($: Engine, token: string): Promise<void> {
 async function forgetToken($: Engine, only?: string): Promise<void> {
   const base = await baseOf($);
   const kept = await keptToken($, base);
-  if (only !== undefined && kept !== only) return;
+  if (only !== undefined && kept !== only) {
+    if (directed) await takeBack($, base, only);
+    return;
+  }
   await $.store.delete(tokenKey(base));
   if (kept) await takeBack($, base, kept);
 }
@@ -887,11 +923,13 @@ export const WINDOW_DELIVERY_OFF =
  * devcorner at `base`, else `DELIVERY_OFF`.
  */
 async function deliveryOff($: Engine, base: string): Promise<string> {
+  return (await handedToken($, base)) ? WINDOW_DELIVERY_OFF : DELIVERY_OFF;
+}
+
+async function handedToken($: Engine, base: string): Promise<string | null> {
   const file = await tokenFileOf($);
   const [token, forBase] = file ? await handedIn($, file) : ["", ""];
-  return forBase === base && hookTokenShape.test(token)
-    ? WINDOW_DELIVERY_OFF
-    : DELIVERY_OFF;
+  return forBase === base && hookTokenShape.test(token) ? token : null;
 }
 
 /** What /dc says in a cloud session, which is never signed in (`NO_SIGN_IN.cloud`), so has no hooks' delivery. */
@@ -1812,10 +1850,7 @@ async function postEvent(
 ) {
   return $.http.fetch(`${await baseOf($)}/mcp/hooks/claude-code`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
+    headers: hookHeaders(token),
     body: JSON.stringify({ ...event, session_id: await $.session.id() }),
   });
 }
@@ -2970,10 +3005,7 @@ async function fetchStatus(
     const idleMirror = mirror !== null && (await read($, turn)) === null;
     const res = await $.http.fetch(`${base}/mcp/hooks/claude-code`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
+      headers: hookHeaders(token),
       body: JSON.stringify(
         statusEvent({
           repo,
@@ -3248,6 +3280,7 @@ function asideEndedSession($: Engine, session: string): void {
 /** A new or ended session starts clean: nothing of the last one carries over. */
 function forgetSession(): void {
   stopListening();
+  stopBrowseHelpers();
   listenAfter = 0;
   claimTaken = undefined;
   quick = 0;
@@ -3404,6 +3437,24 @@ function settleTrace(sent: ReturnType<typeof traceSaid>["trace"]): void {
   if (sent.asked !== null) trace.askedAt = null;
 }
 
+// A successful Status can precede a refused Listen or Wait. Confirm the
+// listener only when its sockets open or a held request actually answers.
+function launchNotice($: Engine, message: string): void {
+  if (!directed || directed.notice === message) return;
+  directed.notice = message;
+  $.ui.toast(message);
+}
+
+function launchListener($: Engine, ready: boolean): void {
+  if (!directed?.wakes) return;
+  launchNotice(
+    $,
+    ready
+      ? "dc: Listening for idle wakes in this window."
+      : "dc: Idle wake listener disconnected. Retrying.",
+  );
+}
+
 async function waitOnce($: Engine): Promise<Held> {
   let url: string;
   let init: { method: string; headers: Record<string, string>; body: string };
@@ -3417,12 +3468,9 @@ async function waitOnce($: Engine): Promise<Held> {
     url = `${base}/mcp/hooks/claude-code`;
     init = {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(
-        waitEvent({
+      headers: hookHeaders(token),
+      body: JSON.stringify({
+        ...waitEvent({
           sessionId: await $.session.id(),
           timeout: HOLD_MS,
           mirror: said,
@@ -3430,7 +3478,7 @@ async function waitOnce($: Engine): Promise<Held> {
           cursor: from,
           cursors: each,
         }),
-      ),
+      }),
     };
   } catch (error) {
     return { kind: "failed", why: trailWhy(error) };
@@ -3443,7 +3491,12 @@ async function waitOnce($: Engine): Promise<Held> {
   } catch (error) {
     return { kind: "failed", why: trailWhy(error), lost: true };
   }
-  if (res.ok) return readHeld(res.text);
+  if (res.ok) {
+    const held = readHeld(res.text);
+    // No window takes a launch: one an older server still tells of is left
+    // alone, or it would come again on every held request.
+    return held.kind === "launch" ? { kind: "empty" } : held;
+  }
   const after = updatingFor(res);
   return after === null
     ? { kind: "failed", why: `status ${res.status}` }
@@ -3464,6 +3517,12 @@ async function hold($: Engine): Promise<void> {
       const began = await $.clock.now();
       const held = await waitOnce($);
       if (mine !== epoch) return;
+      launchListener(
+        $,
+        held.kind !== "failed" &&
+          held.kind !== "updating" &&
+          held.kind !== "not-live",
+      );
       const now = await $.clock.now();
       // A hold whose epoch ended (a turn started, the session ended, a newer
       // hold) touches nothing: not the times, the timer or the row. So the
@@ -3524,8 +3583,7 @@ async function hold($: Engine): Promise<void> {
       if (
         held.kind === "notice" ||
         held.kind === "claim" ||
-        held.kind === "reload" ||
-        held.kind === "launch"
+        held.kind === "reload"
       ) {
         // Acted on, then held again at once.
         quick = 0;
@@ -3673,8 +3731,6 @@ async function actOn($: Engine, held: Held): Promise<void> {
   } else if (held.kind === "claim" || held.kind === "reload") {
     if (held.kind === "claim") forgetClaimTaken();
     await refresh($, true);
-  } else if (held.kind === "launch") {
-    await takeLaunch($, held.launch);
   } else if (held.kind === "stop") {
     stopForMove(
       $,
@@ -3749,8 +3805,6 @@ async function listen($: Engine, now: number): Promise<boolean> {
     token,
     conversation,
     cursors: await read($, cursors),
-    launcher: true,
-    revive: true,
   });
   // Stopped meanwhile (the session ended, a newer copy, a mirror).
   if (listener !== mine) return false;
@@ -3759,7 +3813,10 @@ async function listen($: Engine, now: number): Promise<boolean> {
       argv: [node, `${root}/hooks/listen.mjs`],
       // Laid over the session's environment: the helper has the token on
       // standard input alone.
-      env: { DEVCORNER_TOKEN: "" },
+      env: {
+        DEVCORNER_TOKEN: "",
+        ...(directed && { DEVCORNER_LAUNCH: directed.header }),
+      },
       input,
     });
   } catch {
@@ -3790,6 +3847,7 @@ async function listen($: Engine, now: number): Promise<boolean> {
     }
     if (listener !== mine) return;
     listener = null;
+    launchListener($, false);
     // A node with no WebSocket of its own is no node for it; any other end
     // (a refused token, a conversation devcorner does not know) is tried
     // again after a while.
@@ -3851,8 +3909,8 @@ export function readListenLine(line: string): ListenLine | null {
  * One line the helper printed, acted on while it is this module's helper,
  * the window mirroring nothing (a mirrored chat's held request hears for
  * it). A frame is taken as a held request's answer is (`actOn`) while the
- * window is idle; a launch during a turn too, since nothing tells it again,
- * and the rest wait for the turn's end, whose Status reads them. Back after
+ * window is idle, and the rest wait for the turn's end, whose Status reads
+ * them. Back after
  * a gap (a deploy closes every socket), what came meanwhile that no frame
  * tells as a socket opens (a notice, a reload ask) is read in one light
  * Status, which wakes for mail as an ask does. Answers why, when the line
@@ -3869,17 +3927,19 @@ async function heardListen(
   try {
     if (said.kind === "down") {
       from.lost = true;
+      launchListener($, false);
       return null;
     }
     if (await superseded($)) return null;
     const idle = (await read($, turn)) === null;
     if (said.kind === "connected") {
+      launchListener($, true);
       if (from.lost && idle) void ask($, undefined, true);
       from.lost = false;
       return null;
     }
     if (mirror !== null) return null;
-    if (idle || said.held.kind === "launch") await actOn($, said.held);
+    if (idle) await actOn($, said.held);
   } catch {
     /* stay silent */
   }
@@ -3961,6 +4021,7 @@ async function superseded($: Engine): Promise<boolean> {
   stopAsking();
   stopFresh();
   stopListening();
+  stopBrowseHelpers();
   if (mirror !== null) {
     leaveMirror();
     mirror = null;
@@ -4072,6 +4133,10 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     const got = given ?? (await refresh($, true, {}, light));
     const s = got?.status ?? got?.light;
     if (!got || !s) {
+      launchNotice(
+        $,
+        "dc: Cannot verify message delivery for this checkout. See /dc.",
+      );
       const retryIn = got?.retryIn ?? null;
       if (retryIn !== null) {
         // devcorner is updating: asked again when it said, with no failure
@@ -4088,7 +4153,19 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     failures = 0;
     askAfter = 0;
     const step = nextStep(s, await read($, woke));
-    if (step === null) return;
+    if (step === null) {
+      launchNotice(
+        $,
+        "dc: Idle wakes are unavailable for this conversation. See /dc.",
+      );
+      return;
+    }
+    if (directed && !directed.wakes) {
+      launchNotice(
+        $,
+        "dc: Idle wakes are off. Messages wait for your next prompt.",
+      );
+    }
     const now = await $.clock.now();
     // A status that says a page message waits for this window's chat opens
     // the held request at once, once for each mark: the mark's stamp tells a
@@ -4117,6 +4194,15 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     }
     if ("after" in step) {
       await carryOn($, step.after);
+      return;
+    }
+    if (directed && !directed.wakes) {
+      // Move only the local listener cursor. The prompt hook still has
+      // the message to hand over when the person starts the next turn.
+      await update($, woke, () => step.wake);
+      await update($, cursors, (kept) => withCursor(kept, step.wake));
+      $.ui.toast(noticeToast(step.wake));
+      await carryOn($, IDLE_MS);
       return;
     }
     // A wake submitted a moment ago has not begun its turn yet: that turn's
@@ -4249,10 +4335,7 @@ async function flushCapacity($: Engine): Promise<void> {
     const base = await baseOf($);
     const res = await $.http.fetch(`${base}/mcp/hooks/claude-code`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
+      headers: hookHeaders(token),
       body: JSON.stringify(capacityEvent(await $.session.id(), body)),
     });
     if (!res.ok) {
@@ -4558,8 +4641,7 @@ async function postHook(
   return $.http.fetch(`${await baseOf($)}/mcp/hooks/claude-code`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${token}`,
-      "content-type": "application/json",
+      ...hookHeaders(token),
       ...(repo ? { "X-Devcorner-Repo": repo } : {}),
     },
     body: JSON.stringify(body),
@@ -8261,7 +8343,7 @@ async function fetchPageFile(
         String(PAGE_FILE_SECONDS),
       ],
       {
-        stdin: `Authorization: Bearer ${held.token}\ncontent-type: application/json\n`,
+        stdin: `Authorization: Bearer ${held.token}\ncontent-type: application/json\n${directed ? `X-Devcorner-Launch: ${directed.header}\n` : ""}`,
         // curl gives up first, and says so.
         timeoutMs: (PAGE_FILE_SECONDS + 15) * 1000,
       },
@@ -9584,8 +9666,8 @@ function postShellTurn(
 /**
  * The commands a window chat's page sends that reload the window's plugins:
  * `/reload-plugins`, and `/restart`, which a plugin cannot run: a
- * background session is restarted as itself by another launcher of its
- * machine (`restartNow`), and any other window reloads its plugins.
+ * background session is restarted as itself by its machine's devcorner
+ * service (`restartNow`), and any other window reloads its plugins.
  * src/hub/laptop-commands.ts offers them among `PAGE_BUILTINS`.
  */
 const RELOADS_FROM_PAGE: ReadonlySet<string> = new Set([
@@ -9596,7 +9678,7 @@ const RELOADS_FROM_PAGE: ReadonlySet<string> = new Set([
 /**
  * What the page is told of a reload or a restart it sent, before it runs,
  * and which runs once devcorner heard that: for a background session's
- * `/restart`, that another launcher of the machine restarts it as itself
+ * `/restart`, that the machine's devcorner service restarts it as itself
  * (`restart`); otherwise that the window reloads its plugins and rejoins the
  * chat (`reload`), naming the plugin version it was on; for `/restart`, also
  * that the window cannot be restarted from the page and a full restart is
@@ -9632,7 +9714,7 @@ async function reloadFromPage(
   if (background === true)
     return {
       end: {
-        text: "Restarting this background session as itself: another devcorner window or the launcher of this machine runs claude respawn once it is quiet, and it rejoins this chat with its whole context on the plugin on disk. Where none can, the window reloads its plugins instead.",
+        text: "Restarting this background session as itself: the devcorner service of this machine runs claude respawn once it is quiet, and it rejoins this chat with its whole context on the plugin on disk. Where none can, the window reloads its plugins instead.",
         outcome: "done",
       },
       run: "restart",
@@ -9659,7 +9741,7 @@ async function reloadFromPage(
 
 /**
  * How long a window waits after devcorner opened its restart before it takes
- * the restart for not done: the time a launcher has to take it
+ * the restart for not done: the time the devcorner service has to take it
  * (`LAUNCH_TAKE_MS`) and to run `claude respawn` (`LAUNCH_START_MS`), and a
  * margin.
  */
@@ -9667,9 +9749,9 @@ export const RESTART_WAIT_MS = 75_000;
 
 /**
  * Asks devcorner to restart this background session as itself
- * (`ChatRestart`): a revive of its own chat, which another launcher of the
- * machine runs with `claude respawn` (`reviveLaunch`), never this window,
- * whose process the restart ends. Where no launcher can take it, or
+ * (`ChatRestart`): a revive of its own chat, which the machine's devcorner
+ * service runs with `claude respawn`, never this window, whose process the
+ * restart ends. Where the service cannot take it, or
  * devcorner refuses, the window reloads its plugins instead, and a toast
  * says why and the command to run.
  */
@@ -9691,7 +9773,7 @@ function restartNow($: Engine, thread: string, line: string): void {
       body.state === "opening"
     ) {
       // A restart ends this process, so a window still running once the
-      // launchers had their time was not restarted: no launcher took it, the
+      // service had its time was not restarted: the service did not take it, the
       // session was busy, or `claude respawn` failed. The chat's page says
       // which.
       $.clock.after(RESTART_WAIT_MS, async () => {
@@ -9707,12 +9789,12 @@ function restartNow($: Engine, thread: string, line: string): void {
       typeof asked === "string"
         ? asked
         : body.problem === "asleep" || body.problem === "no-launcher"
-          ? "no other devcorner window or launcher of this machine was heard lately"
+          ? "the devcorner service of this machine was not heard lately"
           : ([body.error, body.words].find(
               (one): one is string => typeof one === "string" && one !== "",
             ) ?? `devcorner answered ${asked.status}`);
     $.ui.toast(
-      `dc: the page's ${line} found no launcher here to restart this session (${why}), so the window reloads its plugins instead: run claude respawn ${await $.session.id()} on the laptop to restart it whole`,
+      `dc: the page's ${line} found nothing here to restart this session (${why}), so the window reloads its plugins instead: run claude respawn ${await $.session.id()} on the laptop to restart it whole`,
     );
     reloadNow($, `the page's ${line}`);
   });
@@ -10103,356 +10185,7 @@ async function mirrorOpened(
  * in agent view keeps it from being paused for idling.
  */
 export const PAUSE_LINE =
-  "Claude Code pauses this background session when it sits idle; devcorner brings it back when you open or write to its chat, through another Claude Code window or the launcher on this machine. To keep it running, pin it: in claude agents, select it and press Ctrl+T.";
-
-// Laptop launches: devcorner's page asks to start a window chat on this
-// machine, or to move a chat here, so the person can begin or carry on a
-// chat from the page without typing in a terminal, and a window of this
-// plugin that holds devcorner's held request (any idle window, or the
-// background launcher `/dc launcher on` keeps) takes it. The script, never
-// the model, runs `claude --bg` in the repo's folder with a first prompt
-// that joins the chat, and says how that went, so the page never waits in
-// silence. The new session is the child of no window: the launching
-// window's own session variables are cleared for it.
-
-/** The name the always-on background launcher runs under, which `/dc launcher off` stops. */
-export const LAUNCHER_NAME = "devcorner-launcher";
-
-/**
- * Asks the person to pin the launcher once. Claude Code's supervisor parks a
- * background session left idle and unattached for about an hour, and the
- * launcher idles by design, holding devcorner's request; a pinned session
- * is never parked, and pinning is a key in agent view alone, with no flag
- * or setting. Nothing keeps it awake by spending model turns.
- */
-export const LAUNCHER_PIN = `Pin it once so Claude Code never parks it after an hour idle: in claude agents, select ${LAUNCHER_NAME} and press Ctrl+T.`;
-
-/** How long `claude --bg` may take: under a second once its service runs, about 3 s when it starts it. */
-const LAUNCH_RUN_MS = 20_000;
-
-/** The machine's record of where each repo's folder is ($.store, shared by every window of this plugin here). */
-const FOLDERS_KEY = "launch-folders";
-
-/** The most repos that record keeps, the newest heard. */
-const MAX_FOLDERS = 50;
-
-/** The variables a window gives a child it starts that would make the child think it runs inside that window. */
-const NESTED_VARIABLES = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"];
-
-/**
- * The command that starts a background session: run with no shell, the
- * window's own session variables cleared. It names the model and effort
- * devcorner gave a chat's launch (`runFlags`; none for the launcher), so
- * the options Claude Code saves for the session carry both and a later
- * `claude respawn` brings it back on them.
- */
-export function launchArgv(
-  name: string,
-  prompt: string,
-  runsOn: { model: string | null; effort: string | null } = {
-    model: null,
-    effort: null,
-  },
-): string[] {
-  return [
-    "env",
-    ...NESTED_VARIABLES.flatMap((one) => ["-u", one]),
-    "claude",
-    "--bg",
-    "-n",
-    name,
-    ...runFlags(runsOn),
-    prompt,
-  ];
-}
-
-/**
- * The command that revives a window chat's parked background session as
- * itself: `claude respawn <id>`, which restarts it under the same id, in its
- * saved folder with its saved options (its name among them), so it rejoins
- * its chat with its whole context. Never `claude --bg --resume <id>` with a
- * flag, which starts a copy under a new id. Run with no shell, the window's
- * own session variables cleared.
- */
-export function respawnArgv(id: string): string[] {
-  return [
-    "env",
-    ...NESTED_VARIABLES.flatMap((one) => ["-u", one]),
-    "claude",
-    "respawn",
-    id,
-  ];
-}
-
-/** Reads `claude respawn`'s answer: exit 0 restarted the session `id`; anything else failed, said in its own words. */
-export function respawnOutcome(
-  ran: { exitCode: number; stdout: string; stderr: string },
-  id: string,
-): LaunchOutcome {
-  if (ran.exitCode === 0) return { problem: null, words: null, bg: id };
-  const said = `${ran.stdout}\n${ran.stderr}`.trim();
-  return {
-    problem: "failed",
-    words:
-      said === ""
-        ? `claude respawn exited ${ran.exitCode}`
-        : said.slice(0, 400),
-    bg: null,
-  };
-}
-
-/**
- * A revive as devcorner's `LaunchTake` answered it: the session's short id
- * (`respawn`) and its id whole (`session`), the model and effort its chat
- * last ran on (which a window of its own comes back on, and which a
- * background session's saved options are held to, `savedOptionsSay`),
- * whether its window ran in a terminal of its own (`own`), which comes back
- * as a background session, the folder it ran in, and whether its own window
- * asked it (`restart`).
- */
-export interface Revival {
-  respawn: string;
-  session: string | null;
-  model: string | null;
-  effort: string | null;
-  /** The family alias that names `model` now, as devcorner says it (`opus`); null for none. */
-  alias: string | null;
-  own: boolean;
-  folder: string | null;
-  restart: boolean;
-}
-
-/** A word devcorner's answer gives, trimmed; null for none. */
-const wordOf = (value: unknown): string | null =>
-  typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-
-/** The revive a `LaunchTake` answered; null for a launch that is no revive. */
-export function revivalOf(body: Record<string, unknown>): Revival | null {
-  const respawn = wordOf(body.respawn);
-  if (respawn === null) return null;
-  return {
-    respawn,
-    session: wordOf(body.session),
-    model: wordOf(body.model),
-    effort: wordOf(body.effort),
-    alias: wordOf(body.alias),
-    own: body.own === true,
-    folder: wordOf(body.folder),
-    restart: body.restart === true,
-  };
-}
-
-/** The efforts `claude --effort` takes. */
-const RUN_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-
-/** A model `claude --model` takes as one word: an alias or an id, a variant (`[1m]`) included, never a flag. */
-const RUN_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:@/[\]-]{0,119}$/;
-
-/** A Claude Code session id whole, as `claude --resume` takes it. */
-const SESSION_UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * The model and effort a background session's saved options name, the ones
- * `claude respawn` restarts it with (`respawnFlags` in Claude Code's
- * `jobs/<short id>/state.json`, a list of words or one line), each null
- * when they name none; null when the state cannot be read as such.
- */
-export function savedRunsOn(
-  state: string,
-): { model: string | null; effort: string | null } | null {
-  let read: unknown;
-  try {
-    read = JSON.parse(state);
-  } catch {
-    return null;
-  }
-  const flags = (read as { respawnFlags?: unknown } | null)?.respawnFlags;
-  const words = Array.isArray(flags)
-    ? flags.filter((one): one is string => typeof one === "string")
-    : typeof flags === "string"
-      ? flags.split(/\s+/).filter((one) => one !== "")
-      : null;
-  if (words === null) return null;
-  const flag = (name: string): string | null => {
-    for (const [i, word] of words.entries()) {
-      if (word === `--${name}`) return words[i + 1] ?? null;
-      if (word.startsWith(`--${name}=`)) return word.slice(name.length + 3);
-    }
-    return null;
-  };
-  return { model: flag("model"), effort: flag("effort") };
-}
-
-/**
- * Whether a background session's saved model (`saved`, as `--model` was
- * given: an alias such as `opus` or an id) is the model its chat last ran on
- * (`chat`, the id the window said, such as `claude-opus-5-5`): the same id,
- * or the family alias devcorner says names that id now (`alias`, `opus` for
- * `claude-opus-5-5`; null when none does, as for an older model of a family,
- * which `claude respawn` on the alias would not bring back).
- */
-export function sameModel(
-  saved: string,
-  chat: string,
-  alias: string | null,
-): boolean {
-  const word = (model: string) => model.trim().toLowerCase();
-  return (
-    word(saved) === word(chat) ||
-    (alias !== null && word(saved) === word(alias))
-  );
-}
-
-/**
- * `--model` and `--effort` for the model and effort devcorner gave, each
- * left out when it gave none or one `claude` would not take as one word.
- */
-function runFlags(runsOn: {
-  model: string | null;
-  effort: string | null;
-}): string[] {
-  return [
-    ...(runsOn.model !== null && RUN_MODEL.test(runsOn.model)
-      ? ["--model", runsOn.model]
-      : []),
-    ...(runsOn.effort !== null && RUN_EFFORTS.has(runsOn.effort)
-      ? ["--effort", runsOn.effort]
-      : []),
-  ];
-}
-
-/**
- * The command that brings a revive's session back as itself. A background
- * session comes back only on its own saved options, by `claude respawn
- * <short id>` with no flag: Claude Code 2.1.332 keeps those options, and
- * `claude --bg --resume <id>` with any flag starts a copy under a new id
- * ("keeps its own saved options, so the flags you passed started a copy").
- * A chat whose window ran in a terminal of its own has no saved options and
- * no `claude respawn`: it comes back by `claude --bg --resume <id>` with the
- * model and effort its chat last ran on (`runFlags`), a copy said as one
- * (`resumeOutcome`); null when it names no session id whole. Run with no
- * shell, the window's own session variables cleared.
- */
-export function reviveArgv(revival: Revival): string[] | null {
-  if (!revival.own) return respawnArgv(revival.respawn);
-  if (revival.session === null || !SESSION_UUID.test(revival.session))
-    return null;
-  return [
-    "env",
-    ...NESTED_VARIABLES.flatMap((one) => ["-u", one]),
-    "claude",
-    "--bg",
-    "--resume",
-    revival.session,
-    ...runFlags(revival),
-  ];
-}
-
-/**
- * What a background session brought back by `claude respawn` came back on,
- * said plainly when its saved options (`saved`, `savedRunsOn`) name another
- * model or effort than its chat last ran on: its model by another id than
- * the chat's and not by the alias that names it now (`sameModel`), or no
- * effort or another while the chat named one. Null when they agree, when
- * devcorner knows neither, or when the options could not be read.
- */
-export function savedOptionsSay(
-  revival: Revival,
-  saved: { model: string | null; effort: string | null } | null,
-): string | null {
-  if (saved === null) return null;
-  const model =
-    revival.model !== null &&
-    (saved.model === null ||
-      !sameModel(saved.model, revival.model, revival.alias));
-  const effort = revival.effort !== null && saved.effort !== revival.effort;
-  if (!model && !effort) return null;
-  const was = [
-    saved.model ?? "Claude Code's default model",
-    saved.effort === null
-      ? "Claude Code's default effort"
-      : `${saved.effort} effort`,
-  ].join(", ");
-  const chat = [
-    revival.model,
-    revival.effort === null ? null : `${revival.effort} effort`,
-  ]
-    .filter((one) => one !== null)
-    .join(", ");
-  return `It came back on the options it was started with (${was}); its chat last ran on ${chat}. /model and /effort in the chat switch it.`;
-}
-
-/**
- * Reads how `claude --bg --resume <id>` went: exit 0 brought back the
- * session `id` (the one whose id begins with what it printed, or itself
- * when it printed none); a copy under another id was started instead, said
- * as failed with how to stop it; anything else failed, in its own words.
- */
-export function resumeOutcome(
-  ran: { exitCode: number; stdout: string; stderr: string },
-  id: string,
-): LaunchOutcome {
-  const started = launchOutcome(ran);
-  if (started.problem !== null) return started;
-  const short = id.slice(0, 8).toLowerCase();
-  const printed = started.bg?.toLowerCase() ?? short;
-  if (id.toLowerCase().startsWith(printed) || printed.startsWith(short))
-    return { problem: null, words: null, bg: short };
-  return {
-    problem: "failed",
-    words: `Claude Code started a copy of the session (${printed}) rather than the session itself. claude stop ${printed} stops the copy.`,
-    bg: null,
-  };
-}
-
-/** The folder Claude Code keeps its own state in on this machine: CLAUDE_CONFIG_DIR, else ~/.claude; undefined with no home. */
-async function claudeDir($: Engine): Promise<string | undefined> {
-  const set = await $.env.get("CLAUDE_CONFIG_DIR");
-  if (set) return set;
-  const home = await $.env.get("HOME");
-  return home ? `${home}/.claude` : undefined;
-}
-
-/** The options background session `short` was saved with (`savedRunsOn`); null when they cannot be read. */
-async function savedOptionsOf(
-  $: Engine,
-  short: string,
-): Promise<{ model: string | null; effort: string | null } | null> {
-  if (!SESSION_ID.test(short)) return null;
-  const dir = await claudeDir($).catch(() => undefined);
-  if (dir === undefined) return null;
-  const state = await $.fs
-    .read(`${dir}/jobs/${short}/state.json`)
-    .catch(() => null);
-  return state === null ? null : savedRunsOn(state);
-}
-
-/** One session as `claude agents --json` lists it, its fields as it prints them, each read with a check. */
-type ListedAgent = Record<string, unknown>;
-
-/**
- * The sessions `claude agents --json` printed (a list, or one under
- * `agents`); null when what it printed cannot be read as either.
- */
-export function agentsListed(printed: string): ListedAgent[] | null {
-  let listed: unknown;
-  try {
-    listed = JSON.parse(printed);
-  } catch {
-    return null;
-  }
-  const all = Array.isArray(listed)
-    ? listed
-    : Array.isArray((listed as { agents?: unknown } | null)?.agents)
-      ? (listed as { agents: unknown[] }).agents
-      : null;
-  return all === null
-    ? null
-    : all.filter(
-        (one): one is ListedAgent => one !== null && typeof one === "object",
-      );
-}
+  "Claude Code pauses this background session when it sits idle; devcorner brings it back when you open or write to its chat, through the devcorner service on this machine. To keep it running, pin it: in claude agents, select it and press Ctrl+T.";
 
 /**
  * Whether `claude agents --json` lists the session `id` as a background
@@ -10487,513 +10220,6 @@ async function backgroundHere($: Engine): Promise<boolean | null> {
   } catch {
     return null;
   }
-}
-
-/** What a launcher says `claude --bg` came to: started (with the id it printed), or why not, in its own words. */
-export interface LaunchOutcome {
-  problem: "untrusted" | "failed" | null;
-  words: string | null;
-  bg: string | null;
-}
-
-/**
- * Reads `claude --bg`'s answer: exit 0 with "backgrounded · <id> · <name>"
- * started one; "Workspace not trusted" is a folder Claude Code never
- * trusted, fixed by opening `claude` there once; anything else failed, said
- * in its own words.
- */
-export function launchOutcome(ran: {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}): LaunchOutcome {
-  const said = `${ran.stdout}\n${ran.stderr}`.trim();
-  if (ran.exitCode === 0) {
-    const bg = /backgrounded\s*·\s*([0-9a-f]{6,40})/i.exec(said)?.[1] ?? null;
-    return { problem: null, words: null, bg };
-  }
-  return {
-    problem: /workspace not trusted/i.test(said) ? "untrusted" : "failed",
-    words:
-      said === "" ? `claude --bg exited ${ran.exitCode}` : said.slice(0, 400),
-    bg: null,
-  };
-}
-
-/**
- * A git remote folded to the form devcorner's repos are matched by: its
- * host and path, lower-case, with no scheme, user or `.git`
- * ("github.com/acme/shop").
- */
-export function foldRemote(remote: string): string {
-  return remote
-    .trim()
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "")
-    .replace(/^[a-z+]+:\/\//i, "")
-    .replace(/^[^@/]+@/, "")
-    .replace(/^([^/:]+):/, "$1/")
-    .toLowerCase();
-}
-
-/** The folder a repo devcorner names (acme/shop, gitlab.com/g/x) is in on this machine, from the record; undefined for none. */
-export function folderFor(
-  folders: Record<string, { folder: string; at: number }>,
-  repo: string,
-): string | undefined {
-  const want = repo.trim().toLowerCase();
-  const found = Object.entries(folders)
-    .filter(([key]) => key === want || key.endsWith(`/${want}`))
-    .sort((a, b) => b[1].at - a[1].at)[0];
-  return found?.[1].folder;
-}
-
-async function foldersOf(
-  $: Engine,
-): Promise<Record<string, { folder: string; at: number }>> {
-  const kept = await $.store.get(FOLDERS_KEY).catch(() => undefined);
-  return kept !== null && typeof kept === "object" && !Array.isArray(kept)
-    ? (kept as Record<string, { folder: string; at: number }>)
-    : {};
-}
-
-/**
- * Keeps where this window's repo is on the machine, so a launcher here finds
- * the folder of a repo devcorner names. Only a folder a git remote names:
- * the home folder, which Claude Code trusts one session at a time, never is.
- */
-async function noteFolder($: Engine): Promise<void> {
-  const cwd = await $.session.cwd().catch(() => undefined);
-  if (!cwd) return;
-  const remote = await repoIn($, cwd).catch(() => undefined);
-  if (!remote) return;
-  const folders = await foldersOf($);
-  folders[foldRemote(remote)] = { folder: cwd, at: await $.clock.now() };
-  const kept = Object.fromEntries(
-    Object.entries(folders)
-      .sort((a, b) => b[1].at - a[1].at)
-      .slice(0, MAX_FOLDERS),
-  );
-  await $.store.set(FOLDERS_KEY, kept);
-}
-
-/**
- * The launches this window took last, so a frame given twice starts one
- * session. A frame comes again within seconds, so the newest few are enough,
- * and a window that runs for weeks keeps no more than these.
- */
-const launching = new Set<string>();
-
-/** How many launches a window remembers taking (`launching`). */
-const MAX_LAUNCHING = 20;
-
-/**
- * Takes a launch devcorner's held request told of, and starts it: the first
- * window of the machine to take it runs `claude --bg` in the repo's folder
- * (the one devcorner knows, else this machine's record), on the model and
- * effort devcorner gave for the chat (`launchArgv`), and every outcome is
- * said to devcorner, which the page shows with its fix. A launch another
- * window took is left to it, quietly.
- */
-async function takeLaunch($: Engine, launch: string): Promise<void> {
-  if (launching.has(launch)) return;
-  launching.add(launch);
-  // A Set iterates in insertion order: the first is the oldest.
-  if (launching.size > MAX_LAUNCHING)
-    launching.delete(launching.values().next().value!);
-  const taken = await postAsYou($, launchTakeEvent(launch), {
-    command: "a window chat's launch",
-    nothing: "nothing was started",
-  });
-  if (typeof taken === "string" || taken.status !== 200) return;
-  const body = (taken.body ?? {}) as Record<string, unknown> & {
-    repo?: unknown;
-    folder?: unknown;
-    name?: unknown;
-    prompt?: unknown;
-  };
-  const revival = revivalOf(body);
-  if (revival !== null) {
-    const revived = reviveLaunch($, launch, revival);
-    const rest = launchesAfter(body.batch);
-    // A Revive all's lead: the rest of its machine's chats come back after
-    // it, a few at a time, which takes minutes, so the held request this
-    // frame came on is not kept waiting for them.
-    if (rest.length === 0) await revived;
-    else void reviveInTurn($, revived, rest);
-    return;
-  }
-  // A launch's prompt joins its chat: one with none (a revive a devcorner
-  // that cannot revive answered without its session) would start a session
-  // that joins nothing.
-  if (
-    typeof body.name !== "string" ||
-    typeof body.prompt !== "string" ||
-    body.prompt.trim() === ""
-  )
-    return;
-  const repo = typeof body.repo === "string" ? body.repo : null;
-  const folder =
-    (typeof body.folder === "string" && body.folder !== ""
-      ? body.folder
-      : undefined) ??
-    (repo === null ? undefined : folderFor(await foldersOf($), repo));
-  let outcome: Omit<LaunchOutcome, "problem"> & {
-    problem: LaunchOutcome["problem"] | "no-folder";
-  };
-  if (folder === undefined) {
-    outcome = {
-      problem: "no-folder",
-      words: `No folder of ${repo ?? "the chat's repo"} is known on this machine: no Claude Code window with the devcorner plugin has opened in it yet.`,
-      bg: null,
-    };
-  } else {
-    const ran = await $.process
-      .run(
-        launchArgv(body.name, body.prompt, {
-          model: wordOf(body.model),
-          effort: wordOf(body.effort),
-        }),
-        {
-          cwd: folder,
-          timeoutMs: LAUNCH_RUN_MS,
-        },
-      )
-      .catch((error: unknown) => ({
-        exitCode: -1,
-        stdout: "",
-        stderr: error instanceof Error ? error.message : String(error),
-      }));
-    outcome = launchOutcome(ran);
-  }
-  await postAsYou($, launchDoneEvent(launch, outcome, folder ?? null), {
-    command: "a window chat's launch",
-    nothing: "its outcome was not said",
-  });
-  $.ui.toast(
-    outcome.problem === null
-      ? `dc: started ${body.name} in the background for devcorner's page (claude attach "${body.name}")`
-      : `dc: devcorner's page asked for a window chat here, and it did not start: ${outcome.words ?? outcome.problem}`,
-  );
-}
-
-/** How many sessions of a Revive all this window brings back at once (devcorner's `REVIVE_AT_ONCE`): the laptop runs short of memory. */
-const REVIVE_AT_ONCE = 2;
-
-/** How long a round of a Revive all's sessions settles before the next starts. */
-const REVIVE_SETTLE_MS = 10_000;
-
-/**
- * The latest a round of a Revive all starts after the one before began:
- * devcorner takes a chat of round `r` until `r` of its rounds (45 s each,
- * `REVIVE_ROUND_MS` there) and 20 s (`LAUNCH_TAKE_MS`) after the ask, and
- * this window took the lead within those 20 s, so a round begun no later
- * than this is always in time, however long the round before takes.
- */
-const REVIVE_ROUND_MS = 40_000;
-
-/** The launches a Revive all's lead names after it (`LaunchTaken.batch`), as their numbers, in their order; none for any other launch. */
-export function launchesAfter(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter(
-      (one): one is number =>
-        typeof one === "number" && Number.isSafeInteger(one) && one > 0,
-    )
-    .map(String);
-}
-
-/**
- * The rounds a Revive all's chats come back in on this machine, the lead's
- * round first: `REVIVE_AT_ONCE` a round, the lead among the first.
- */
-export function reviveRounds(rest: readonly string[]): string[][] {
-  const rounds: string[][] = [rest.slice(0, REVIVE_AT_ONCE - 1)];
-  for (let i = REVIVE_AT_ONCE - 1; i < rest.length; i += REVIVE_AT_ONCE)
-    rounds.push(rest.slice(i, i + REVIVE_AT_ONCE));
-  return rounds;
-}
-
-/**
- * Brings back the rest of a Revive all's chats on this machine after its
- * lead (`revived`, under way), in rounds (`reviveRounds`): each starts once
- * the round before ended and settled `REVIVE_SETTLE_MS`, and at the latest
- * `REVIVE_ROUND_MS` after it began, so a slow round never makes the next
- * miss devcorner's time for it. Each chat is taken by this window
- * (`takeLaunch`) and revived as one Revive is, its outcome said to
- * devcorner, whose page shows each chat's progress; one devcorner no longer
- * offers (cancelled, or over) is refused its take and left. A chat that
- * fails ends nothing of the others.
- */
-async function reviveInTurn(
-  $: Engine,
-  revived: Promise<void>,
-  rest: readonly string[],
-): Promise<void> {
-  const wait = (ms: number) =>
-    new Promise<void>((done) => {
-      $.clock.after(Math.max(0, ms), done);
-    });
-  const settled = (all: Promise<void>[]) =>
-    Promise.allSettled(all).then((results) => {
-      for (const result of results)
-        if (result.status === "rejected")
-          $.ui.toast(
-            `dc: a chat of devcorner's Revive all did not come back here: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
-          );
-    });
-  $.ui.toast(
-    `dc: bringing back ${rest.length + 1} chats for devcorner's page, ${REVIVE_AT_ONCE} at a time`,
-  );
-  let began = await $.clock.now();
-  let previous = settled([
-    revived,
-    ...reviveRounds(rest)[0]!.map((one) => takeLaunch($, one)),
-  ]);
-  for (const round of reviveRounds(rest).slice(1)) {
-    const latest = began + REVIVE_ROUND_MS;
-    await Promise.race([
-      previous.then(() => wait(REVIVE_SETTLE_MS)),
-      $.clock.now().then((now) => wait(latest - now)),
-    ]);
-    began = await $.clock.now();
-    previous = settled(round.map((one) => takeLaunch($, one)));
-  }
-  await previous;
-}
-
-/**
- * The statuses `claude agents --json` gives a session a restart cuts nothing
- * of: `idle` at its prompt, as 2.1.332 lists a live background session
- * devcorner stopped hearing, and `done`, as 2.1.325 and 2.1.326 listed a
- * parked one. Every other is a turn: `busy`, `waiting` while the turn waits
- * on its person (a permission prompt), and any status a later Claude Code
- * adds, which restarts nothing until it is known.
- */
-const QUIET_STATUSES = new Set(["idle", "done"]);
-
-/**
- * Whether `claude agents --json --all` lists session `id` (the one whose id
- * begins with it) in a turn: `parked` when it is a background session with
- * no status or a quiet one (`QUIET_STATUSES`), whatever its process, as one
- * paused (no status, its `state` "working" or "blocked", which a running one
- * has too) or idle at its prompt, or when it is not listed, which `claude
- * respawn` then says in its own words; else its process, by its pid, for
- * `kill -0` to judge, as 2.1.332 names one for every session whose process
- * runs, or `runs` with no pid, as 2.1.327 listed a background session in a
- * turn. An interactive window is its person's, idle or not, so only its
- * process ending frees it.
- */
-export function listedLife(
-  agents: ListedAgent[],
-  id: string,
-): { pid: number } | "runs" | "parked" {
-  const found = agents.find(
-    (one) => typeof one.sessionId === "string" && one.sessionId.startsWith(id),
-  );
-  if (
-    found === undefined ||
-    (found.kind !== "interactive" &&
-      (typeof found.status !== "string" || QUIET_STATUSES.has(found.status)))
-  )
-    return "parked";
-  return typeof found.pid === "number" ? { pid: found.pid } : "runs";
-}
-
-/**
- * Whether background session `id` may be restarted now: `runs` when `claude
- * agents --json --all` lists it in a turn or in an interactive window
- * (`listedLife`) and its process, when it names one, is alive, as in a long
- * command devcorner stopped hearing it in, which a restart would cut;
- * `parked` for every other, alive and idle included, since devcorner asks a
- * revive only of a session it no longer hears; `unknown` when either could
- * not be read, which restarts nothing.
- */
-async function parkedHere(
-  $: Engine,
-  id: string,
-): Promise<"parked" | "runs" | "unknown"> {
-  const agents = await agentsHere($);
-  if (agents === null) return "unknown";
-  const life = listedLife(agents, id);
-  if (typeof life === "string") return life;
-  const alive = await $.process
-    .run(["kill", "-0", String(life.pid)], { timeoutMs: AGENTS_READ_MS })
-    .catch(() => null);
-  return alive === null ? "unknown" : alive.exitCode === 0 ? "runs" : "parked";
-}
-
-/** What `claude agents --json --all` lists on this machine; null when it could not be read. */
-async function agentsHere($: Engine): Promise<ListedAgent[] | null> {
-  const listed = await $.process
-    .run(["claude", "agents", "--json", "--all"], { timeoutMs: AGENTS_READ_MS })
-    .catch(() => null);
-  return listed === null || listed.exitCode !== 0
-    ? null
-    : agentsListed(listed.stdout);
-}
-
-/** A Claude Code session id as devcorner names one to revive: hex digits alone, never a word `claude respawn` would read as a flag. */
-const SESSION_ID = /^[0-9a-f]{6,40}$/i;
-
-/**
- * A revive this window took: the chat's background session, paused or
- * gone quiet, comes back as itself on its own saved options (`reviveArgv`:
- * `claude respawn <id>`), and rejoins its chat by itself; how it went is
- * said to devcorner, as a launch's is, with words when those options name
- * another model or effort than its chat last ran on (`savedOptionsSay`). A
- * chat whose window ran in a terminal of its own (`own`) comes back as a
- * background session by `claude --bg --resume` on its chat's model and
- * effort, which `claude attach <id>` opens. A session in a turn
- * (`parkedHere`), or an own window's whose process still runs, is left as it
- * is, said as `running`, whose fix on devcorner's page is `claude attach
- * <id>`; one whose state could not be read is left too, said as `failed`. A
- * `restart`, which the session's own window asked at a quiet moment, is
- * judged the same way, its words asking for /restart again once it is
- * quiet.
- */
-async function reviveLaunch(
-  $: Engine,
-  launch: string,
-  revival: Revival,
-): Promise<void> {
-  const id = revival.respawn;
-  const restart = revival.restart;
-  const parked = SESSION_ID.test(id) ? await parkedHere($, id) : null;
-  type Revived = Omit<LaunchOutcome, "problem"> & {
-    problem: LaunchOutcome["problem"] | "running";
-  };
-  const left = (problem: "running" | "failed", words: string): Revived => ({
-    problem,
-    words,
-    bg: null,
-  });
-  const kind = revival.own ? "Session" : "Background session";
-  const run = async (): Promise<Revived> => {
-    const argv = restart ? respawnArgv(id) : reviveArgv(revival);
-    if (argv === null)
-      return left(
-        "failed",
-        `devcorner named no whole session id for ${id}, which claude --resume needs: nothing was restarted.`,
-      );
-    const resumes = argv.includes("--resume");
-    // Read before the restart, which may write the session's state again.
-    const saved = resumes || restart ? null : await savedOptionsOf($, id);
-    const ran = await $.process
-      .run(argv, {
-        timeoutMs: LAUNCH_RUN_MS,
-        // Claude Code finds a conversation it resumes by its folder.
-        ...(resumes && revival.folder !== null ? { cwd: revival.folder } : {}),
-      })
-      .catch((error: unknown) => ({
-        exitCode: -1,
-        stdout: "",
-        stderr: error instanceof Error ? error.message : String(error),
-      }));
-    if (resumes) return resumeOutcome(ran, revival.session ?? id);
-    const respawned = respawnOutcome(ran, id);
-    return respawned.problem === null
-      ? { ...respawned, words: savedOptionsSay(revival, saved) }
-      : respawned;
-  };
-  const outcome: Revived =
-    parked === null
-      ? left(
-          "failed",
-          `${id} is no Claude Code session id: nothing was restarted.`,
-        )
-      : parked === "runs"
-        ? left(
-            "running",
-            restart
-              ? `Background session ${id} is in a turn now, so it was not restarted: send /restart again once it is quiet.`
-              : revival.own
-                ? `Session ${id} still runs on this machine, in its own terminal window, so it was left as it is: switch to that window.`
-                : `Background session ${id} still runs on this machine, in a turn (a long command, or a question waiting for you), so it was not restarted: claude attach ${id} opens it.`,
-          )
-        : parked === "unknown"
-          ? left(
-              "failed",
-              `claude agents could not say whether ${kind.toLowerCase()} ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
-            )
-          : await run();
-  await postAsYou($, launchDoneEvent(launch, outcome, null), {
-    command: "a window chat's revive",
-    nothing: "its outcome was not said",
-  });
-  $.ui.toast(
-    outcome.problem === null
-      ? `dc: revived ${revival.own ? `session ${id} in the background` : `background session ${id}`} for devcorner's page (claude attach ${id})${outcome.words === null ? "" : `. ${outcome.words}`}`
-      : `dc: devcorner's page asked to revive ${kind.toLowerCase()} ${id} here, and it did not restart: ${outcome.words ?? outcome.problem}`,
-  );
-}
-
-/** What `claude agents --json` lists of the background launcher: its state, or null when it is not listed. */
-export function launcherListed(printed: string): string | null {
-  const found = agentsListed(printed)?.find(
-    (one) => one.name === LAUNCHER_NAME,
-  );
-  if (found === undefined) return null;
-  const state = [found.status, found.state].filter(
-    (one): one is string => typeof one === "string",
-  );
-  return state.length === 0 ? "listed" : state.join(", ");
-}
-
-/**
- * /dc launcher [on | off]: the always-on background launcher, one Claude
- * Code session in the background (`claude --bg -n devcorner-launcher`) whose
- * plugin keeps devcorner's held request open, so devcorner's page reaches
- * this machine with every window closed. It sits in this window's project
- * folder, one Claude Code trusts, never the home folder. With no word, says
- * whether it runs. `serve` is its own first prompt, answered by this script.
- */
-async function launcherHere($: Engine, words: string): Promise<string> {
-  const arg = words.trim();
-  if (arg === "serve")
-    return `dc: this background session is devcorner's launcher on this machine: devcorner's page starts window chats here through it, even with every window closed. ${LAUNCHER_PIN} /dc launcher off stops it.`;
-  const run = (argv: string[], cwd?: string) =>
-    $.process
-      .run(argv, { ...(cwd ? { cwd } : {}), timeoutMs: LAUNCH_RUN_MS })
-      .catch((error: unknown) => ({
-        exitCode: -1,
-        stdout: "",
-        stderr: error instanceof Error ? error.message : String(error),
-      }));
-  const listed = async () =>
-    launcherListed((await run(["claude", "agents", "--json"])).stdout);
-  if (arg === "") {
-    const state = await listed();
-    return state === null
-      ? "dc: the launcher is off: devcorner's page reaches this machine only while a Claude Code window with the devcorner plugin is open and idle. /dc launcher on starts it in this project's folder."
-      : `dc: the launcher runs (${state}): devcorner's page reaches this machine with every window closed. claude attach ${LAUNCHER_NAME} shows it; /dc launcher off stops it.`;
-  }
-  if (arg === "off") {
-    const stopped = await run(["claude", "stop", LAUNCHER_NAME]);
-    return stopped.exitCode === 0
-      ? "dc: the launcher is off: devcorner's page reaches this machine only while a Claude Code window with the devcorner plugin is open and idle."
-      : `dc: the launcher was not stopped: ${`${stopped.stdout}\n${stopped.stderr}`.trim() || `claude stop exited ${stopped.exitCode}`}. claude agents lists what runs.`;
-  }
-  if (arg !== "on")
-    return "dc: /dc launcher on starts the background launcher, /dc launcher off stops it, /dc launcher says whether it runs.";
-  if (!(await tokenOf($)))
-    return "dc: this machine is not signed in to devcorner, so no launcher would reach it. /dc login signs it in.";
-  const cwd = await $.session.cwd().catch(() => undefined);
-  const remote = cwd ? await repoIn($, cwd).catch(() => undefined) : undefined;
-  if (!cwd || !remote)
-    return "dc: run /dc launcher on in a project's folder, one Claude Code trusts: the launcher never sits in the home folder, which Claude Code trusts one session at a time.";
-  const state = await listed();
-  if (state !== null)
-    return `dc: the launcher runs already (${state}). /dc launcher off stops it.`;
-  await noteFolder($).catch(() => {});
-  const outcome = launchOutcome(
-    await run(launchArgv(LAUNCHER_NAME, "/dc launcher serve"), cwd),
-  );
-  if (outcome.problem === "untrusted")
-    return `dc: Claude Code does not trust ${cwd} for background sessions yet. Run claude once in it and accept the trust prompt, then /dc launcher on again.`;
-  if (outcome.problem !== null)
-    return `dc: the launcher did not start: ${outcome.words ?? "claude --bg failed"}.`;
-  return `dc: the launcher is on, in the background in ${cwd}: devcorner's page reaches this machine with every window closed. ${LAUNCHER_PIN} claude attach ${LAUNCHER_NAME} shows it; /dc launcher off stops it.`;
 }
 
 /** A launch's number in `/dc chat` or `/dc continue`'s words (`--launch N`), and the words without it. */
@@ -11413,33 +10639,221 @@ const errorText = (error: unknown): string =>
 /** devcorner's subagent tool, on a server named for devcorner, as `CARRIER`'s: the connector's or this plugin's own. */
 export const SUBAGENT_CALL = /^mcp__[\w-]*devcorner[\w-]*__subagent$/i;
 
-/**
- * The local agent this plugin runs, by npm's name, the version it pins and
- * its tarball's integrity, which an install is checked against. Null until
- * the package is published, which is its person's decision: until then a
- * launcher is named with `LOCAL_AGENT_ENV`.
- */
-export const LOCAL_AGENT = {
-  name: "@devcorner/agent",
-  version: "0.1.0",
-  integrity: null as string | null,
-};
+// A canvas's browse on this machine (docs/architecture/artifacts.md,
+// "Browsing the web from a canvas"): when the session opens a page in a
+// canvas's browse and does not ask for devcorner's browser, the plugin first
+// puts this machine on line for that canvas. Its helper (hooks/browse.mjs,
+// run with `node` by `$.process.spawn`) starts a headless Chrome here with a
+// profile of its own and relays the DevTools commands a browse needs to
+// devcorner, which drives it as it drives its own browser; the call then
+// goes with `on: "machine"`. While a browse of the person's runs on that
+// canvas already, devcorner says where and no browser is started: the call
+// goes as it was made, to where that browse runs. One helper a canvas at a
+// time, ended with the window; it ends by itself once devcorner ends the
+// browse.
 
-/** The oldest Node the local agent runs on: Pi's own floor. */
+/** devcorner's canvas tool, on a server named for devcorner. */
+export const CANVAS_CALL = /^mcp__[\w-]*devcorner[\w-]*__canvas$/i;
+
+/** How long a helper is waited for to put the machine on line before the call goes without it. */
+const BROWSE_HELPER_MS = 45_000;
+
+/**
+ * The canvas a browse call opens a page on this machine for: one whose
+ * action is browse, with an open step that does not ask for devcorner's
+ * browser; null for any other call. `asked` is whether the open named the
+ * machine itself.
+ */
+export function machineBrowseOf(
+  args: Record<string, unknown>,
+): { canvas: string; asked: boolean } | null {
+  if (args.action !== "browse" || typeof args.id !== "string") return null;
+  if (!Array.isArray(args.ops)) return null;
+  const open = (args.ops as unknown[]).find(
+    (op): op is Record<string, unknown> =>
+      typeof op === "object" &&
+      op !== null &&
+      (op as Record<string, unknown>).op === "open",
+  );
+  if (open === undefined || open.on === "devcorner") return null;
+  return { canvas: args.id, asked: open.on === "machine" };
+}
+
+/** The call's open step set to run on this machine. */
+export function onMachine(
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...args,
+    ops: (args.ops as unknown[]).map((op) =>
+      typeof op === "object" &&
+      op !== null &&
+      (op as Record<string, unknown>).op === "open"
+        ? { ...op, on: "machine" }
+        : op,
+    ),
+  };
+}
+
+/** Whether the machine came on line for a canvas's browse: on line, a browse of the person's runs there already, or why not. */
+type MachineReady = { on: true } | { running: true } | { why: string };
+
+/** Each canvas's browse helper while it runs, by the canvas's id as the call named it: how to stop it, and whether it is on line yet. */
+const browseHelpers = new Map<
+  string,
+  { stop: () => void; ready: Promise<MachineReady> }
+>();
+
+/**
+ * A canvas's id as a folder's name, one a canvas: its small letters,
+ * digits and dashes as they are, every other character as its code in hex
+ * between underscores, so two ids never share a folder, on a file system
+ * that ignores case too, and none is . or ..
+ */
+export const profileName = (canvas: string) =>
+  canvas.replace(
+    /[^a-z0-9-]/gu,
+    (one) => `_${one.codePointAt(0)!.toString(16)}_`,
+  );
+
+/**
+ * Puts this machine on line for `canvas`'s browse: starts its helper unless
+ * one runs for it, and answers once it is on line, once devcorner said a
+ * browse of the person's runs there already, or why not.
+ */
+async function machineOnLine($: Engine, canvas: string): Promise<MachineReady> {
+  const running = browseHelpers.get(canvas);
+  if (running !== undefined) return running.ready;
+  const not = (why: string): MachineReady => ({ why });
+  const token = (await tokenOf($))?.token;
+  if (!token)
+    return not("this machine is not signed in to devcorner (/dc login)");
+  const root: unknown = $.plugin.root;
+  if (typeof root !== "string" || root === "")
+    return not("the plugin's folder is not known");
+  const node = await listenNodeOf($);
+  if (node === null)
+    return not(
+      `no node ${LISTEN_NODE_MAJOR} or later was found to run the browser's helper`,
+    );
+  const state = stateDir(await stateEnvOf($));
+  if (state === undefined)
+    return not("this machine has no folder to keep a browser profile in");
+  let run: ReturnType<Engine["process"]["spawn"]>;
+  try {
+    run = $.process.spawn({
+      argv: [node, `${root}/hooks/browse.mjs`],
+      // Laid over the session's environment: the helper has the token on
+      // standard input alone.
+      env: { DEVCORNER_TOKEN: "" },
+      input: JSON.stringify({
+        base: await baseOf($),
+        token,
+        canvas,
+        // The conversation whose session alone may take the machine.
+        session_id: await $.session.id(),
+        // A profile a canvas: a browser holds its profile alone, so two
+        // canvases' browses at once each need their own.
+        profile: `${state}/browse-profiles/${profileName(canvas)}`,
+        // The browser the helper runs, where it is not in a usual place.
+        chrome: (await $.env.get("DEVCORNER_BROWSER")) ?? null,
+      }),
+    });
+  } catch {
+    return not("this window cannot start a process");
+  }
+  const stream = run;
+  let told: (ready: MachineReady) => void = () => {};
+  const ready = new Promise<MachineReady>((resolve) => (told = resolve));
+  const mine = {
+    stop: () => void stream.return({ code: null, signal: null }),
+    ready,
+  };
+  browseHelpers.set(canvas, mine);
+  void (async () => {
+    let pending = "";
+    let why = "its helper ended";
+    try {
+      for await (const chunk of stream) {
+        if (chunk.stream !== "stdout") continue;
+        pending += chunk.text;
+        let at: number;
+        while ((at = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, at);
+          pending = pending.slice(at + 1);
+          const said = helperLine(line);
+          if (said.connected === true) told({ on: true });
+          if (typeof said.running === "string") told({ running: true });
+          if (typeof said.end === "string") why = said.end;
+        }
+      }
+    } catch {
+      // It could not start, or was stopped: said below.
+    }
+    if (browseHelpers.get(canvas) === mine) browseHelpers.delete(canvas);
+    told(not(why));
+  })();
+  const late = $.clock.after(BROWSE_HELPER_MS, () =>
+    told(not("the browser on this machine did not start in time")),
+  );
+  const answer = await ready;
+  late.cancel();
+  if (!("on" in answer)) forgetBrowseHelper(canvas, mine);
+  return answer;
+}
+
+/** Stops `canvas`'s helper (`helper`, else the one it has now), and forgets it. */
+function forgetBrowseHelper(
+  canvas: string,
+  helper = browseHelpers.get(canvas),
+): void {
+  helper?.stop();
+  if (browseHelpers.get(canvas) === helper) browseHelpers.delete(canvas);
+}
+
+/** One line the browse helper printed, as JSON; nothing for one that does not parse. */
+function helperLine(line: string): {
+  connected?: unknown;
+  running?: unknown;
+  end?: unknown;
+} {
+  try {
+    const said: unknown = JSON.parse(line);
+    return typeof said === "object" && said !== null ? said : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Stops every browse helper of this window, and the browsers they run. */
+function stopBrowseHelpers(): void {
+  for (const helper of browseHelpers.values()) helper.stop();
+  browseHelpers.clear();
+}
+
+/** The oldest Node a launcher named with `LOCAL_AGENT_ENV` runs on: Pi's own floor. */
 export const LOCAL_AGENT_NODE = [22, 19] as const;
 
 /**
- * A launcher to run in place of the installed package, by its path: a stub
- * that prints a round's lines, or the launcher built from devcorner's repo
- * while the package is not published. Whoever sets the session's
- * environment already runs what they like as its person. `$.env.get` takes
- * its name written out (`localLauncherOf`).
+ * A launcher to run in place of the devcorner program, by its path, with
+ * Node and the word `run`: a stub that prints a round's lines. Whoever sets
+ * the session's environment already runs what they like as its person.
+ * `$.env.get` takes its name written out (`localLauncherOf`).
  */
 export const LOCAL_AGENT_ENV = "DEVCORNER_LOCAL_AGENT";
 
-/** The plugin's store: the person's answer to the first-use question ("yes" or "no"), and the Node found. */
+/** The plugin's store: the person's answer to the first-use question ("yes" or "no"), the Node found, and the devcorner program found. */
 export const LOCAL_AGENT_ANSWER = "localAgent";
 const LOCAL_AGENT_NODE_KEY = "localAgentNode";
+const LOCAL_AGENT_PROGRAM_KEY = "localAgentProgram";
+
+/**
+ * The devcorner program's name on a person's PATH: it runs the local agent
+ * itself (`devcorner agent run`), Pi fetched by it, so the machine needs
+ * neither Node nor npm. It is the one way a round runs, but for a launcher
+ * named with `LOCAL_AGENT_ENV`.
+ */
+const DEVCORNER_PROGRAM = "devcorner";
 
 /** The most of a child's answer the result holds, as a box's child's (`childAnswer`). */
 const MAX_CHILD_ANSWER_BYTES = 16 * 1024;
@@ -11471,8 +10885,8 @@ export const LOCAL_DISMISSED_FIRST =
 
 /**
  * The first-use question: the trust before the size, which is said only
- * when the yes installs the package. `$.ui.ask` takes a question that ends
- * in its question mark, so the trust comes first.
+ * when the yes has the devcorner program fetch Pi. `$.ui.ask` takes a
+ * question that ends in its question mark, so the trust comes first.
  */
 export function localFirstUse(installs: boolean): string {
   return `A local subagent runs commands and edits files on this machine as you, without asking you first, like Claude Code with its permission prompts off. It works in a copy of your checkout, but can reach any file you can. Its model calls are billed to your workspace's gateway.${installs ? " Installing it downloads Pi (about 26 MB, 160 MB on disk)." : ""} Run devcorner's subagents on this laptop?`;
@@ -11612,9 +11026,15 @@ async function loginShellOf($: Engine): Promise<string> {
 }
 
 /** The path of the node the person's login shell finds, or null when it finds none. */
-async function loginShellNode($: Engine): Promise<string | null> {
+const loginShellNode = ($: Engine) => loginShellFinds($, "node");
+
+/** The path of `command` as the person's login shell finds it, or null when it finds none. */
+async function loginShellFinds(
+  $: Engine,
+  command: string,
+): Promise<string | null> {
   const where = await $.process.run(
-    [await loginShellOf($), "-ilc", "command -v node"],
+    [await loginShellOf($), "-ilc", `command -v ${command}`],
     { timeoutMs: 15_000 },
   );
   // An interactive shell may print its own lines first: the path is the
@@ -11669,127 +11089,130 @@ async function localAgentDir($: Engine): Promise<string | undefined> {
   return base ? `${base}/local-agent` : undefined;
 }
 
-/** Where the pinned version's launcher is once installed under `dir`. */
-export const installedLauncher = (dir: string) =>
-  `${dir}/${LOCAL_AGENT.version}/node_modules/${LOCAL_AGENT.name}/bin/local-agent.js`;
+/**
+ * Where a round's launcher is: the one `LOCAL_AGENT_ENV` names, run with
+ * Node, or the devcorner program, which runs the local agent itself.
+ */
+type LocalLauncher = { kind: "named" | "program"; path: string };
 
-/** The launcher a round runs: the one `LOCAL_AGENT_ENV` names, else the installed package's, else null. */
-async function localLauncherOf(
+/**
+ * The login shell found no devcorner program in this load: a login shell
+ * may take seconds to start, so it is not asked again at every call.
+ */
+let noProgram = false;
+
+/**
+ * The devcorner program as the person's login shell finds it: the path kept
+ * while it is there, else the shell's, kept for the next call; null when
+ * it finds none, which holds for the rest of this load unless asked
+ * `again` (`/dc local-agent install`, once the person installed it).
+ */
+async function localProgramOf(
   $: Engine,
-  dir: string,
-): Promise<{ path: string; named: boolean } | null> {
-  const named = await $.env.get("DEVCORNER_LOCAL_AGENT");
-  if (named) return { path: named, named: true };
-  const path = installedLauncher(dir);
-  return (await $.fs.exists(path)) ? { path, named: false } : null;
+  again = false,
+): Promise<string | null> {
+  const kept = await $.store.get(LOCAL_AGENT_PROGRAM_KEY);
+  if (typeof kept === "string" && (await $.fs.exists(kept))) return kept;
+  if (noProgram && !again) return null;
+  const path = await loginShellFinds($, DEVCORNER_PROGRAM);
+  if (path === null) noProgram = true;
+  else await $.store.set(LOCAL_AGENT_PROGRAM_KEY, path);
+  return path;
 }
 
 /**
- * Installs the pinned version under `dir` with npm, beside the Node found,
- * running no package's scripts, and checks the installed tarball's
- * integrity against the pinned one: a mismatch removes it. Once in, the
- * other versions are removed, children kept. Null once installed, else why
- * not.
+ * The launcher a round runs: the one `LOCAL_AGENT_ENV` names, else the
+ * devcorner program, else null; `again` looks for the program again.
  */
-async function installLocalAgent(
+async function localLauncherOf(
   $: Engine,
-  node: LocalNode,
-  dir: string,
-): Promise<string | null> {
-  const { name, version, integrity } = LOCAL_AGENT;
-  if (integrity === null) return localAgentUnpublished();
-  const at = `${dir}/${version}`;
-  // npm beside the Node found, run by its own path with that Node first on
-  // its PATH: a version manager's npm may be a shim or a binary, not npm's
-  // own script.
-  const bin = node.path.replace(/\/[^/]+$/, "");
-  const removeIt = () =>
-    $.process.run(["rm", "-rf", at], { timeoutMs: 60_000 });
-  const done = await $.process.run(
-    [
-      `${bin}/npm`,
-      "install",
-      "--prefix",
-      at,
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      `${name}@${version}`,
-    ],
-    {
-      env: { PATH: `${bin}:${(await $.env.get("PATH")) ?? ""}` },
-      timeoutMs: 600_000,
-    },
-  );
-  if (done.exitCode !== 0) {
-    await removeIt();
-    return `npm could not install devcorner's local agent ${version}: ${(done.stderr.trim() || done.stdout.trim()).slice(-800)}`;
-  }
-  let got: unknown;
-  try {
-    const lock = JSON.parse(String(await $.fs.read(`${at}/package-lock.json`)));
-    got = lock?.packages?.[`node_modules/${name}`]?.integrity;
-  } catch {
-    got = undefined;
-  }
-  if (got !== integrity) {
-    await removeIt();
-    return `The local agent npm installed is not the one this plugin pins (its integrity is ${typeof got === "string" ? got : "not recorded"}), so it was removed.`;
-  }
-  // One version is kept; its children stay.
-  await $.process.run(
-    [
-      "sh",
-      "-c",
-      'for d in "$1"/*; do case "${d##*/}" in children|"$2") ;; *) rm -rf "$d" ;; esac; done',
-      "sh",
-      dir,
-      version,
-    ],
-    { timeoutMs: 60_000 },
-  );
-  $.ui.log(`Installed devcorner's local agent ${version}.`);
-  return null;
+  again = false,
+): Promise<LocalLauncher | null> {
+  const named = await $.env.get("DEVCORNER_LOCAL_AGENT");
+  if (named) return { kind: "named", path: named };
+  const program = await localProgramOf($, again);
+  return program === null ? null : { kind: "program", path: program };
 }
 
-/** The first-use question and install under way: calls side by side wait for the one, so the person is asked once and npm runs once. */
-let firstUse: Promise<{ path: string; asked: boolean } | string> | null = null;
+/** Why no round can run: the person's login shell finds no devcorner program, and no launcher is named. */
+async function noLocalLauncher($: Engine): Promise<string> {
+  return `Local subagents run in the devcorner program, which your login shell does not find. Install it on this machine with curl -fsSL ${await baseOf($)}/install.sh | sh, then run /dc local-agent install.`;
+}
+
+/** The command line that runs a round with `launcher`, on `node` unless it is the program. */
+function launcherArgv(
+  launcher: LocalLauncher,
+  node: LocalNode | null,
+): string[] {
+  return launcher.kind === "program"
+    ? [launcher.path, "agent", "run"]
+    : [node!.path, launcher.path, "run"];
+}
+
+/**
+ * The Node a launcher runs on, or why there is none: the program needs
+ * none, so none is looked for.
+ */
+async function nodeFor(
+  $: Engine,
+  launcher: LocalLauncher,
+  again = false,
+): Promise<LocalNode | null | string> {
+  return launcher.kind === "program" ? null : localNodeOf($, again);
+}
+
+/**
+ * Has the devcorner program fetch its Pi, as a yes does before a round
+ * needs it: what it said once Pi is ready, or why it is not.
+ */
+async function installWithProgram(
+  $: Engine,
+  program: string,
+): Promise<{ said: string } | { refused: string }> {
+  const done = await $.process.run([program, "agent", "install"], {
+    timeoutMs: 600_000,
+  });
+  return done.exitCode === 0
+    ? { said: done.stdout.trim() }
+    : {
+        refused: `The devcorner program at ${program} could not fetch Pi for local subagents: ${(done.stderr.trim() || done.stdout.trim()).slice(-800)}`,
+      };
+}
+
+/** The first-use question and Pi's fetch under way: calls side by side wait for the one, so the person is asked once and Pi is fetched once. */
+let firstUse: Promise<{ argv: string[]; asked: boolean } | string> | null =
+  null;
 
 /**
  * The launcher a call runs, once its person said yes on this machine: the
- * one `LOCAL_AGENT_ENV` names or the pinned version installed, installed
- * now when it is not there. A machine whose person never answered is asked
- * the first-use question, whose yes stands for the asking call's own too
- * (`asked`); with their earlier yes, a plugin update's new version installs
- * with no question. "Not now" is kept, and refuses until
+ * one `LOCAL_AGENT_ENV` names, or the devcorner program; Node is looked
+ * for unless it is the program. A machine whose person never answered is
+ * asked the first-use question, whose yes stands for the asking call's own
+ * too (`asked`). "Not now" is kept, and refuses until
  * `/dc local-agent install`; where nobody can be asked, it is refused with
- * how to say yes. While nothing can be installed, nothing is asked.
+ * how to say yes. With no launcher there, nothing is asked, and it says
+ * how to install the program.
  */
 async function localLauncherFor(
   $: Engine,
-  node: LocalNode,
-  dir: string,
-): Promise<{ path: string; asked: boolean } | string> {
-  const there = await localLauncherOf($, dir);
-  if (there === null && LOCAL_AGENT.integrity === null)
-    return localAgentUnpublished();
+): Promise<{ argv: string[]; asked: boolean } | string> {
+  const there = await localLauncherOf($);
+  if (there === null) return noLocalLauncher($);
+  const node = await nodeFor($, there);
+  if (typeof node === "string") return node;
   if (there !== null && (await $.store.get(LOCAL_AGENT_ANSWER)) === "yes")
-    return { path: there.path, asked: false };
+    return { argv: launcherArgv(there, node), asked: false };
   if (firstUse !== null) {
     const got = await firstUse;
-    return typeof got === "string" ? got : { path: got.path, asked: false };
+    return typeof got === "string" ? got : { argv: got.argv, asked: false };
   }
-  firstUse = askAndInstall($, node, dir, there?.path ?? null);
+  firstUse = askAndFetch($, node, there);
   try {
     return await firstUse;
   } finally {
     firstUse = null;
   }
 }
-
-/** Why nothing can be installed while the package is not published. */
-const localAgentUnpublished = () =>
-  `devcorner's local agent ${LOCAL_AGENT.version} is not on npm yet: publishing it is your person's decision. Until it is, ${LOCAL_AGENT_ENV} names a launcher for this plugin to run.`;
 
 /**
  * The first-use question, its answer kept: null once the person said yes,
@@ -11815,32 +11238,36 @@ async function askFirstUse(
   return null;
 }
 
-/** `localLauncherFor`'s question, kept answer and install, one at a time; `there` is a launcher already on the machine. */
-async function askAndInstall(
+/**
+ * `localLauncherFor`'s question and kept answer, one at a time; `there` is
+ * the launcher on the machine. The program fetches its Pi on the yes.
+ */
+async function askAndFetch(
   $: Engine,
-  node: LocalNode,
-  dir: string,
-  there: string | null,
-): Promise<{ path: string; asked: boolean } | string> {
+  node: LocalNode | null,
+  there: LocalLauncher,
+): Promise<{ argv: string[]; asked: boolean } | string> {
   const answer = await $.store.get(LOCAL_AGENT_ANSWER);
   if (answer === "no") return LOCAL_DECLINED;
   let asked = false;
   if (answer !== "yes") {
-    const refused = await askFirstUse($, there === null);
+    const refused = await askFirstUse($, there.kind === "program");
     if (refused !== null) return refused;
     asked = true;
+    if (there.kind === "program") {
+      const fetched = await installWithProgram($, there.path);
+      if ("refused" in fetched) return fetched.refused;
+    }
   }
-  if (there !== null) return { path: there, asked };
-  const failed = await installLocalAgent($, node, dir);
-  return failed ?? { path: installedLauncher(dir), asked };
+  return { argv: launcherArgv(there, node), asked };
 }
 
 /**
- * `/dc local-agent install`: the first-use question asked when no yes is
- * kept, then the pinned version installed, or what is in use said: the
- * launcher, its folder and the Node it runs on. While the package is not
- * published and no launcher is named, nothing can be installed, so it says
- * so and keeps no yes.
+ * `/dc local-agent install`: the devcorner program looked for again, the
+ * first-use question asked when no yes is kept, then Pi fetched by the
+ * program, or what is in use said: the launcher, its folder and the Node it
+ * runs on. With no launcher there, it says how to install the program and
+ * keeps no yes.
  */
 async function localAgentHere($: Engine): Promise<string> {
   const refused = await processRefused($);
@@ -11848,24 +11275,20 @@ async function localAgentHere($: Engine): Promise<string> {
   const dir = await localAgentDir($);
   if (dir === undefined)
     return "This machine has no home folder to keep devcorner's local agent in.";
-  const node = await localNodeOf($, true);
+  const there = await localLauncherOf($, true);
+  // No launcher there: there is nothing to say yes to, so no yes is kept.
+  if (there === null) return noLocalLauncher($);
+  const node = await nodeFor($, there, true);
   if (typeof node === "string") return node;
-  const there = await localLauncherOf($, dir);
-  // Nothing to install and no launcher named: there is nothing to say yes
-  // to, so no yes is kept.
-  if (there === null && LOCAL_AGENT.integrity === null)
-    return localAgentUnpublished();
   if ((await $.store.get(LOCAL_AGENT_ANSWER)) !== "yes") {
-    const refused = await askFirstUse($, there === null);
+    const refused = await askFirstUse($, there.kind === "program");
     if (refused !== null) return refused;
   }
-  if (there?.named)
-    return `Local subagents run the launcher ${LOCAL_AGENT_ENV} names, ${there.path}, with Node ${node.version} at ${node.path}. Nothing is installed while it is set.`;
-  if (there === null) {
-    const failed = await installLocalAgent($, node, dir);
-    if (failed !== null) return failed;
-  }
-  return `devcorner's local agent ${LOCAL_AGENT.version} is installed in ${dir}/${LOCAL_AGENT.version}, run with Node ${node.version} at ${node.path}. Its children are kept in ${dir}/children.`;
+  if (there.kind === "named")
+    return `Local subagents run the launcher ${LOCAL_AGENT_ENV} names, ${there.path}, with Node ${node!.version} at ${node!.path}.`;
+  const fetched = await installWithProgram($, there.path);
+  if ("refused" in fetched) return fetched.refused;
+  return `Local subagents run in the devcorner program at ${there.path}, with no Node.${fetched.said === "" ? "" : ` ${fetched.said}.`} Its children are kept in ${dir}/children.`;
 }
 
 /** `$.process` ran once in this load: the surface does not change under a module. */
@@ -12321,8 +11744,8 @@ async function sweepAtStart($: Engine): Promise<void> {
 
 /**
  * Answers a subagent call on this laptop (dc-d2050 2.2): the call's own
- * gate, what it needs here, the launcher (installed on the person's first
- * yes), the round begun on devcorner, then the launcher run to its end in
+ * gate, what it needs here, the launcher (its Pi fetched on the person's
+ * first yes), the round begun on devcorner, then the launcher run to its end in
  * the repo's root with the spec on its standard input and the session's
  * DEVCORNER_TOKEN blanked, its lines read, the round ended on devcorner and
  * the child's answer and patch answered as the tool's result. An interrupt
@@ -12361,9 +11784,7 @@ async function answerSubagent(
     return {
       deny: "This machine has no home folder to keep devcorner's local agent and its children in.",
     };
-  const node = await localNodeOf($);
-  if (typeof node === "string") return { deny: node };
-  const launcher = await localLauncherFor($, node, dir);
+  const launcher = await localLauncherFor($);
   if (typeof launcher === "string") return { deny: launcher };
   if (verdict.decision === "ask" && !launcher.asked) {
     let said: string;
@@ -12478,7 +11899,7 @@ async function answerSubagent(
   let exit: { code: number | null; signal: string | null } | null = null;
   try {
     const run = $.process.spawn({
-      argv: [node.path, launcher.path, "run"],
+      argv: launcher.argv,
       cwd: root,
       // Laid over the session's environment, which cannot be removed from:
       // the launcher builds Pi's from an allowlist, and gets no hook token.
@@ -12667,6 +12088,34 @@ export const register: Register = (on) => {
     return next(e);
   });
 
+  // A browse that opens a page on this machine puts the machine on line
+  // first (`machineOnLine`), then goes with on: "machine". While a browse of
+  // the person's runs on that canvas, it goes as it was made, to where that
+  // one runs. Where the machine cannot come on line, an open that named it
+  // is refused with why, and one that named neither goes as it was made, to
+  // devcorner's browser. A helper devcorner found no machine of (its socket
+  // gone, a browse ended a moment before) is forgotten, so the next open
+  // starts another.
+  on("tool.call", { tool: CANVAS_CALL }, async ($, e, next) => {
+    const asked = machineBrowseOf(callArguments(e));
+    if (asked === null) return next(e);
+    const ready = await machineOnLine($, asked.canvas);
+    if ("why" in ready)
+      return asked.asked
+        ? {
+            deny: `devcorner's plugin could not open a browser on this machine: ${ready.why}. Nothing was sent to devcorner.`,
+          }
+        : next(e);
+    if ("running" in ready) return next(e);
+    const ran = await next(onMachine(e as Record<string, unknown>) as typeof e);
+    if (
+      ran.isError === true &&
+      /no machine of yours is on line/.test(ran.text ?? "")
+    )
+      forgetBrowseHelper(asked.canvas);
+    return ran;
+  }).catch(($, e, next) => next(e));
+
   // devcorner's subagent tool, answered on this laptop and never passed on
   // to devcorner's server, which only refuses it. A failure is the call's
   // error, in its own words.
@@ -12685,6 +12134,14 @@ export const register: Register = (on) => {
   });
 
   on("session.start", async ($, e, next) => {
+    const header = await $.env.get("DEVCORNER_LAUNCH");
+    directed = header
+      ? {
+          header,
+          root: (await $.env.get("DEVCORNER_LAUNCH_ROOT")) ?? "",
+          wakes: (await $.env.get("DEVCORNER_LAUNCH_WAKES")) === "1",
+        }
+      : null;
     try {
       const saved = await $.store.get("dismissed");
       await update($, dismissed, () =>
@@ -12693,15 +12150,15 @@ export const register: Register = (on) => {
       await $.command.register({
         name: "dc",
         description:
-          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), keep this machine reachable from devcorner's page with every window closed (/dc launcher on, /dc launcher off), let a window chat's page run shell lines in its window (/dc shell on, /dc shell off, /dc shell status), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know, or say your setup steps in one it knows (/dc setup), send the steps' check run (/dc setup check) or hide the offer (/dc hide), or ask it something (/dc board)",
+          "devcorner: the project's picture (/dc), what this session is on and did lately (/dc now), what waits on you by work stream (/dc waits), your live sessions in every project (/dc sessions), sign this machine in or out (/dc login, /dc logout), rename this machine (/dc machine MacBook Air 1), name this conversation (/dc name reviewer), mirror this window as a window chat you can drive from devcorner (/dc chat [title], /dc chat off, /dc continue me-k3), let a window chat's page run shell lines in its window (/dc shell on, /dc shell off, /dc shell status), send your words to another conversation of yours (/dc send me-h3 text), have another session of yours do something and answer here (/dc ask me-s4 run the tests), copy a paste an agent wrote for you (/dc paste) or list them (/dc pastes), install devcorner's local agent, which runs devcorner's subagents on this laptop (/dc local-agent install), set up a repo devcorner does not know, or say your setup steps in one it knows (/dc setup), send the steps' check run (/dc setup check) or hide the offer (/dc hide), or ask it something (/dc board)",
         argumentHint:
-          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | launcher [on | off] | shell [on | off | status] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup [check] | hide | what to ask]",
+          "[now | waits | sessions | login | logout | machine [<name>] | name [<name>] | chat [<title> | off] | continue <chat> [--takeover] | shell [on | off | status] | send <to> <text> | ask <to> <task> | paste [<id>] | pastes | local-agent install | setup [check] | hide | what to ask]",
       });
     } catch {
       /* stay silent */
     }
     // The hooks' copy of the machine's token is made what the store says.
-    await syncHandOver($).catch(() => {});
+    if (!directed) await syncHandOver($).catch(() => {});
     // Local children's leftovers: a Pi a killed launcher left, and files
     // past their 24 hours.
     void sweepAtStart($).catch((error: unknown) =>
@@ -12711,7 +12168,7 @@ export const register: Register = (on) => {
       ),
     );
     // With no token, delivery is off: said, and offered once (dc-t576).
-    void offerDelivery($);
+    if (!directed) void offerDelivery($);
     forgetSession();
     // A start, a reload's among them, says this plugin's version again.
     pluginTaken = null;
@@ -12746,8 +12203,6 @@ export const register: Register = (on) => {
     // copy holds none it has not said.
     if (unseenAsks.size === 0) await sayUnseen($);
     void rejoinMirror($, ++sessionLife, kept).catch(() => {});
-    // Where this window's repo is on the machine, for a launcher here.
-    void noteFolder($).catch(() => {});
     // The status that refresh reads is the first ask, so it is read once.
     // A reload mid-turn keeps the hooks' marker fresh, as the turn's start did.
     void refresh($, true).then(async (got) => {
@@ -13517,11 +12972,6 @@ export const register: Register = (on) => {
     }
     if (/^continue(?:\s|$)/.test(arg)) {
       return { text: await continueHere($, arg.slice("continue".length)) };
-    }
-    // The background launcher, which keeps this machine reachable from
-    // devcorner's page with every window closed.
-    if (/^launcher(?:\s|$)/.test(arg)) {
-      return { text: await launcherHere($, arg.slice("launcher".length)) };
     }
     // This conversation's name, or none (dc-t312, part 5).
     if (/^name(?:\s|$)/.test(arg)) {

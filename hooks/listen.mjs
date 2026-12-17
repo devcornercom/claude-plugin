@@ -14,8 +14,8 @@
 // Plain JavaScript with Node's own fetch and WebSocket (Node 22 or later), no
 // dependency, run by its path with no shell, so it runs alike on macOS,
 // Linux and Windows. What it needs comes on standard input, so the token is
-// never in its arguments: { base, token, conversation, cursors, launcher,
-// revive }, and `pingMs`, which only a test sets, to hear silence sooner.
+// never in its arguments: { base, token, conversation, cursors }, and
+// `pingMs`, which only a test sets, to hear silence sooner.
 //
 // Lines it prints:
 //   {"connected": 2}              its sockets are open
@@ -113,7 +113,7 @@ async function main() {
 
   for (;;) {
     // Before each Listen too: one posted for a window that is gone would
-    // mark its conversation heard and its launcher live.
+    // mark its conversation heard.
     if (orphaned()) process.exit(0);
     const began = Date.now();
     const why = await connectOnce();
@@ -146,15 +146,17 @@ async function main() {
     try {
       res = await fetch(`${base}/mcp/hooks/claude-code`, {
         method: "POST",
+        redirect: "error",
         headers: {
           Authorization: `Bearer ${token}`,
           "content-type": "application/json",
+          ...(process.env.DEVCORNER_LAUNCH && {
+            "X-Devcorner-Launch": process.env.DEVCORNER_LAUNCH,
+          }),
         },
         body: JSON.stringify({
           hook_event_name: "Listen",
           session_id: conversation,
-          launcher: input.launcher === true,
-          revive: input.revive === true,
           ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
         }),
         signal: AbortSignal.timeout(ASK_MS),

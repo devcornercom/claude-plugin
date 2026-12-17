@@ -99,12 +99,6 @@ export function waitEvent(e: {
     hook_event_name: "Wait",
     session_id: e.sessionId,
     timeout: e.timeout,
-    // This plugin can start Claude Code sessions for window chats
-    // (`takeLaunch`), and revive a chat's parked background session
-    // (`claude respawn`): devcorner keeps this window as a launcher of
-    // the machine its token is.
-    launcher: true,
-    revive: true,
     // The window chat it mirrors, which only this copy keeps online, and
     // the turn it still owes devcorner.
     ...(e.mirror !== null ? { mirror: e.mirror } : {}),
@@ -422,6 +416,48 @@ export function launchDoneEvent(
     bg: outcome.bg,
     folder,
   };
+}
+
+/**
+ * A checkout's key as its launcher offers it: a digest (FNV-1a, 64 bits) of
+ * its real root folder, so devcorner's page names a checkout by it and never
+ * sends a path. Not a secret: the launcher alone turns it back into a folder,
+ * by reading its own checkouts again and comparing their keys.
+ */
+export function checkoutKey(root: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(root)) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/** A folder as the person reads it: under their home folder, written from `~`. */
+export function shownFolder(folder: string, home: string | undefined): string {
+  if (!home || home === "/") return folder;
+  const base = home.replace(/[\\/]+$/, "");
+  return folder === base
+    ? "~"
+    : folder.startsWith(base + "/") || folder.startsWith(base + "\\")
+      ? "~" + folder.slice(base.length)
+      : folder;
+}
+
+/**
+ * A git remote folded to the form devcorner's repos are matched by: its
+ * host and path, lower-case, with no scheme, user or `.git`
+ * ("github.com/acme/shop").
+ */
+export function foldRemote(remote: string): string {
+  return remote
+    .trim()
+    .replace(/\.git$/i, "")
+    .replace(/\/+$/, "")
+    .replace(/^[a-z+]+:\/\//i, "")
+    .replace(/^[^@/]+@/, "")
+    .replace(/^([^/:]+):/, "$1/")
+    .toLowerCase();
 }
 
 /** A token of its own for the window's local subagents, for the session the window claimed. */

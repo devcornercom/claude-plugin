@@ -2,6 +2,60 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.99.0 — 2026-12-17
+
+- A window of this plugin no longer starts, moves or revives chats for devcorner's page: the devcorner program's service on your machine does all of it, so `/dc launcher` is gone, and an idle window no longer tells devcorner its checkouts. Install the program with its one curl line, then `devcorner login`, `devcorner add <checkout>` and `devcorner service install`. Window chats, messages during a turn, the line above the prompt and idle wakes work as before. A background launcher started with `/dc launcher on` takes nothing now: stop it with `claude stop devcorner-launcher`.
+- devcorner's subagents on your laptop run only in the devcorner program: the plugin no longer installs `@devcorner/agent` with npm, and a machine without the program is told the curl line that installs it.
+
+## 0.98.1 — 2026-12-17
+
+- A Claude Code chat started from devcorner's page, by the devcorner service or `devcorner open`, keeps reaching devcorner when Claude Code moves it into a worktree of its own beneath the chat's folder (`.claude/worktrees/<name>`): its messages, wakes and status go on as from the chat's folder. Before, it went quiet there.
+
+## 0.98.0 — 2026-12-16
+
+- A Claude Code chat the devcorner service starts from devcorner's page reaches devcorner through the service's own connection for that chat, on the machine's one sign-in: the plugin's devcorner connection carries the address and the stand-in the service gives the session, so it asks for no sign-in of its own. Windows you open yourself connect as before.
+
+## 0.97.0 — 2026-12-16
+
+- With the devcorner program installed, devcorner's subagents on your laptop run in it: the plugin runs `devcorner agent run`, and the program fetches the pinned Pi once into `~/.devcorner/tools/` and runs it itself, so the laptop needs no Node and nothing is installed with npm. Your first yes, or `/dc local-agent install`, has the program fetch Pi then; a fetch that fails says why and runs nothing. Without the program, subagents run as before.
+
+## 0.96.0 — 2026-12-14
+
+- devcorner's New chat page now lets you pick the checkout and the model a chat on your laptop starts with. Each Claude Code window tells devcorner which checkouts of this machine it has opened (several worktrees of one repo each count) and that it can start Opus, Sonnet or Haiku. A chat started from the page opens only in the checkout you picked, and only while it is still on the origin and branch the page showed you; otherwise nothing starts, and the page says what changed and shows the checkout as it is now. A checkout's origin is told with no user name, token, query or fragment.
+
+## 0.95.4 — 2026-12-14
+
+- When you open Claude Code with the shared local launcher, the plugin's own devcorner connection carries the workspace and project you chose, so the window has one devcorner connection, and its start hook, messages and idle turns stay in that destination. Use `--wakes` to let eligible messages start a turn in an idle window. Opening a window this way does not authorize background launches. A Claude Code or other agent that such a window's commands start does not inherit the choice: it connects as an ordinary window.
+
+## 0.95.3 — 2026-12-13
+
+- The how-we-work guide asks reviewers to mark each finding still requesting changes except those raised only on the ticket's other open pull requests. Those findings are context and may be marked.
+
+## 0.95.2 — 2026-12-11
+
+- This version follows 0.95.1 and 0.93.5 and holds both: everything 0.95.1 has, with the `/devcorner:how-we-work` skill of 0.93.4 and 0.93.5, its revision 13. The skill has a session carry on the work it holds: it starts what you asked for and what it files for it in the same turn, sends its reviews, fix rounds and hand-offs without asking and tells you after, and holds a ticket only when you said "not yet", and it asks you only what is truly yours. It also says a ticket's work goes on one branch and lands whole as one pull request, and an initiative has one branch its tasks build on and merge into. Nothing else changes.
+
+## 0.95.1 — 2026-12-09
+
+- The browser a canvas's browse runs on your machine is held to web pages more tightly: a command that names a target is now checked against that target too, not only against the page it was sent in, so it can no longer reach a part of the browser that is not a web page, such as an extension's background worker. This is a patch on 0.95.0.
+
+## 0.95.0 — 2026-12-09
+
+- A canvas's browse can run on your own machine, so it reaches local dev sites and your private pages. When Claude opens a page in a canvas's browse (`canvas` with `action: "browse"` and an open step), the plugin starts a headless Chrome on this machine first, with a profile of its own, so none of your sign-ins, extensions or history are in it, and devcorner drives it as it drives its own browser, for that session alone. Only the commands a browse needs reach that browser, and only for web pages: a page is opened at an http or https address alone, the browser opens no debugging port (it is driven over a pipe), and the plugin refuses downloads itself, so devcorner neither reads files on this machine nor writes any. The browser closes when the browse ends, and with the window. An open step with `on: "devcorner"` uses devcorner's browser instead. With none found, it says what to install, or name the browser's program in `DEVCORNER_BROWSER`.
+
+## 0.94.0 — 2026-12-09
+
+- `/devcorner:capture <address> <canvas> [title]` captures a page of your own app onto a devcorner canvas as a frame, from your machine, so it reaches local dev sites and, through Claude in Chrome or the Claude app's browser, pages you are signed in to. Claude opens the page, keeps its screenshot and its HTML, uploads both and adds them to the canvas as one frame that shows the screenshot, its HTML kept beside it for an agent to read. Only you start it.
+- A window's session is filled into `canvas` calls too, as it is into `artifact`'s, now that `canvas` takes a session: a capture of a page of the web on a canvas runs for the window's own session, counted toward its run.
+
+## 0.93.5 — 2026-12-11
+
+- The `/devcorner:how-we-work` skill says a ticket's work goes on one branch and lands whole as one pull request, and an initiative has one branch its tasks build on and merge into: a dispatch on a task makes it from the default branch the first time, and the initiative lands from it as one pull request with one review of the whole. A loose ticket's pull request still goes to the default branch.
+
+## 0.93.4 — 2026-12-11
+
+- The how-we-work skill has sessions carry on the work they hold: they start what you asked for and what they file for it in the same turn, send its reviews, fix rounds, hand-offs and the runs of tickets they filed for it without asking and tell you after (a dearer model, a bigger box, another machine, a merge, a deploy or a publish still asks first), and hold a ticket only when you said "not yet". They ask you only what is truly yours (a cost you pay, a risk you carry, an irreversible or outward-facing act, a preference on something new), decide the rest and say what they decided.
+
 ## 0.93.3 — 2026-12-10
 
 - A message sent from a window chat's page to an idle window reaches it within seconds after the window's held request to devcorner failed on its way (a dropped connection, a network change). Before, such a failure left the window to its next status check a minute later, and devcorner, which may still have held the request that failed, told that request of the words, which never arrived: the words waited up to a minute. Now the window holds again 5 s after such a failure, then 10, 20 and on up to 5 minutes while they keep failing, and a devcorner that is down is still left alone as before.

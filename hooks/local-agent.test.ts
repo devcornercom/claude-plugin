@@ -6,7 +6,6 @@
 import { describe, expect, mock, test } from "claude-code/testing";
 import type { On } from "claude-code";
 import {
-  LOCAL_AGENT,
   LOCAL_AGENT_ANSWER,
   LOCAL_AGENT_ENV,
   LOCAL_DECLINED,
@@ -16,7 +15,6 @@ import {
   LOCAL_SIGNED_OUT,
   SUBAGENT_CALL,
   childResultText,
-  installedLauncher,
   launcherSpec,
   LOCAL_DISMISSED_ASK,
   LOCAL_DISMISSED_FIRST,
@@ -37,6 +35,11 @@ const nvmNode = (version: string) =>
 const OLD_NODE = nvmNode("v22.18.0");
 const STATE = "/home/ann/.cache/devcorner";
 const STUB = "/home/ann/stub-launcher.js";
+/** The devcorner program, where install.sh puts it. */
+const PROGRAM = "/home/ann/.local/bin/devcorner";
+/** What `devcorner agent install` prints once Pi is ready. */
+const PI_READY =
+  "devcorner agent: Pi 1.5.0 is ready at /home/ann/.devcorner/tools/pi-1.5.0-5c5fbf6e69ed/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
 const CALL = {
   tool: TOOL,
   subagent_type: "edit",
@@ -100,6 +103,10 @@ function laptop(
     /** The node the login shell finds, and what other nodes print for `--version`, by path; each is a file too. */
     shellNode?: string;
     versions?: Record<string, string>;
+    /** The devcorner program the login shell finds; none unless named. */
+    program?: string;
+    /** `devcorner agent install` fails, saying this. */
+    programInstallFails?: string;
     /** What origin's HEAD names; null for a clone that has none. */
     originHead?: string | null;
     claim?: string | null;
@@ -286,8 +293,16 @@ function laptop(
       if (options.processRefused) throw new Error("$.process is CLI only");
       return ran("");
     }
+    if (first === "/bin/zsh" && e.argv[2] === "command -v devcorner")
+      return options.program === undefined
+        ? ran("Welcome\n", 1)
+        : ran(`Welcome\n${options.program}\n`);
     if (first === "/bin/zsh")
       return ran(`Welcome\n${options.shellNode ?? NODE}\n`);
+    if (first === options.program && e.argv[2] === "install")
+      return options.programInstallFails === undefined
+        ? ran(`${PI_READY}\n`)
+        : ran("", 1, `${options.programInstallFails}\n`);
     if (first === NODE && e.argv[1] === "--version")
       return ran(`${options.nodeVersion ?? "v24.7.0"}\n`);
     if (first !== undefined && first in versions && e.argv[1] === "--version")
@@ -703,20 +718,20 @@ describe("a subagent call answered on this laptop", () => {
     expect(seen.spawns).toEqual([]);
   });
 
-  test("with the package unpublished and no launcher named, nothing is asked or installed and the call says so", async ($, on) => {
+  test("with no devcorner program and no launcher named, nothing is asked or installed, npm least of all, and the call says how to install the program", async ($, on) => {
     const seen = laptop(on, {
       store: {},
       env: { [LOCAL_AGENT_ENV]: undefined },
     });
-    expect(LOCAL_AGENT.integrity).toBeNull();
     expect(said(await $.tool.call(CALL as never))).toContain(
-      `devcorner's local agent ${LOCAL_AGENT.version} is not on npm yet`,
+      "Local subagents run in the devcorner program, which your login shell does not find. Install it on this machine with curl -fsSL http://dc.test/install.sh | sh",
     );
     expect(seen.asks).toEqual([]);
     expect(seen.runs.some((argv) => argv.includes("install"))).toBe(false);
+    expect(seen.runs.some(([first]) => first?.endsWith("/npm"))).toBe(false);
   });
 
-  test("/dc local-agent install with the package unpublished keeps no yes", async ($, on) => {
+  test("/dc local-agent install with no devcorner program keeps no yes", async ($, on) => {
     const seen = laptop(on, {
       store: {},
       env: { [LOCAL_AGENT_ENV]: undefined },
@@ -725,7 +740,7 @@ describe("a subagent call answered on this laptop", () => {
       command: "dc",
       args: "local-agent install",
     });
-    expect(JSON.stringify(out)).toContain("is not on npm yet");
+    expect(JSON.stringify(out)).toContain("/install.sh | sh");
     expect(seen.asks).toEqual([]);
     expect(seen.store.has(LOCAL_AGENT_ANSWER)).toBe(false);
   });
@@ -786,15 +801,70 @@ describe("a subagent call answered on this laptop", () => {
     expect(touches()).toHaveLength(1);
   });
 
-  test("an installed launcher runs with the person's earlier yes and no question", async ($, on) => {
-    const launcher = installedLauncher(`${STATE}/local-agent`);
+  test("with the devcorner program on the login shell's PATH, a call runs devcorner agent run and looks for no Node", async ($, on) => {
     const seen = laptop(on, {
       env: { [LOCAL_AGENT_ENV]: undefined },
-      files: [NODE, launcher],
+      program: PROGRAM,
+      files: [],
     });
     expect(said(await $.tool.call(CALL as never))).toContain("ended done");
     expect(seen.asks).toEqual([]);
-    expect(seen.spawns[0]!.argv).toEqual([NODE, launcher, "run"]);
+    expect(seen.spawns.map((s) => [s.argv, s.env])).toEqual([
+      [[PROGRAM, "agent", "run"], { DEVCORNER_TOKEN: "" }],
+    ]);
+    expect(
+      seen.runs.filter(
+        ([, flag, line]) => flag === "--version" || line === "command -v node",
+      ),
+    ).toEqual([]);
+    expect(seen.store.get("localAgentProgram")).toBe(PROGRAM);
+  });
+
+  test("on a new machine with the devcorner program, the first use says the download and its yes has the program fetch Pi; a failed fetch is the call's refusal", async ($, on) => {
+    const seen = laptop(on, {
+      store: {},
+      env: { [LOCAL_AGENT_ENV]: undefined },
+      program: PROGRAM,
+      answers: ["Install"],
+    });
+    expect(said(await $.tool.call(CALL as never))).toContain("ended done");
+    expect(seen.asks).toEqual([localFirstUse(true)]);
+    expect(seen.runs).toContainEqual([PROGRAM, "agent", "install"]);
+    expect(seen.runs.some(([first]) => first?.endsWith("/npm"))).toBe(false);
+    expect(seen.spawns[0]!.argv).toEqual([PROGRAM, "agent", "run"]);
+  });
+
+  test("a fetch of Pi the program could not make refuses the call with what it said", async ($, on) => {
+    const seen = laptop(on, {
+      store: {},
+      env: { [LOCAL_AGENT_ENV]: undefined },
+      program: PROGRAM,
+      answers: ["Install"],
+      programInstallFails:
+        "devcorner agent: Pi 1.5.0 could not be fetched: https://registry.npmjs.org/yaml/-/yaml-2.9.0.tgz answered 503",
+    });
+    expect(said(await $.tool.call(CALL as never))).toBe(
+      `The devcorner program at ${PROGRAM} could not fetch Pi for local subagents: devcorner agent: Pi 1.5.0 could not be fetched: https://registry.npmjs.org/yaml/-/yaml-2.9.0.tgz answered 503`,
+    );
+    expect(seen.spawns).toEqual([]);
+  });
+
+  test("/dc local-agent install with the devcorner program has it fetch Pi and says where it runs", async ($, on) => {
+    const seen = laptop(on, {
+      store: {},
+      env: { [LOCAL_AGENT_ENV]: undefined },
+      program: PROGRAM,
+      answers: ["Install"],
+    });
+    const out = await $.command.run({
+      command: "dc",
+      args: "local-agent install",
+    });
+    expect(JSON.stringify(out)).toContain(
+      `Local subagents run in the devcorner program at ${PROGRAM}, with no Node. ${PI_READY}.`,
+    );
+    expect(seen.store.get(LOCAL_AGENT_ANSWER)).toBe("yes");
+    expect(seen.runs).toContainEqual([PROGRAM, "agent", "install"]);
   });
 
   test("a review reads against origin's default branch, else origin's main or master", async ($, on) => {

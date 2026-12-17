@@ -123,6 +123,16 @@ case $limit in
 *) [ "$limit" -gt 0 ] || limit= ;;
 esac
 
+# A local launch belongs to the window the launcher opened, not to what its
+# commands start: Claude Code runs the file named by CLAUDE_ENV_FILE ahead of
+# each Bash command, so a Claude Code or other agent started there reads no
+# launch and connects as an ordinary window. This window's own hooks and
+# connection keep it, since they read Claude Code's own environment.
+if [ "$event" = SessionStart ] && [ -z "${2:-}" ] &&
+  [ -n "${DEVCORNER_LAUNCH:-}" ] && [ -n "${CLAUDE_ENV_FILE:-}" ]; then
+  echo "export DEVCORNER_LAUNCH=" >>"$CLAUDE_ENV_FILE" 2>/dev/null || :
+fi
+
 if [ -z "$token" ]; then
   # The file holds the token, then the devcorner that made it: it is sent
   # only to that one.
@@ -139,6 +149,23 @@ if [ -z "$token" ]; then
 fi
 
 [ -n "$token" ] || exit 0
+
+# A directed session keeps its destination on every delivery, including
+# prompts and stops that can consume mail before the first tool call. It is
+# sent from the launch's root or a folder beneath it, as a worktree Claude
+# Code makes for the session (.claude/worktrees/<name>) is.
+launch=${DEVCORNER_LAUNCH:-}
+if [ -n "$launch" ]; then
+  case $launch in *[!A-Za-z0-9_-]*) exit 0 ;; esac
+  [ -n "${DEVCORNER_LAUNCH_ROOT:-}" ] || exit 0
+  root=$(git -C "${CLAUDE_PROJECT_DIR:-$PWD}" rev-parse --show-toplevel 2>/dev/null) || exit 0
+  case $root in
+  "$DEVCORNER_LAUNCH_ROOT" | "$DEVCORNER_LAUNCH_ROOT"/*) ;;
+  *) exit 0 ;;
+  esac
+  idle=0
+  [ "${DEVCORNER_LAUNCH_WAKES:-}" = 1 ] && idle=1
+fi
 
 # How much of an event is read to find its ids. They come first, before
 # anything the model or a tool wrote.
@@ -305,6 +332,8 @@ forward() {
     -H "Content-Type: application/json" \
     -H "X-Devcorner-Repo: $repo" \
     -H "X-Devcorner-Branch: $branch" \
+    ${launch:+-H "X-Devcorner-Launch: $launch"} \
+    ${launch:+-H "X-Devcorner-Idle-Wakes: $idle"} \
     ${1:+-H "X-Devcorner-Claim: $1"} \
     ${2:+-H "X-Devcorner-Instruction-Hooks: $2"} \
     --data-binary @- || true
@@ -637,6 +666,14 @@ say() {
   esac
 }
 
+# Give the server fresh checkout evidence before it hands over any mail.
+# Starts already include the remote in forward.
+launch_repo=
+if [ -n "$launch" ]; then
+  launch_repo=$(remote "$root")
+  case $launch_repo in '' | *[?#]* | *[[:cntrl:]]*) exit 0 ;; esac
+fi
+
 if [ "$event" = SubagentStop ]; then
   # What the subagent's last tool calls asked for in the background reaches
   # it here, its last hook, or never: its stop is blocked with it, as a Stop
@@ -658,6 +695,8 @@ if [ "$event" = SubagentStop ]; then
   curl -sf --connect-timeout 1 -m "${limit:-3}" -X POST "$endpoint" \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
+    ${launch:+-H "X-Devcorner-Launch: $launch"} \
+    ${launch_repo:+-H "X-Devcorner-Repo: $launch_repo"} \
     --data-binary "$body" >/dev/null 2>&1 || true
   exit 0
 fi
@@ -759,6 +798,8 @@ fi
 if out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
   -H "Authorization: Bearer $token" \
   -H "Content-Type: application/json" \
+  ${launch:+-H "X-Devcorner-Launch: $launch"} \
+  ${launch_repo:+-H "X-Devcorner-Repo: $launch_repo"} \
   --data-binary "$body" 2>/dev/null); then
   # Once it has asked, nothing the module counted before the ask began waits
   # for the hooks: PostToolUse and UserPromptSubmit hand over all there is
