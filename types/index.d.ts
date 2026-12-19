@@ -159,6 +159,13 @@ export type Status = {
    * older devcorner.
    */
   shippedPlugin?: string;
+  /**
+   * What devcorner took of this Status's word on whether its own MCP tools
+   * are signed out in this window ("out" or "in"); null when it said none or
+   * devcorner could not keep it, and absent from an older devcorner: either
+   * way the next Status says it again.
+   */
+  tools?: "out" | "in" | null;
 };
 
 /**

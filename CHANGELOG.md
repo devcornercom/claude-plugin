@@ -2,6 +2,38 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.106.0 — 2026-12-19
+
+- A window chat tells its page when each tool call ends, also one that printed nothing or whose permission was denied, so the chat's head names what is running and says "Thinking" once nothing runs, where it said only "Working".
+
+## 0.105.0 — 2026-12-19
+
+- A window chat's page sets Claude Code's speed: Fast or Standard from the message box's model control, or `/fast on` and `/fast off` typed there, which the window runs as it runs `/model` and `/effort` (a bare `/fast`, which opens Claude Code's toggle in the window, is not sent). A chat the devcorner service starts at Fast or Standard starts at it.
+- The window says the speed its last reply was served at, read from the end of its conversation file as far back as that reply, since Claude Code tells a plugin none: the chat's head says Fast, "Speed unknown" when the file could not say, a speed asked since that reply began as waiting for the next reply, and a speed asked before it that did not serve with the plain word that Claude Code gave no reason. A `/fast` typed in the window is read from the same file as an ask, a bare `/fast` by what its own output says it left (Standard when it says nothing readable), and the window's own newest ask, typed or run from the page, is said to devcorner with when it ran, as the chat's speed choice when it ran after the one devcorner holds, which its next start or revive takes.
+- While a chat's speed choice is Standard, devcorner says so in its answer to the window's posts, and a window whose own newest ask is not Standard runs `/fast off` itself between turns, before any of the page's words that answer carried, kept on the chat as the window's own act and never as the person's message. An answer to a post sent before the window's newest ask changed, as a `/fast on` typed there meanwhile, is not acted on, and one that fails is tried again at a later answer. The window also says whether its session has a reply yet, so a session with none is never taken as running at Standard.
+- A turn of a window chat that Claude Code ended because it is signed out (its sign-in ran out) is told to devcorner as signed out, so the chat's page names Claude Code and the laptop, and devcorner offers to sign it in again from any device.
+- A window chat's line for a call of devcorner's own tools no longer carries the call's text, so a code handed to a sign-in, or a message's words, never travel with it.
+
+## 0.104.0 — 2026-12-17
+
+- The helper that gives Claude Code's devcorner tools the machine's sign-in no longer hands back the credential it kept when devcorner answers "too many requests" or cannot be reached right after Claude Code refused that credential, which would have switched Claude Code's own sign-in off for the window.
+
+## 0.101.0 — 2026-12-17
+
+- A laptop whose Claude Code windows and devcorner service signed in apart is one machine to devcorner: each window says this computer's id (`~/.devcorner/computer`, which the devcorner program keeps too), so the service brings back the windows' paused chats by Revive, by writing to them and by opening them, and the New menu lists the laptop once. Each chat comes back on the computer its own window ran on, so a sign-in used on two computers sends each chat to its own; a chat from before comes back once a window of its sign-in on that computer holds with this version, when that sign-in is used there alone.
+- With no sign-in of its own, the plugin uses the one the devcorner program kept (`devcorner login`), so `/dc login` has nothing to ask on a laptop signed in that way, and `/dc logout` says that `devcorner logout` ends that sign-in.
+
+## 0.100.0 — 2026-12-17
+
+- On a machine signed in to devcorner (`devcorner login` or `/dc login`), the plugin's devcorner tools use that sign-in: a small `sh` helper asks devcorner for a credential that lasts an hour as Claude Code connects, so a window needs no sign-in from `/mcp` of its own, and updating the plugin no longer signs open windows out of devcorner's tools. A machine that is not signed in signs in from `/mcp` as before.
+- When devcorner's tools are signed out in a window anyway, the model is told so as it calls `authenticate` in their place, and the page of a window chat says so with Reconnect, which reloads the window's plugins once it is idle. A machine an agent signed in gets its tools once you press Confirm on its row on devcorner's connections page.
+- A machine signed in with `DEVCORNER_TOKEN` alone gets the same: the plugin hands that token to its helper in an owner-only file, since Claude Code keeps the variable from it.
+- `/dc login` leads with approving the code in your browser, which also connects the machine's Claude Code tools.
+
+## 0.99.1 — 2026-12-17
+
+- A chat started from devcorner's page takes your first message as soon as its window is ready, not up to a minute later: the window holds its request for the chat's words the moment it becomes the chat's, also after Revive, a restart or a reload of the plugin, whatever it was waiting on before.
+
 ## 0.99.0 — 2026-12-17
 
 - A window of this plugin no longer starts, moves or revives chats for devcorner's page: the devcorner program's service on your machine does all of it, so `/dc launcher` is gone, and an idle window no longer tells devcorner its checkouts. Install the program with its one curl line, then `devcorner login`, `devcorner add <checkout>` and `devcorner service install`. Window chats, messages during a turn, the line above the prompt and idle wakes work as before. A background launcher started with `/dc launcher on` takes nothing now: stop it with `claude stop devcorner-launcher`.

@@ -109,7 +109,10 @@ import {
   DOWN_MS,
   UPDATING_GRACE_MS,
   UPDATING_LINE,
+  COMPUTER_ID_SCRIPT,
   backoff,
+  computerFile,
+  computerIdOf,
   folderOf,
   isStatus,
   isStatusLight,
@@ -713,8 +716,12 @@ async function baseOf($: Engine): Promise<string> {
   );
 }
 
-/** The token the plugin sends, and where it came from: the environment wins over the store. */
-type Token = { token: string; from: "env" | "store" };
+/**
+ * The token the plugin sends, and where it came from: the environment wins
+ * over the store, and the store over the sign-in the devcorner program kept
+ * (`programToken`), which the plugin uses when it has none of its own.
+ */
+type Token = { token: string; from: "env" | "store" | "program" };
 
 // A local launch pins this window to one workspace and checkout. The server
 // verifies the header against the machine grant and conversation on each hook.
@@ -756,7 +763,54 @@ async function tokenOf($: Engine): Promise<Token | null> {
   // --plugin-dir has its own store. Use exactly the command hooks' grant
   // for a directed launch, even when the inline store holds an older one.
   const kept = directed ? await handedToken($, base) : await keptToken($, base);
-  return kept ? { token: kept, from: "store" } : null;
+  if (kept) return { token: kept, from: "store" };
+  // A token another copy's store handed the hooks is that copy's: the hooks
+  // send it before the devcorner program's (hooks/devcorner.sh), so this
+  // module never speaks as the program's beside it, which would make one
+  // window two sign-ins; it holds none, as any copy whose store is empty.
+  if (!directed && (await handedToken($, base))) return null;
+  const program = await programToken($, base);
+  return program ? { token: program, from: "program" } : null;
+}
+
+/**
+ * The hook token `devcorner login` kept for the devcorner at `base`
+ * (`~/.devcorner/token`, the devcorner program's `launcherTokenFile`), by the
+ * rule its `signingToken` reads a kept file by: the token on the first line,
+ * sent only to the devcorner the second names, and only of a hook token's
+ * shape. So a laptop signed in once, by `devcorner login` or `devcorner
+ * setup`, is one sign-in for its service and its windows alike. Null when
+ * none is kept for `base`.
+ */
+async function programToken($: Engine, base: string): Promise<string | null> {
+  const home = await $.env.get("HOME");
+  if (!home) return null;
+  const file = `${home}/.devcorner/token`;
+  const [token, forBase] = await handedIn($, file);
+  return forBase === base && hookTokenShape.test(token) ? token : null;
+}
+
+/** This computer's id as each file was read, once a copy of the plugin. */
+const computerIds = new Map<string, Promise<string | null>>();
+
+/**
+ * This computer's id (`computerFile`, ~/.devcorner/computer), which the
+ * window's holds say beside the devcorner service's, so devcorner knows the
+ * laptop as one machine however each signed in. Null where none can be
+ * kept, and the holds then say none, as before.
+ */
+async function computerOn($: Engine): Promise<string | null> {
+  const file = computerFile(await $.env.get("HOME"));
+  if (!file) return null;
+  let found = computerIds.get(file);
+  if (found === undefined) {
+    found = $.process
+      .run(["sh", "-c", COMPUTER_ID_SCRIPT, "sh", file], { timeoutMs: 5000 })
+      .then((done) => (done.exitCode === 0 ? computerIdOf(done.stdout) : null))
+      .catch(() => null);
+    computerIds.set(file, found);
+  }
+  return found;
 }
 
 /**
@@ -784,6 +838,59 @@ export function tokenFile(env: StateEnv): string | undefined {
 
 async function tokenFileOf($: Engine): Promise<string | undefined> {
   return tokenFile(await stateEnvOf($));
+}
+
+/**
+ * Where the plugin's headers helper (hooks/mcp-headers.sh) keeps the
+ * machine's MCP credential for every window, beside the hooks' token file.
+ * Claude Code turns its own sign-in off for a server once its helper gives a
+ * credential devcorner refuses, so it goes whenever the module forgets a
+ * token (`forgetToken`). Undefined with no home to keep it in.
+ */
+export function credentialFile(env: StateEnv): string | undefined {
+  const base = stateDir(env);
+  return base ? `${base}/mcp-credential` : undefined;
+}
+
+/**
+ * Where the module hands the headers helper (hooks/mcp-headers.sh) a hook
+ * token from DEVCORNER_TOKEN, which Claude Code strips from a plugin's
+ * helper as it does any variable named like a secret: in the hooks' folder,
+ * owner-only, as `handedText`. The helper reads it first, as the hooks and
+ * `tokenOf` let the variable win, so a window's tools and its hooks act as
+ * one grant, and a laptop signed in through that variable alone connects
+ * its windows' tools on its own sign-in too. The command hooks never read
+ * it: they have the variable. Undefined with no home to keep it in.
+ */
+export function envTokenFile(env: StateEnv): string | undefined {
+  const base = stateDir(env);
+  return base ? `${base}/env-token` : undefined;
+}
+
+/**
+ * At a session's start, makes the headers helper's copy of DEVCORNER_TOKEN
+ * (`envTokenFile`) what this window's environment says: written for this
+ * devcorner when the variable holds a hook token and the file does not hold
+ * it already, and removed when the variable is unset or holds no hook token,
+ * so a token taken out of the shell is no longer used for devcorner's tools
+ * from the next window's start. A machine whose windows start with and
+ * without the variable follows the newest start; the helper also removes the
+ * file once devcorner says its token is no longer good (401).
+ */
+async function syncEnvHandOver($: Engine): Promise<void> {
+  const file = envTokenFile(await stateEnvOf($));
+  if (!file) return;
+  const set = await $.env.get("DEVCORNER_TOKEN");
+  const there = (await $.fs.exists(file))
+    ? String(await $.fs.read(file))
+    : null;
+  if (!set || !hookTokenShape.test(set)) {
+    if (there !== null)
+      await $.process.run(["rm", "-f", file], { timeoutMs: 5000 });
+    return;
+  }
+  const text = handedText(set, await baseOf($));
+  if (there !== text) await writePrivate($, file, text);
 }
 
 /**
@@ -839,6 +946,18 @@ async function takeBack($: Engine, base: string, token: string): Promise<void> {
   await $.process.run(["rm", "-f", file], { timeoutMs: 5000 });
 }
 
+/**
+ * Removes the MCP credential the headers helper keeps (`credentialFile`):
+ * made for a token devcorner refused, it may have ended with it, so the
+ * helper asks devcorner again, or gives Claude Code nothing and leaves it its
+ * own sign-in. Removed at every forget, a newer token's too: that costs one
+ * ask.
+ */
+async function dropCredential($: Engine): Promise<void> {
+  const file = credentialFile(await stateEnvOf($));
+  if (file) await $.process.run(["rm", "-f", file], { timeoutMs: 5000 });
+}
+
 /** The hooks' file's token and the devcorner it is for, both empty with no file. */
 async function handedIn(
   $: Engine,
@@ -861,13 +980,15 @@ async function keepToken($: Engine, token: string): Promise<void> {
 
 /**
  * Forgets the machine's token for this devcorner: from the store, and from
- * the hooks. With `only`, only while the store still holds that token: a
+ * the hooks, with the MCP credential the headers helper kept
+ * (`dropCredential`). With `only`, only while the store still holds that token: a
  * refusal of an old token never forgets a newer one another conversation
  * kept meanwhile.
  */
 async function forgetToken($: Engine, only?: string): Promise<void> {
   const base = await baseOf($);
   const kept = await keptToken($, base);
+  await dropCredential($);
   if (only !== undefined && kept !== only) {
     if (directed) await takeBack($, base, only);
     return;
@@ -905,7 +1026,7 @@ async function syncHandOver($: Engine): Promise<void> {
  * nothing.
  */
 export const DELIVERY_OFF =
-  "devcorner: delivery is off in this window: this machine has no hook token, so devcorner's messages, dispatches and wakes never reach this conversation, though the agent's devcorner tools still work. /dc login signs this machine in, or ask Claude to sign it in, or set DEVCORNER_TOKEN to a hook token from devcorner's connections page.";
+  "devcorner: delivery is off in this window: this machine has no hook token, so devcorner's messages, dispatches and wakes never reach this conversation, though the agent's devcorner tools still work. /dc login signs this machine in once you approve its code in your browser, which also connects its Claude Code to devcorner's tools; Claude can approve it for you, but then those tools wait for your Confirm on the machine's row on devcorner's connections page. Or set DEVCORNER_TOKEN to a hook token from that page.";
 
 /**
  * What the plugin says, where it says `DELIVERY_OFF`, when its store holds no
@@ -1011,7 +1132,7 @@ async function machineOf(
 }
 
 /** How the row says to sign in (dc-t533): commands, since it has nothing to press. */
-const SIGN_IN_HOW = " · /dc login, or ask Claude to sign it in";
+const SIGN_IN_HOW = " · /dc login, then approve its code in your browser";
 
 /** What the row says while signed out, by why, and how to sign in. */
 export function signedOutText(s: SignIn & { step: "out" }): string {
@@ -1172,24 +1293,31 @@ async function inCloud($: Engine): Promise<boolean> {
 }
 
 /** Why this machine takes no sign-in (`noSignIn`). */
-type NoSignIn = "env" | "in" | "cloud";
+type NoSignIn = "env" | "in" | "program" | "cloud";
 
 /**
  * Why this machine takes no sign-in, or null when it may: DEVCORNER_TOKEN
- * wins, a kept token is in already, and a cloud session is never signed in,
- * since its store ends with the container and would leave a grant for each
- * container on the connections page.
+ * wins, a kept token is in already, the devcorner program's sign-in
+ * (`programToken`) serves the plugin too, and a cloud session is never
+ * signed in, since its store ends with the container and would leave a
+ * grant for each container on the connections page.
  */
 async function noSignIn($: Engine): Promise<NoSignIn | null> {
   const held = await tokenOf($).catch(() => null);
-  if (held) return held.from === "env" ? "env" : "in";
+  if (held) return held.from === "store" ? "in" : held.from;
   return (await inCloud($)) ? "cloud" : null;
 }
+
+/** What /dc logout and `devcorner logout` each end, said where a window uses the devcorner program's sign-in. */
+const PROGRAM_SIGN_IN =
+  "This Claude Code uses the sign-in the devcorner program kept (devcorner login), the one its devcorner service runs on, so the plugin has none of its own to end. devcorner logout in a terminal ends it, for the service and every window that uses it.";
 
 /** What /dc login says for each `NoSignIn`. */
 const NO_SIGN_IN: Record<NoSignIn, string> = {
   env: "This Claude Code has DEVCORNER_TOKEN in its environment, which wins over a sign-in here. Remove it from your shell or from env in ~/.claude/settings.json first, then /dc login.",
   in: "This machine is signed in to devcorner already. /dc says as whom; /dc logout signs it out.",
+  program:
+    "This machine is signed in to devcorner through the devcorner program (devcorner login), and the plugin uses that sign-in, so there is nothing to sign in here. /dc says as whom; devcorner logout signs the machine out.",
   cloud:
     "This is a cloud session, whose plugin is never signed in: its store ends with the container. It reaches devcorner through its own connection.",
 };
@@ -1198,6 +1326,8 @@ const NO_SIGN_IN: Record<NoSignIn, string> = {
 const AGENT_NO_SIGN_IN: Record<NoSignIn, string> = {
   env: "This machine's devcorner plugin uses DEVCORNER_TOKEN from its environment, so it has nothing to sign in.",
   in: "This machine's devcorner plugin is signed in already; /dc says as whom.",
+  program:
+    "This machine's devcorner plugin uses the sign-in the devcorner program kept (devcorner login), so it has nothing to sign in; /dc says as whom.",
   cloud:
     "This is a cloud session: its devcorner plugin is never signed in, since its store ends with the container.",
 };
@@ -1239,7 +1369,7 @@ async function codeText($: Engine, got: KeptCode): Promise<string> {
     1,
     Math.round((got.expiresAt - (await $.clock.now())) / 60_000),
   );
-  return `Open ${got.link}\nand approve the code ${got.user_code}, or ask Claude to sign the devcorner plugin in: it approves that code through its own devcorner connection. The code lasts ${minutes} more minutes; the row above the prompt says when this machine is signed in.`;
+  return `Open ${got.link}\nand approve the code ${got.user_code} in your browser: that signs this machine in to devcorner and connects its Claude Code windows to devcorner's tools. Claude can approve the code through its own devcorner connection instead, but a machine an agent approved gets no devcorner tools of its own until you press Confirm on its row on devcorner's connections page. The code lasts ${minutes} more minutes; the row above the prompt says when this machine is signed in.`;
 }
 
 /** A code as devcorner reads it: capitals, no spaces or hyphens. */
@@ -1489,6 +1619,7 @@ async function signOut($: Engine): Promise<string> {
   if (held.from === "env") {
     return `This Claude Code uses DEVCORNER_TOKEN from its environment, which the plugin does not keep. Remove it from your shell or from env in ~/.claude/settings.json, and revoke it on ${base}/settings/connections.`;
   }
+  if (held.from === "program") return PROGRAM_SIGN_IN;
   let said =
     "devcorner could not be reached, so revoke this machine on its connections page";
   try {
@@ -1524,12 +1655,16 @@ async function signOut($: Engine): Promise<string> {
   stopListening();
   await update($, status, () => null);
   await setSignIn($, { step: "out" });
-  return `Signed out: ${said}, and the plugin forgot it. /dc login signs in again.`;
+  // The plugin's own sign-in alone ends: the devcorner program's, where it
+  // keeps one, serves these windows from now on.
+  return (await programToken($, base))
+    ? `Signed out the plugin's own sign-in: ${said}, and the plugin forgot it. This machine's windows now use the devcorner program's sign-in (devcorner login), which devcorner logout ends.`
+    : `Signed out: ${said}, and the plugin forgot it. /dc login signs in again.`;
 }
 
 /**
  * What a read found of the token: none, or one devcorner revoked, which is
- * forgotten. The row says how to sign in (/dc login, or ask Claude), saying why
+ * forgotten. The row says how to sign in (/dc login, approved in the browser), saying why
  * when it knows, unless a sign-in is under way, which says what it is doing
  * itself. A code the row
  * still shows from before a reload is taken up again while it lasts. No
@@ -1597,7 +1732,7 @@ export function whoText(
       machine?: { client?: string; os?: string | null } | null;
     } | null;
   },
-  from: "env" | "store",
+  from: Token["from"],
 ): string | null {
   const person = who.person?.name ?? who.person?.email ?? who.person?.id;
   if (!person) return null;
@@ -1609,7 +1744,9 @@ export function whoText(
   const how =
     from === "env"
       ? "with DEVCORNER_TOKEN from the environment"
-      : "signed in from this machine with /dc login";
+      : from === "program"
+        ? "with the devcorner program's sign-in (devcorner login)"
+        : "signed in from this machine with /dc login";
   return connection?.name
     ? `signed in: ${person}${email} on ${connection.name}, ${how}`
     : `signed in: ${person}${email}, ${how}`;
@@ -2702,6 +2839,54 @@ async function claimFromCall(
 /** The conversation whose Status devcorner said this plugin's version back for, since this window's last start. */
 let pluginTaken: string | null = null;
 
+// devcorner's own tools signed out in this window. Claude Code keeps a
+// plugin server's sign-in apart from the machine's: a window whose server
+// needs one, which the headers helper (hooks/mcp-headers.sh) could not give
+// it (a machine not signed in, no sh, a copy of the plugin from before the
+// helper), lists Claude Code's `authenticate` tool in place of devcorner's
+// tools. The model calling it is the one sign this copy sees: it says so
+// with each Status until devcorner takes it, and devcorner's page for a
+// window chat it holds offers Reconnect, which reloads its plugins. One of
+// devcorner's own tools answering, or a new copy, says they are back.
+
+/** Claude Code's tool in place of a devcorner server's tools while it needs a sign-in. */
+export const AUTHENTICATE = /^mcp__[\w-]*devcorner[\w-]*__authenticate$/i;
+
+/** What the model is told as it calls `AUTHENTICATE`. */
+export const TOOLS_OUT_LINE =
+  "devcorner: devcorner's tools are signed out in this window, so Claude Code offers authenticate in their place. The way back, on a machine signed in to devcorner: when the machine's row on devcorner's connections page (/settings/connections) offers Confirm, which it does for a machine an agent signed in, its person presses it there; then /reload-plugins, which a window chat's page offers as Reconnect, signs the tools in on the machine's own sign-in. A machine not signed in runs /dc login, and its person approves the code in their browser.";
+
+/** Whether this copy saw `AUTHENTICATE` called since one of devcorner's own tools last answered. */
+let toolsOut = false;
+
+/** What devcorner took of `toolsOut` for a conversation, as `<session> <out|in>`, since this window's last start. */
+let toolsTaken: string | null = null;
+
+/** What a Status says of `toolsOut` for `session`: null once devcorner took it. */
+function toolsSaying(session: string): "out" | "in" | null {
+  const now = toolsOut ? "out" : "in";
+  return toolsTaken === `${session} ${now}` ? null : now;
+}
+
+/** A hook's answer to a call of `tool`, with `TOOLS_OUT_LINE` for the model after a call of `AUTHENTICATE`. */
+function toldToolsOut<R extends { additionalContext?: string[] }>(
+  tool: unknown,
+  ran: R,
+): R {
+  if (typeof tool !== "string" || !AUTHENTICATE.test(tool)) return ran;
+  return {
+    ...ran,
+    additionalContext: [...(ran.additionalContext ?? []), TOOLS_OUT_LINE],
+  };
+}
+
+/** Marks devcorner's tools signed out in this window, or back, and says so at once when that changed. */
+function toolsSeen($: Engine, out: boolean): void {
+  if (toolsOut === out) return;
+  toolsOut = out;
+  void refresh($, true);
+}
+
 /** The ask this copy tried to reload for and could not: never tried again. */
 let reloadTried: number | null = null;
 
@@ -2996,6 +3181,9 @@ async function fetchStatus(
     // conversation, and the reload ask this copy's load answers.
     const saysPlugin = pluginTaken !== sessionId;
     const reloaded = saysPlugin ? await reloadedFor($, sessionId) : null;
+    // Whether devcorner's own tools are signed out here, said until
+    // devcorner says it back.
+    const tools = toolsSaying(sessionId);
     // Why the window holds no socket of its own, said once, so devcorner
     // counts how often a window falls back to the held request.
     const telling = listenFellBack;
@@ -3022,6 +3210,7 @@ async function fetchStatus(
           waitingChat: idleMirror,
           light,
           delivery: telling,
+          tools,
         }),
       ),
     });
@@ -3035,7 +3224,7 @@ async function fetchStatus(
       // forgotten, and the row says how to sign in again.
       return {
         ...failed(
-          "devcorner revoked this machine's token: run /dc login, or ask Claude to sign it in.",
+          "devcorner revoked this machine's token: run /dc login, then approve its code in your browser.",
         ),
         signedOut: "revoked",
         refused: token,
@@ -3045,7 +3234,9 @@ async function fetchStatus(
       return failed(
         held.from === "env"
           ? `devcorner at ${base} refused DEVCORNER_TOKEN (HTTP ${res.status}). Make a hook token at ${base}/settings/connections, or unset it and run /dc login.`
-          : `devcorner at ${base} refused this machine's token (HTTP ${res.status}). /dc logout, then /dc login, signs it in again.`,
+          : held.from === "program"
+            ? `devcorner at ${base} refused the devcorner program's sign-in (HTTP ${res.status}). devcorner login in a terminal signs this machine in again.`
+            : `devcorner at ${base} refused this machine's token (HTTP ${res.status}). /dc logout, then /dc login, signs it in again.`,
       );
     }
     const retryIn = updatingFor(res);
@@ -3081,6 +3272,8 @@ async function fetchStatus(
     ) {
       claimTaken = { id: sessionId, session: stated };
     }
+    if (tools !== null && body.tools === tools)
+      toolsTaken = `${sessionId} ${tools}`;
     if (saysPlugin && body.plugin === PLUGIN_VERSION) {
       pluginTaken = sessionId;
       if (reloaded !== null) await reloadConfirmed($, sessionId, body);
@@ -3477,6 +3670,7 @@ async function waitOnce($: Engine): Promise<Held> {
           aside: sessionAside,
           cursor: from,
           cursors: each,
+          computer: await computerOn($),
         }),
       }),
     };
@@ -3800,11 +3994,13 @@ async function listen($: Engine, now: number): Promise<boolean> {
   const node = await listenNodeOf($);
   if (node === null) return none("no-node");
   const conversation = await $.session.id();
+  const computer = await computerOn($);
   const input = JSON.stringify({
     base: await baseOf($),
     token,
     conversation,
     cursors: await read($, cursors),
+    ...(computer !== null ? { computer } : {}),
   });
   // Stopped meanwhile (the session ended, a newer copy, a mirror).
   if (listener !== mine) return false;
@@ -4970,6 +5166,10 @@ export type MirrorPart =
       output: string;
       isError: boolean;
     }
+  /** A call of the main loop's ended with nothing to show of what it printed (`keepOutput`, `endLeftCalls`). */
+  | { type: "data-tool-end"; data: { toolCallId: string } }
+  /** Said in each part of a turn just before its first call (`endsUnsaid`): it reports the end of every call of the main loop's, so the page names what runs. */
+  | { type: "data-ends" }
   | { type: "data-ask"; data: AskState }
   | { type: "data-hold"; data: HoldState }
   | { type: "data-tasks"; data: { tasks: WindowTask[] } }
@@ -5213,6 +5413,8 @@ let fetchingPage = false;
 let pageHeld: Set<string> | null = null;
 /** The turn the page's Stop aborted, whose end holds nothing here: devcorner holds the words that waited then until the person says more or sends them now, so any the window is handed came after the Stop or were sent now. */
 let stoppedFromPage: string | null = null;
+/** The turn whose reply the model last streamed here: one that then ends done says Claude Code is signed in (`answered`), where a page command's end, with no reply streamed, says nothing of it. */
+let modelAnswered: string | null = null;
 /** The turn stopped in the window whose end is not answered yet, by the key its end is posted under (`Mirror.key`): the words its answer names are those that waited at the stop, and are held. */
 let stoppedInWindow: string | null = null;
 /**
@@ -5241,7 +5443,12 @@ let endingTurn: string | null = null;
  * comes while the window's one is under way. The end of that turn reads it
  * (`failureOf`).
  */
-let failedTurn: { turn: string; words: Promise<string> } | null = null;
+let failedTurn: {
+  turn: string;
+  words: Promise<string>;
+  /** Whether Claude Code was signed out (`authentication_failed`): devcorner then says so in its own words and offers to sign it in again. */
+  signedOut: boolean;
+} | null = null;
 /** Set while a failed turn's end waits for its `StopFailure`, which may come just after `turn.complete`: calling it lets the end go on. */
 let failureArrived: (() => void) | null = null;
 
@@ -5254,7 +5461,7 @@ let failureArrived: (() => void) | null = null;
 let windowEffort: string | null = null;
 
 /** What a window chat's head says the window runs on (`runsOn` on ChatOpen and ChatParts). */
-interface WindowModel {
+interface WindowModel extends WindowSpeed {
   model: string | null;
   effort: string | null;
   /** The tokens the last response was answered over, of the model's window; null before the first. */
@@ -5263,24 +5470,540 @@ interface WindowModel {
 
 /**
  * What this window runs on now: its model, as `/model` shows it, the effort
- * its last call was sent at, and how full its context is, as the status line
- * has it. Each null when Claude Code could not say.
+ * its last call was sent at, how full its context is, as the status line
+ * has it, and the speed its last reply was served at (`windowSpeed`). Each
+ * null when Claude Code could not say.
  */
 async function windowModel($: Engine): Promise<WindowModel> {
-  const [model, usage] = await Promise.all([
+  const [model, usage, speed] = await Promise.all([
     $.session.model().catch(() => null),
     $.session.usage().catch(() => null),
+    windowSpeed($),
   ]);
   const used = usage?.context?.tokens;
   const window = usage?.context?.window;
   return {
     model: model || null,
     effort: windowEffort,
+    ...speed,
     context:
       typeof used === "number" && typeof window === "number" && window > 0
         ? { used, window }
         : null,
   };
+}
+
+// ---- The speed that served the last reply ----
+//
+// Claude Code tells a plugin neither the speed a reply was served at nor why
+// fast mode was not given (Claude Code 2.1.353: no fast-mode call or field on
+// `$`). The conversation file it writes holds each reply's raw usage, whose
+// `speed` says it (`"standard"`, `"fast"`), so the window reads the end of
+// that file, as far back as its last reply. Its format is no contract of
+// Claude Code's: a file that cannot be read, or a reply that names no speed,
+// is said as unknown, never guessed. What the window was asked for is the
+// newest of three asks: the launch's (`DEVCORNER_LAUNCH_SPEED`, which the
+// devcorner service gives the session beside its `fastMode` setting, with
+// when it wrote it, `DEVCORNER_LAUNCH_SPEED_AT`), each `/fast on|off` the
+// page ran, and each the person typed in the window, which the same file
+// records as a command row (`<command-name>/fast</command-name>` with its
+// `<command-args>`) and the window reads from what it read for the last
+// reply; the last two kept in the plugin's store under the session with when
+// they ran, so a reload or a revive keeps them. An ask is paired only with a
+// reply that began after it: until one did, the head says the change waits
+// for the next reply. The newest ask that is the window's own, typed or run
+// from the page, is said with when it ran (`chosenSpeed`, `chosenAt`), which
+// devcorner takes as the chat's newest choice when it ran after the one it
+// holds, and starts the chat's next launch at; a launch's own ask is
+// devcorner's already. Times are this machine's own clock, as the
+// conversation file's. A bare `/fast` opens Claude Code's toggle, so what it
+// asked is read from its own output (`bareFast`).
+
+/** The speed a window says its last reply was served at, and the speed it was asked for (`LaptopWindowModel` in devcorner). */
+interface WindowSpeed {
+  /** The speed besides the standard one, by Claude Code's name for it ("Fast"); null for the standard one, none served yet, or unknown. */
+  speed: string | null;
+  /** The conversation file could not say what served the last reply. */
+  speedUnknown: boolean;
+  /** Whether the session has a reply yet: before its first, nothing says what it runs at, which may be a Fast saved as Claude Code's default. */
+  replied: boolean;
+  /** The speed the window was asked for before its last reply began ("Fast", "Standard"), said only beside a speed read from a reply; null for none asked, or an ask made since (`nextSpeed`). */
+  askedSpeed: string | null;
+  /** A speed asked since the last reply began, when it is not the one that reply was served at: the change waits for the next reply. Null for none. */
+  nextSpeed: string | null;
+  /** The newest ask when it is the window's own, a `/fast` typed in it or run from the page: `fast` or `standard`. Null when the launch's is newer, or none was made. */
+  chosenSpeed: string | null;
+  /** When that ask ran (ms, this machine's clock), which devcorner takes it as its chat's choice only after; null beside none. */
+  chosenAt: number | null;
+}
+
+/** How much of the end of the conversation file is read first for the last reply; read again twice as far back while none is found. */
+const SPEED_READ_FIRST = 64 * 1024;
+
+/** How far back from its end the conversation file is read at most, as much as one `$.fs.read` reads: a reply further back than this behind tool results is said as unknown. */
+const SPEED_READ_MOST = 4 * 1024 * 1024;
+
+/** A speed as a reply's usage names it. */
+const SPEED_WORD = /^[a-z][a-z_-]{0,39}$/;
+
+/** The main loop's last reply, as the conversation file has it: its speed, and when Claude Code wrote it (ms; null when it says no time). */
+type LastReply = { speed: string; at: number | null };
+
+/**
+ * The speed the main loop's last reply was served at, as its usage names it
+ * (`"standard"`, `"fast"`), and when Claude Code wrote it, read from the end
+ * of the conversation file (`text`; `whole` when it is the whole file, else
+ * its first line, cut, is left out). A subagent's reply, an API error's and
+ * one Claude Code wrote itself are not the main loop's. `none` when the
+ * whole file holds no reply yet; `unknown` when the reply names no speed;
+ * `further` when what was read holds no reply, so more of the file is read.
+ */
+export function lastReplySpeed(
+  text: string,
+  whole: boolean,
+): LastReply | "none" | "unknown" | "further" {
+  const lines = text.split("\n");
+  if (!whole) lines.shift();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.includes('"assistant"')) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      // A line Claude Code is still writing.
+      continue;
+    }
+    const row = entry as {
+      type?: unknown;
+      isSidechain?: unknown;
+      isApiErrorMessage?: unknown;
+      timestamp?: unknown;
+      message?: { model?: unknown; usage?: unknown } | null;
+    } | null;
+    if (
+      row?.type !== "assistant" ||
+      row.isSidechain === true ||
+      row.isApiErrorMessage === true ||
+      row.message?.model === "<synthetic>"
+    )
+      continue;
+    const speed = (row.message?.usage as { speed?: unknown } | null)?.speed;
+    if (typeof speed !== "string" || !SPEED_WORD.test(speed)) return "unknown";
+    const at =
+      typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+    return { speed, at: Number.isFinite(at) ? at : null };
+  }
+  return whole ? "none" : "further";
+}
+
+/** The marker of a `/fast` command row in the conversation file, read before a line is parsed. */
+const FAST_ROW = "<command-name>/fast</command-name>";
+
+/** The marker of any command row, which ends a command's own output. */
+const COMMAND_ROW = "<command-name>";
+
+/** The marker of a local command's own output in the conversation file. */
+const COMMAND_OUT = "<local-command-stdout>";
+
+/** Claude Code's word of where `/fast` left its fast mode, in the command's own output: "Fast mode ON", "Kept Fast mode OFF". */
+const FAST_RESULT = /\bfast mode (on|off)\b/i;
+
+/**
+ * A row of the main loop's the person's side wrote (a prompt, a command, a
+ * command's output), as the conversation file has it: its words and when
+ * Claude Code wrote it (ms; null when it says no time). Null for a line that
+ * is no JSON yet, a subagent's row and any other.
+ */
+function userRow(line: string): { words: string; at: number | null } | null {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const row = entry as {
+    type?: unknown;
+    isSidechain?: unknown;
+    timestamp?: unknown;
+    message?: { content?: unknown } | null;
+  } | null;
+  if (row?.type !== "user" || row.isSidechain === true) return null;
+  const content = row.message?.content;
+  const words =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+            .map((part: { text?: unknown }) =>
+              typeof part?.text === "string" ? part.text : "",
+            )
+            .join("\n")
+        : "";
+  const at =
+    typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+  return { words, at: Number.isFinite(at) ? at : null };
+}
+
+/**
+ * Where a bare `/fast` (the row at `from` of `lines`) left fast mode: it
+ * opens Claude Code's toggle, which the person switches and confirms, or
+ * leaves as it was, so its own output says it ("Fast mode ON", "Kept Fast
+ * mode OFF"), in its row or the rows after it before the next command.
+ * The standard speed for an output that says neither, or none read: Fast
+ * bills extra, so an older Fast is never assumed.
+ */
+function bareFast(lines: readonly string[], from: number): string {
+  for (let i = from; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (i > from && line.includes(COMMAND_ROW)) break;
+    if (!line.includes(COMMAND_OUT)) continue;
+    const out = tagWords(userRow(line)?.words ?? "", "local-command-stdout");
+    if (out === null) continue;
+    const said = FAST_RESULT.exec(out)?.[1]?.toLowerCase();
+    return said === "on" ? "fast" : "standard";
+  }
+  return "standard";
+}
+
+/**
+ * The newest `/fast` the conversation file records as a command of the main
+ * loop's (`text`, as `lastReplySpeed` reads it), as an ask with when Claude
+ * Code wrote it: `/fast on` or `/fast off` by its words, a bare `/fast` by
+ * its output (`bareFast`). Null for none, words that ask neither, and a row
+ * that says no time, which no reply can be paired with.
+ */
+export function lastFastTyped(text: string, whole: boolean): SpeedAsk | null {
+  const lines = text.split("\n");
+  if (!whole) lines.shift();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.includes(FAST_ROW)) continue;
+    const row = userRow(line);
+    if (row === null || !row.words.includes(FAST_ROW) || row.at === null)
+      continue;
+    const args = tagWords(row.words, "command-args") ?? "";
+    const speed = args === "" ? bareFast(lines, i) : fastSet("fast", args);
+    if (speed === null) continue;
+    return { speed, at: row.at };
+  }
+  return null;
+}
+
+/** A speed as the page names it: Claude Code's `fast` is its "Fast"; the standard one is none. */
+function speedName(word: string): string | null {
+  if (word === "standard") return null;
+  return word === "fast" ? "Fast" : word;
+}
+
+/** A speed as the page names it beside another (`WindowSpeed.askedSpeed`, `nextSpeed`): the standard one is "Standard". */
+const askedName = (word: string) => speedName(word) ?? "Standard";
+
+/** The store key that keeps the speed the page last asked a session to run at, `fast` or `standard`, with when its `/fast` ran. */
+const askedSpeedKey = (session: string) => `askedSpeed:${session}`;
+
+/** The store key that keeps the newest `/fast on|off` typed in a session the window read, with when Claude Code recorded it. */
+const typedSpeedKey = (session: string) => `typedSpeed:${session}`;
+
+/** The speeds the window is asked for, as `/fast` and the launch say them. */
+const ASKED_SPEEDS: ReadonlySet<string> = new Set(["fast", "standard"]);
+
+/** A speed asked of the window, and when (ms, this machine's clock). */
+type SpeedAsk = { speed: string; at: number };
+
+/** A kept or given ask, read whole; null for none or one not of that shape. */
+function speedAskOf(speed: unknown, at: unknown): SpeedAsk | null {
+  const when = typeof at === "string" ? Number(at) : at;
+  return typeof speed === "string" &&
+    ASKED_SPEEDS.has(speed) &&
+    typeof when === "number" &&
+    Number.isSafeInteger(when)
+    ? { speed, at: when }
+    : null;
+}
+
+/** An ask kept in the plugin's store under `key`; null for none. */
+async function keptAsk($: Engine, key: string): Promise<SpeedAsk | null> {
+  const kept = (await $.store.get(key)) as {
+    speed?: unknown;
+    at?: unknown;
+  } | null;
+  return speedAskOf(kept?.speed, kept?.at);
+}
+
+/**
+ * Keeps the newest `/fast` typed in this session that a read found
+ * (`typed`), unless one kept is newer: a later read of the file's end may
+ * no longer reach it. The same row read again with another speed replaces
+ * it: a bare `/fast` read before Claude Code wrote its output is read as
+ * Standard (`bareFast`), and again once it did.
+ */
+async function keepTyped($: Engine, typed: SpeedAsk | null): Promise<void> {
+  if (typed === null) return;
+  const key = typedSpeedKey(await $.session.id());
+  const kept = await keptAsk($, key);
+  if (
+    kept === null ||
+    kept.at < typed.at ||
+    (kept.at === typed.at && kept.speed !== typed.speed)
+  ) {
+    await $.store.set(key, typed);
+    speedAsks += 1;
+  }
+}
+
+/**
+ * The speed this session was last asked to run at, with when and whether
+ * the window's own ask made it (a `/fast` run from the page or typed in it,
+ * `own`) or its launch's, as the devcorner service wrote it into the
+ * session's settings; null for none asked.
+ */
+async function askedSpeed(
+  $: Engine,
+): Promise<(SpeedAsk & { own: boolean }) | null> {
+  const session = await $.session.id();
+  const own = [
+    await keptAsk($, askedSpeedKey(session)),
+    await keptAsk($, typedSpeedKey(session)),
+  ].reduce<SpeedAsk | null>(
+    (newest, ask) =>
+      ask !== null && (newest === null || ask.at >= newest.at) ? ask : newest,
+    null,
+  );
+  const launch = speedAskOf(
+    await $.env.get("DEVCORNER_LAUNCH_SPEED"),
+    await $.env.get("DEVCORNER_LAUNCH_SPEED_AT"),
+  );
+  const newest =
+    own !== null && (launch === null || own.at >= launch.at)
+      ? { ...own, own: true }
+      : launch === null
+        ? null
+        : { ...launch, own: false };
+  newestAsk = newest?.speed ?? null;
+  return newest;
+}
+
+/**
+ * What served the last reply, from the end of the conversation file
+ * (`lastReplySpeed`), read further back while it holds none, with the newest
+ * `/fast` typed in what was read (`lastFastTyped`); unknown when it cannot
+ * be read.
+ */
+async function servedSpeed($: Engine): Promise<{
+  served: LastReply | "none" | "unknown";
+  typed: SpeedAsk | null;
+}> {
+  try {
+    const path = (await $.session.info()).transcriptPath;
+    if (typeof path !== "string" || path === "")
+      return { served: "unknown", typed: null };
+    const size = (await $.fs.stat(path)).size;
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
+      return { served: "unknown", typed: null };
+    for (let back = SPEED_READ_FIRST; ; back *= 2) {
+      const offset = Math.max(0, size - Math.min(back, SPEED_READ_MOST));
+      const text = String(
+        await $.fs.read(path, { offset, length: size - offset }),
+      );
+      const read = lastReplySpeed(text, offset === 0);
+      if (read !== "further" || back >= SPEED_READ_MOST)
+        return {
+          served: read === "further" ? "unknown" : read,
+          typed: lastFastTyped(text, offset === 0),
+        };
+    }
+  } catch {
+    // Not readable here: the page says the speed is unknown.
+    return { served: "unknown", typed: null };
+  }
+}
+
+/**
+ * The speed the window's last reply was served at, and beside it the speed
+ * it was asked for, by the names the page shows: the ask paired with that
+ * reply when it was made before the reply began, else, when it is not the
+ * speed served, the change the next reply takes. None of either before a
+ * first reply. And the window's own newest ask, the chat's choice.
+ */
+async function windowSpeed($: Engine): Promise<WindowSpeed> {
+  const { served, typed } = await servedSpeed($);
+  await keepTyped($, typed).catch(() => {});
+  const asked = await askedSpeed($).catch(() => null);
+  const own = asked?.own === true ? asked : null;
+  const chosen = { chosenSpeed: own?.speed ?? null, chosenAt: own?.at ?? null };
+  const none = { askedSpeed: null, nextSpeed: null, ...chosen };
+  if (served === "none")
+    return { speed: null, speedUnknown: false, replied: false, ...none };
+  if (served === "unknown")
+    return { speed: null, speedUnknown: true, replied: true, ...none };
+  const speed = speedName(served.speed);
+  if (asked === null)
+    return { speed, speedUnknown: false, replied: true, ...none };
+  // A reply that says no time is paired with no ask: which came first is
+  // not known.
+  if (served.at !== null && asked.at < served.at)
+    return {
+      speed,
+      speedUnknown: false,
+      replied: true,
+      askedSpeed: askedName(asked.speed),
+      nextSpeed: null,
+      ...chosen,
+    };
+  return {
+    speed,
+    speedUnknown: false,
+    replied: true,
+    askedSpeed: null,
+    nextSpeed: asked.speed === served.speed ? null : askedName(asked.speed),
+    ...chosen,
+  };
+}
+
+// ---- The Standard devcorner tells the window ----
+//
+// Fast bills extra, so a chat never runs at Fast after its person's newest
+// choice was Standard. While it is, devcorner answers each post of a window
+// whose post did not say its newest ask is Standard with `speed: "standard"`,
+// and queues nothing: the window runs `/fast off` itself, between turns and
+// before any page words that answer carried, when its own newest ask is not
+// Standard. Only Standard is told: a Fast lost costs nothing, and the chat's
+// head shows the speed.
+
+/**
+ * How many speed asks the window made since it loaded: a `/fast` it ran, from
+ * the page or by itself, and a `/fast` typed in it that a read of its
+ * conversation file found. A post's answer is read against the count as the
+ * post went, so one sent before the window's newest ask changed is ignored.
+ */
+let speedAsks = 0;
+
+/**
+ * The speed of the window's newest ask as last read (`askedSpeed`): `fast`,
+ * `standard`, null for none, undefined before the first read. An answer that
+ * tells Standard is acted on only while this is not Standard, so a window at
+ * Standard reads nothing more for it.
+ */
+let newestAsk: string | null | undefined = undefined;
+
+/**
+ * The count of speed asks (`speedAsks`) as the post went whose answer told
+ * the window to run at Standard, which it runs between turns
+ * (`runStandardTold`); null for none waiting.
+ */
+let standardTold: number | null = null;
+
+/** Whether the window runs `/fast off` of its own now (`runStandardTold`), which holds the page's words meanwhile. */
+let standardRuns = false;
+
+/** The window's own `/fast off` while it has not ended (`ranStandard`), as one waiting on a confirm in the window may outlast the hold, so no other is started meanwhile; null for none. */
+let standardRun: Promise<void> | null = null;
+
+/** The line a turn of the window's own `/fast off` keeps on its chat, as the window's act, never as its person's words. */
+const STANDARD_TOLD_LINE =
+  "The window ran /fast off: this chat's speed choice is Standard.";
+
+/**
+ * Reads the speed a post's answer tells the window to run at (`told`), the
+ * count of speed asks as that post went being `sent`: a Standard is kept to
+ * run between turns while the window's newest ask is not Standard, and only
+ * when no ask was made since the post went.
+ */
+function speedTold(told: unknown, sent: number): void {
+  if (told !== "standard" || sent !== speedAsks) return;
+  if (newestAsk === "standard") return;
+  standardTold = sent;
+}
+
+/**
+ * Runs the Standard a post's answer told (`standardTold`), between turns:
+ * `/fast off` with `$.command.run`, as the window's own act. Read afresh
+ * first, so a `/fast` typed in the window since the post went, which its
+ * conversation file holds, wins, and nothing runs when the window's newest
+ * ask is Standard already. What ran is kept as the window's own ask, which
+ * its next post says (`chosenSpeed`), and posted on the chat as a turn the
+ * harness began (`STANDARD_TOLD_LINE`). One that fails is tried again only
+ * once a later post's answer tells it again.
+ */
+async function runStandardTold($: Engine): Promise<void> {
+  const told = standardTold;
+  standardTold = null;
+  if (told === null || standardRun !== null) return;
+  const from = mirror;
+  const { typed } = await servedSpeed($);
+  await keepTyped($, typed).catch(() => undefined);
+  if (told !== speedAsks) return;
+  const asked = await askedSpeed($).catch(() => undefined);
+  if (asked === undefined || asked?.speed === "standard") return;
+  // Claude Code may ask its person to confirm it in the window
+  // (`CONFIRMED_BUILTINS`), where no hook sees it: the page's words wait for
+  // it only `COMMAND_DIALOG_MS`, then go on, and what it comes to is kept
+  // whenever it ends.
+  const ran = ranStandard($, from).finally(() => {
+    standardRun = null;
+  });
+  standardRun = ran;
+  let timer: { cancel(): void } | undefined;
+  const waits = await Promise.race([
+    ran.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = $.clock.after(COMMAND_DIALOG_MS, () => resolve(true));
+    }),
+  ]);
+  timer?.cancel();
+  if (waits)
+    noteTrail(
+      $,
+      "speed",
+      "/fast off waits at the laptop; the page's words go on",
+    );
+}
+
+/**
+ * Runs the window's own `/fast off` (`runStandardTold`) and keeps what it
+ * came to: the window's newest ask, which its next post says, and a turn the
+ * harness began on the chat it mirrored as it began (`from`). One Claude
+ * Code refuses is noted in the trail alone. Never rejects.
+ */
+async function ranStandard($: Engine, from: Mirror | null): Promise<void> {
+  const line = "/fast off";
+  let end: CommandEnd;
+  try {
+    const ran = await $.command.run({ command: "fast", args: "off" });
+    const at = await $.clock.now();
+    await $.store.set(askedSpeedKey(await $.session.id()), {
+      speed: "standard",
+      at,
+    });
+    speedAsks += 1;
+    newestAsk = "standard";
+    end = { text: commandOutcome(line, ran), outcome: "done" };
+  } catch (error) {
+    noteTrail($, "speed", `${line} not run: ${commandRefused(error)}`);
+    return;
+  }
+  if (mirror === null || mirror !== from) return;
+  const key = `standard-told-${speedAsks}-${await $.clock.now().catch(() => 0)}`;
+  await mirrorPost($, {
+    whole: {
+      thread: mirror.thread,
+      turn: key,
+      of: null,
+      begin: {
+        text: STANDARD_TOLD_LINE,
+        from: "harness",
+        took: [],
+        images: [],
+      },
+      parts: [],
+      join: [],
+      held: {},
+      post: 0,
+      end: { text: end.text, tools: [], steps: [], outcome: end.outcome },
+      tries: 0,
+    },
+  }).catch(() => undefined);
 }
 
 /** The store key that keeps which chat a Claude Code session mirrors, so a restart or a resume rejoins it. */
@@ -5751,8 +6474,11 @@ export function toolCall(
   const args: Record<string, string | number> = {};
   for (const [key, value] of Object.entries(toolArgs(json) ?? {}))
     if (
-      (typeof value === "string" && value.length <= LINE_ARG) ||
-      typeof value === "number"
+      // A call's text names nothing it acts on, and may be what it hands
+      // over (a message, a sign-in's code), so it stays here.
+      key !== "text" &&
+      ((typeof value === "string" && value.length <= LINE_ARG) ||
+        typeof value === "number")
     )
       args[key] = value;
   return { toolName, input: { args } };
@@ -6077,7 +6803,10 @@ async function failureWords($: Engine, error: string): Promise<string> {
  * its `StopFailure`, waited for a moment when that has not come yet, else
  * the line for a failure of no known kind.
  */
-async function failureOf($: Engine, turn: string): Promise<string> {
+async function failureOf(
+  $: Engine,
+  turn: string,
+): Promise<{ words: string; signedOut: boolean }> {
   if (failedTurn?.turn !== turn)
     await new Promise<void>((resolve) => {
       const timer = $.clock.after(FAILURE_WAIT_MS, resolve);
@@ -6089,7 +6818,9 @@ async function failureOf($: Engine, turn: string): Promise<string> {
   failureArrived = null;
   const failed = failedTurn;
   failedTurn = null;
-  return failed?.turn === turn ? failed.words : failureText(null, null, 0);
+  return failed?.turn === turn
+    ? { words: await failed.words, signedOut: failed.signedOut }
+    : { words: failureText(null, null, 0), signedOut: false };
 }
 
 /**
@@ -6209,9 +6940,20 @@ interface MirrorPayload {
     steps: MirrorStep[];
     /** `failed` for a turn an API failure ended (`failureWords`) and for a command from the page the window did not run (`commandTurn`). */
     outcome: "done" | "stopped" | "failed";
+    /** Why it failed, beside its words, when Claude Code was signed out: devcorner says so naming the laptop, and offers to sign it in again. */
+    failure?: MirrorFailure;
+    /** True when the model answered in it, so Claude Code is signed in; absent for any other end, as a page command's, which asks no model. */
+    answered?: true;
   } | null;
   /** How many of its retries failed once its turn was over. */
   tries: number;
+}
+
+/** A turn Claude Code ended signed out, as its end tells devcorner (src/hub/laptop-sign-ins.ts `TurnFailure`): `said`, what it had answered before. */
+interface MirrorFailure {
+  kind: "signed-out";
+  provider: null;
+  said: string;
 }
 
 /** Whether a post carries what devcorner must take: a beginning, parts or an end. A look or a beat carries none, and a failed one is not kept; a look is asked again by itself, bounded (`mirrorPost`). */
@@ -6241,7 +6983,12 @@ async function mirrorPost(
   what: {
     look?: boolean;
     turn?: string | null;
-    end?: { text: string; outcome: "done" | "stopped" | "failed" };
+    end?: {
+      text: string;
+      outcome: "done" | "stopped" | "failed";
+      failure?: MirrorFailure;
+      answered?: true;
+    };
     whole?: MirrorPayload;
     retry?: boolean;
     /** A look only to say the hold (`tellHolds`): none goes once a post before it said it. */
@@ -6278,6 +7025,8 @@ async function mirrorPost(
               tools: m.tools.map((tool) => ({ ...tool })),
               steps: m.steps.map((step) => ({ ...step })),
               outcome: what.end.outcome,
+              ...(what.end.failure && { failure: what.end.failure }),
+              ...(what.end.answered && { answered: what.end.answered }),
             }
           : null,
       tries: 0,
@@ -6523,6 +7272,9 @@ async function postMirror(
           .catch(() => "");
   try {
     const says = await saysOfWindow($, m, payload);
+    // Read after what the post says of the window, whose read of its asks
+    // may count one.
+    const asksSent = speedAsks;
     const holds = pageHeld !== null;
     const traced = traceSaid(began);
     const res = await postEvent(
@@ -6546,6 +7298,7 @@ async function postMirror(
       words?: unknown;
       refused?: unknown;
       answers?: unknown;
+      speed?: unknown;
       code?: unknown;
       error?: unknown;
     };
@@ -6633,6 +7386,7 @@ async function postMirror(
     if (typeof body.background === "string" && payload.of !== null)
       await backgroundFromPage($, payload.of, body.background);
     if (Array.isArray(body.answers)) takeAnswers(body.answers);
+    speedTold(body.speed, asksSent);
     if (Array.isArray(body.words)) {
       // Read first, so nothing comes between the words and what they set.
       const now = await $.clock.now();
@@ -6674,6 +7428,7 @@ async function postMirror(
       }
       if (pageWords.length > 0) void typePageWords($);
     }
+    if (standardTold !== null) void typePageWords($);
     tellHolds($);
     return true;
   } catch (error) {
@@ -6732,6 +7487,14 @@ function keepStep(m: Pick<Mirror, "steps" | "said">, part: MirrorPart): void {
   }
 }
 
+/**
+ * Whether the part of the turn under way has yet to say that it reports the
+ * end of every call of the main loop's (`data-ends`), as each does
+ * (`keepOutput`, `endLeftCalls`): said just before its first call, so a
+ * part that calls nothing posts nothing more for it.
+ */
+let endsUnsaid = false;
+
 /** Gathers the parts a chunk of the mirrored turn's response makes, its tool lines kept for the reply, and posts them soon. */
 function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
   const parts = stepParts(m, chunk);
@@ -6739,6 +7502,10 @@ function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
   for (const part of parts) {
     keepStep(m, part);
     if (part.type === "tool-input-available") {
+      if (endsUnsaid) {
+        endsUnsaid = false;
+        m.parts.push({ type: "data-ends" });
+      }
       const tool: MirrorTool = {
         name: part.toolName,
         input: part.input,
@@ -6773,6 +7540,7 @@ function beginPart(
   m.said = [];
   m.open = null;
   m.tool = null;
+  endsUnsaid = true;
   // A chat opened since the list last changed is sent it with its turn.
   mirrorTasks($);
   void mirrorPost($, {});
@@ -6968,6 +7736,7 @@ function leaveMirror(): void {
   movedFromPage = null;
   carryingOn = false;
   pageWords = [];
+  standardTold = null;
   takenAlone.clear();
   handedFromPage.clear();
   pageTextReady.clear();
@@ -8049,9 +8818,9 @@ export function endedAtStop(
  * Keeps what a call of the main loop's printed, so its page shows it as it
  * comes and its kept reply shows it once the turn ends: the part the page
  * draws under the call (`tool-output-available`), and the call's own output
- * in the reply its end carries (`MirrorTool.output`). A subagent's calls are
- * not the chat's, and a call that printed nothing the page shows tells it
- * nothing.
+ * in the reply its end carries (`MirrorTool.output`). A call that printed
+ * nothing the page shows tells it only that it ended (`data-tool-end`). A
+ * subagent's calls are not the chat's.
  */
 function keepOutput(
   $: Engine,
@@ -8069,20 +8838,39 @@ function keepOutput(
   if (m === null || e.agent_id !== undefined || id === "" || !mainCalls.has(id))
     return;
   const name = typeof e.tool_name === "string" ? e.tool_name : "";
+  // A failure with no words of why still says it failed.
   const output = failed
-    ? cutToolText(typeof e.error === "string" ? e.error : "")
+    ? cutToolText(typeof e.error === "string" ? e.error : "") ||
+      "It failed and said nothing of why."
     : toolOutput(name, e.tool_response);
   mainCalls.delete(id);
   const tool = callOutputs.get(id);
   callOutputs.delete(id);
-  if (output === null || output === "") return;
-  if (tool !== undefined) tool.output = output;
-  m.parts.push({
-    type: "tool-output-available",
-    toolCallId: id,
-    output,
-    isError: failed,
-  });
+  if (output === null || output === "")
+    m.parts.push({ type: "data-tool-end", data: { toolCallId: id } });
+  else {
+    if (tool !== undefined) tool.output = output;
+    m.parts.push({
+      type: "tool-output-available",
+      toolCallId: id,
+      output,
+      isError: failed,
+    });
+  }
+  mirrorSoon($);
+}
+
+/**
+ * Tells the page that each call of the main loop's last step whose result
+ * never came (one whose permission was denied) ended, as the main loop goes
+ * on to its next step: Claude Code runs a step's calls to their end before
+ * it. A turn's end needs none, as it ends every call on the page.
+ */
+function endLeftCalls($: Engine): void {
+  const m = mirror;
+  if (m === null || mainCalls.size === 0) return;
+  for (const id of mainCalls)
+    m.parts.push({ type: "data-tool-end", data: { toolCallId: id } });
   mirrorSoon($);
 }
 
@@ -8408,10 +9196,11 @@ async function pageText(
  */
 async function typePageWords($: Engine): Promise<void> {
   const waiting = () =>
-    (pageWords.length > 0 || movedFromPage !== null) &&
+    (pageWords.length > 0 || movedFromPage !== null || standardTold !== null) &&
     backgroundedFromPage === null &&
     commandFromPage === null &&
     shellFromPage === null &&
+    !standardRuns &&
     pageHeld === null &&
     endingTurn === null &&
     !fetchingPage;
@@ -8454,6 +9243,18 @@ async function typePageWords($: Engine): Promise<void> {
   // do after the settle (`typedHolding`): a second call that passed the check
   // before them must not take another message meanwhile.
   if (!waiting() || typedHolding(now)) return;
+  // A Standard devcorner told goes before the page's words its answer
+  // carried, so none of them runs at Fast.
+  if (standardTold !== null) {
+    standardRuns = true;
+    try {
+      await runStandardTold($);
+    } finally {
+      standardRuns = false;
+    }
+    void typePageWords($);
+    return;
+  }
   // After a move to the background from the page, the note goes with the
   // next words typed, or alone first when none waits or a command is next.
   if (
@@ -8811,6 +9612,7 @@ const PAGE_BUILTINS: ReadonlySet<string> = new Set([
   "context",
   "model",
   "effort",
+  "fast",
   "reload-plugins",
   "restart",
   "plugin",
@@ -8826,6 +9628,7 @@ const PAGE_BUILTINS: ReadonlySet<string> = new Set([
  * test/laptop-chats.test.ts keeps equal to this.
  */
 const PAGE_FORMS: ReadonlyMap<string, RegExp> = new Map([
+  ["fast", /^(?:on|off)$/i],
   ["plugin", /^market(?:place)?\s+update\s+[a-z0-9][\w.-]*$/i],
 ]);
 
@@ -8901,6 +9704,18 @@ const EFFORT_LEVELS: ReadonlySet<string> = new Set([
   "xhigh",
   "max",
 ]);
+
+/**
+ * The speed a command the window ran asks for: `fast` for `/fast on`,
+ * `standard` for `/fast off`, else null. devcorner reads a page's `/fast` by
+ * the same cases (`fastChosen`, src/hub/laptop-commands.ts), which both
+ * tests hold.
+ */
+export function fastSet(name: string, args: string): string | null {
+  const word = args.trim().toLowerCase();
+  if (name !== "fast") return null;
+  return word === "on" ? "fast" : word === "off" ? "standard" : null;
+}
 
 /**
  * The effort a command the window ran sets: the level `/effort <level>`
@@ -9919,6 +10734,18 @@ async function runOnce(
     // The effort is known only from a model call (`turn.step`), so the one
     // `/effort` set is what the chat's head is told now, with this post.
     windowEffort = effortSet(running.name, args) ?? windowEffort;
+    // What the page asked for is kept for the session with when it ran, so
+    // the head pairs it only with a reply that began after it.
+    const fast = fastSet(running.name, args);
+    if (fast !== null) {
+      speedAsks += 1;
+      newestAsk = fast;
+      const at = await $.clock.now();
+      await $.session
+        .id()
+        .then((id) => $.store.set(askedSpeedKey(id), { speed: fast, at }))
+        .catch(() => {});
+    }
     return { text: commandOutcome(line, ran), outcome: "done" };
   } catch (error) {
     // Handed over and no turn took it: no turn will, so its end says why.
@@ -9954,8 +10781,12 @@ async function runOnce(
 // (`dialogOnPage`), never a silent wait.
 
 /** The built-ins of `PAGE_BUILTINS` Claude Code may ask its person to confirm in the window before they run. */
-const CONFIRMED_BUILTINS: ReadonlySet<string> = new Set(["model", "effort"]);
-/** How long a page's `/model` or `/effort` may run before the page is told the window waits on its person: either ends at once unless Claude Code asks to confirm it. */
+const CONFIRMED_BUILTINS: ReadonlySet<string> = new Set([
+  "model",
+  "effort",
+  "fast",
+]);
+/** How long a page's `/model`, `/effort` or `/fast` may run before the page is told the window waits on its person: each ends at once unless Claude Code asks to confirm it. */
 export const COMMAND_DIALOG_MS = 3_000;
 /** The page's answer to a switch held back that keeps the window's model, as Claude Code's dialog words it. */
 export const SWITCH_NO = "No, go back";
@@ -10065,7 +10896,10 @@ async function dialogOnPage(
     hold: {
       kind: "dialog",
       tool: `/${running.name}`,
-      label: `Claude Code asks there to confirm ${line}, as the switch re-reads the whole conversation`,
+      label:
+        running.name === "fast"
+          ? `Claude Code asks there to confirm ${line}`
+          : `Claude Code asks there to confirm ${line}, as the switch re-reads the whole conversation`,
       background: false,
     },
     told: false,
@@ -10103,14 +10937,17 @@ async function mirrorOpened(
   // Nothing of a chat the window mirrored before goes into this one.
   leaveMirror();
   // Its held request hears for the window now, with the chat's state: the
-  // helper's socket would take its wakes past it (`listen`). While a helper
-  // ran, nothing else asked (`hold` and `carryOn` leave to it), and one
-  // stopped here hands nothing back as one that ends does, so the asking
-  // starts again below, once the chat is mirrored: an idle window holds with
-  // it. Without that, a window that rejoined its chat at a reload heard
-  // nothing until its next turn, and its chat lapsed offline. One stopped
-  // before its child started left its caller to hold, which it does.
-  const parked = listener?.running === true;
+  // helper's socket would take its wakes past it (`listen`), and a hold
+  // already out names no chat, so devcorner tells it nothing of the chat's
+  // words until it runs out. So the asking starts again below, once the chat
+  // is mirrored, whatever had the window before: a running helper (stopped
+  // here, it hands nothing back as one that ends does), a hold without the
+  // chat (a newer hold makes its answer count for nothing), or the poll's
+  // timer after a hold that failed or answered at once. Left to any of them,
+  // the chat's first words wait up to a minute, or until the window's next
+  // turn. Only a helper stopped before its child started is left alone: its
+  // caller holds, with the chat, as `listen` answers false.
+  const starting = listener !== null && listener.running !== true;
   stopListening();
   mirror = {
     thread: body.chat.thread,
@@ -10139,10 +10976,15 @@ async function mirrorOpened(
     lookTries: 0,
   };
   // A hold put off before (one that failed or answered at once while no chat
-  // was mirrored) would put off the chat's, which is what keeps it online:
-  // the next ask holds, at once after a helper, else at the poll's next.
+  // was mirrored) would put off the chat's, which is what keeps it online.
   holdAfter = 0;
-  if (parked) askIn($, 0, true);
+  // Only where the asking runs at all (`startAsking`): never in a plain -p
+  // run, which a resume's rejoin opens too.
+  // `askAfter` is not waited out, as `startAsking` does: a launched session's
+  // first hold is refused before devcorner knows its conversation, and that
+  // refusal's backoff is what the opening is here to get past. The ask costs
+  // one status read.
+  if (!starting && (await draws($).catch(() => false))) askIn($, 0, true);
   void $.session
     .id()
     .then((id) => $.store.set(mirroredKey(id), body.chat!.thread))
@@ -10865,7 +11707,7 @@ export const LOCAL_CLI_ONLY =
   "Local subagents need Claude Code's command line on this machine; use the Agent tool here.";
 /** A machine with no hook token: signed in through a connector alone, or not at all. */
 export const LOCAL_SIGNED_OUT =
-  "Local subagents need this machine signed in to devcorner: run /dc login, or ask Claude to sign it in.";
+  "Local subagents need this machine signed in to devcorner: run /dc login, then approve its code in your browser.";
 /** A cloud session, never signed in: its plugin runs no child, and a retry goes the same way. */
 export const LOCAL_IN_CLOUD =
   "A cloud session runs no local subagents, and calling again goes the same way: use the Agent tool here.";
@@ -11987,6 +12829,7 @@ export const register: Register = (on) => {
           $,
           typeof failure.error === "string" ? failure.error : "unknown",
         ),
+        signedOut: failure.error === "authentication_failed",
       };
       failureArrived?.();
     }
@@ -12016,6 +12859,16 @@ export const register: Register = (on) => {
     }
     return ran;
   });
+  // devcorner's tools signed out in this window (`AUTHENTICATE`): the model's
+  // call of Claude Code's authenticate in their place says so to devcorner,
+  // and one of devcorner's own tools answering says they are back.
+  on("tool.call", { tool: DEVCORNER_TOOL }, async ($, e, next) => {
+    const ran = await next(e);
+    if (AUTHENTICATE.test(e.tool)) toolsSeen($, true);
+    else if (ran.deny === undefined && ran.isError !== true)
+      toolsSeen($, false);
+    return ran;
+  }).catch(($, e, next) => next(e));
   on("classic.PostToolUse", async ($, e, next) => {
     if (e.agent_id === undefined) {
       // What the call printed, kept before the turn that follows tells the page.
@@ -12032,7 +12885,7 @@ export const register: Register = (on) => {
       if (ended !== null) runningWork.delete(ended);
       endHold($, e.tool_use_id);
     }
-    return toastHandOvers($, await next(e));
+    return toldToolsOut(e.tool_name, toastHandOvers($, await next(e)));
   });
   on("classic.PostToolUseFailure", async ($, e, next) => {
     if (e.agent_id === undefined) {
@@ -12041,7 +12894,7 @@ export const register: Register = (on) => {
       if (agentCalls.delete(e.tool_use_id)) runningWork.delete(e.tool_use_id);
       endHold($, e.tool_use_id);
     }
-    return next(e);
+    return toldToolsOut(e.tool_name, await next(e));
   });
   on("classic.UserPromptSubmit", async ($, e, next) =>
     toastHandOvers($, await next(e)),
@@ -12157,8 +13010,13 @@ export const register: Register = (on) => {
     } catch {
       /* stay silent */
     }
-    // The hooks' copy of the machine's token is made what the store says.
-    if (!directed) await syncHandOver($).catch(() => {});
+    // The hooks' copy of the machine's token is made what the store says,
+    // and the headers helper is handed DEVCORNER_TOKEN, which it cannot see.
+    if (!directed)
+      await Promise.all([
+        syncHandOver($).catch(() => {}),
+        syncEnvHandOver($).catch(() => {}),
+      ]);
     // Local children's leftovers: a Pi a killed launcher left, and files
     // past their 24 hours.
     void sweepAtStart($).catch((error: unknown) =>
@@ -12170,8 +13028,10 @@ export const register: Register = (on) => {
     // With no token, delivery is off: said, and offered once (dc-t576).
     if (!directed) void offerDelivery($);
     forgetSession();
-    // A start, a reload's among them, says this plugin's version again.
+    // A start, a reload's among them, says this plugin's version again,
+    // and whether devcorner's tools are signed out here.
     pluginTaken = null;
+    toolsTaken = null;
     void sweepReloadKept($);
     // A session's first reading is due, whatever an earlier one wrote.
     capacityCarried = null;
@@ -12292,7 +13152,13 @@ export const register: Register = (on) => {
     // call's, and its run is a part of the turn under way.
     if (e.agentId !== undefined) return next(e);
     stopAsking();
-    if (mirror === null) await rejoinForTurn($);
+    if (mirror === null) {
+      await rejoinForTurn($);
+      // A rejoin taken meanwhile set a timer to ask again (`mirrorOpened`);
+      // cancel it if it has not fired, as the call above did the one before.
+      // An ask already running reads `turn` first and returns.
+      stopAsking();
+    }
     // A turn begins the holds again: its session may be tied to a live one,
     // and its start is a fresh attempt after a window chat's hold failed or
     // answered at once in a row. Only that backoff: a held request left to
@@ -12401,6 +13267,7 @@ export const register: Register = (on) => {
     // and a subagent call of them that never came back (its permission
     // denied) runs no more.
     if (e.agentId === undefined) {
+      if (mirror?.turn === e.turnId) endLeftCalls($);
       endHolds($);
       endAgentCalls();
     }
@@ -12408,7 +13275,10 @@ export const register: Register = (on) => {
     if (going !== null) nextPart($, going);
     for await (const chunk of next(e)) {
       const m = mirrored();
-      if (m !== null) mirrorChunk($, m, chunk);
+      if (m !== null) {
+        modelAnswered = m.turn;
+        mirrorChunk($, m, chunk);
+      }
       yield chunk;
     }
     // A response that ended with no stop of its own leaves nothing open for
@@ -12498,15 +13368,28 @@ export const register: Register = (on) => {
               ? {
                   text:
                     answer.trim() === ""
-                      ? failure
-                      : `${answer.trimEnd()}\n\n${failure}`,
+                      ? failure.words
+                      : `${answer.trimEnd()}\n\n${failure.words}`,
                   outcome: "failed",
+                  // Signed out: devcorner says so naming the laptop, and
+                  // offers to sign Claude Code in again from the page.
+                  ...(failure.signedOut && {
+                    failure: {
+                      kind: "signed-out",
+                      provider: null,
+                      said: answer,
+                    },
+                  }),
                 }
               : moved !== null
                 ? { text: withMovedLine(answer, moved.labels), outcome: "done" }
                 : {
                     text: answer,
                     outcome: e.isAborted === true ? "stopped" : "done",
+                    // The model answered: Claude Code is signed in here, so
+                    // devcorner asks for no sign-in any more.
+                    ...(e.isAborted !== true &&
+                      modelAnswered === e.turnId && { answered: true }),
                   },
         });
         mirror.turn = null;

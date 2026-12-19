@@ -62,6 +62,13 @@ export function statusEvent(e: {
   waitingChat: boolean;
   light: boolean;
   delivery: string | null;
+  /**
+   * Whether devcorner's own MCP tools are signed out in the window, said
+   * until devcorner says it back: "out" once the model called Claude Code's
+   * `authenticate` tool in their place, "in" once one answered or the
+   * plugin loaded again. Absent from a harness that cannot tell.
+   */
+  tools?: "out" | "in" | null;
 }) {
   return {
     hook_event_name: "Status",
@@ -79,6 +86,7 @@ export function statusEvent(e: {
     ...(e.waitingChat ? { waitingChat: true } : {}),
     ...(e.light ? { light: true } : {}),
     ...(e.delivery !== null ? { delivery: e.delivery } : {}),
+    ...(e.tools ? { tools: e.tools } : {}),
   };
 }
 
@@ -94,11 +102,16 @@ export function waitEvent(e: {
   aside: string | null;
   cursor: string | undefined;
   cursors: string[];
+  /** This computer's id (`computerFile`), which a Claude Code window and the devcorner service say; null or absent where none is kept. */
+  computer?: string | null;
 }) {
   return {
     hook_event_name: "Wait",
     session_id: e.sessionId,
     timeout: e.timeout,
+    // The computer it runs on: a laptop whose windows and service signed in
+    // apart is one machine by it.
+    ...(e.computer ? { computer: e.computer } : {}),
     // The window chat it mirrors, which only this copy keeps online, and
     // the turn it still owes devcorner.
     ...(e.mirror !== null ? { mirror: e.mirror } : {}),

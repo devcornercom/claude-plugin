@@ -25,6 +25,9 @@ import {
   autoMemoryLookup,
   LOCAL_MEMORY_LINE,
   STARTER,
+  fastSet,
+  lastFastTyped,
+  lastReplySpeed,
   FINISHER,
   DEVCORNER_TOOL,
   CALL_CLAIM_AGAIN_MS,
@@ -124,6 +127,10 @@ import {
   readDeviceCode,
   signedOutText,
   tokenFile,
+  credentialFile,
+  envTokenFile,
+  AUTHENTICATE,
+  TOOLS_OUT_LINE,
   tokenKey,
   whoText,
   PAUSE_LINE,
@@ -143,6 +150,7 @@ import {
   wokenOf,
 } from "./wakes";
 import {
+  COMPUTER_ID_SCRIPT,
   DOWN_MS,
   UPDATING_GRACE_MS,
   UPDATING_LINE,
@@ -428,6 +436,10 @@ const STORE_KEY = tokenKey("http://dc.test");
 /** What the hooks' file holds for it: the token, then the devcorner it is for. */
 const HANDED = handedText(machineToken, "http://dc.test");
 const handedFile = "/home/ann/.cache/devcorner/token";
+/** Where the headers helper keeps the machine's MCP credential (hooks/mcp-headers.sh). */
+const credentialPath = "/home/ann/.cache/devcorner/mcp-credential";
+/** What it keeps: the credential, the devcorner, the hook token's sha256 and when it runs out. */
+const HELPER_KEPT = `dcm_${"c".repeat(43)}\nhttp://dc.test\n${"0".repeat(64)}\n9999999999\n`;
 /** Where the store keeps the code the world's devcorner gave. */
 const CODE_KEY = codeKey("http://dc.test");
 
@@ -450,6 +462,8 @@ function world(
   on: On,
   options: {
     token?: boolean;
+    /** DEVCORNER_TOKEN, in place of the world's own stand-in. */
+    envToken?: string;
     surfaces?: number;
     hold?: boolean;
     /** A home folder, where the hooks' marker is kept (dc-t173). */
@@ -482,6 +496,8 @@ function world(
     node?: string;
     /** Awaited before `node --version` answers, so a test can act while the helper is still starting. */
     beforeVersion?: () => Promise<void> | undefined;
+    /** More of the environment, as a launch's settings give it. */
+    env?: Record<string, string>;
   } = {},
 ) {
   const beforeNow = options.beforeNow;
@@ -515,10 +531,13 @@ function world(
   on("store.keys", async () => ({ value: [...stored.keys()] }));
   const variables: Record<string, string> = {
     DEVCORNER_URL: "http://dc.test",
-    ...(options.token === false ? {} : { DEVCORNER_TOKEN: "dch_test" }),
+    ...(options.token === false
+      ? {}
+      : { DEVCORNER_TOKEN: options.envToken ?? "dch_test" }),
     ...(options.home ? { HOME: options.home } : {}),
     ...(options.remote ? { CLAUDE_CODE_REMOTE: "true" } : {}),
     ...(options.terminal ?? LINKING_TERMINAL),
+    ...options.env,
   };
   // The environment, as mock.env answers it, but for a read the test makes
   // fail once (`seen.envFails`, dc-t577).
@@ -632,6 +651,8 @@ function world(
     } as { exitCode: number; stdout: string; stderr: string },
     /** Files other than the markers, by path: the token handed to the hooks. */
     files: new Map<string, string>(options.files ?? []),
+    /** The conversation file `$.session.info()` names; null for none. */
+    transcriptPath: null as string | null,
     /** The token each Status read carried. */
     statusTokens: [] as string[],
     /** A tool the model calls answers with an error. */
@@ -758,9 +779,19 @@ function world(
     value: seen.writes.some((w) => w.path === e.path) || seen.files.has(e.path),
   }));
   on("fs.read", async (_$, e) => {
+    const whole = seen.files.get(e.path);
+    if (whole === undefined) return { deny: "missing" };
+    const at = e.offset ?? 0;
+    const text = whole.slice(
+      at,
+      e.length === undefined ? undefined : at + e.length,
+    );
+    return { value: e.as === "bytes" ? { base64: btoa(text) } : text };
+  });
+  on("fs.stat", async (_$, e) => {
     const text = seen.files.get(e.path);
     if (text === undefined) return { deny: "missing" };
-    return { value: e.as === "bytes" ? { base64: btoa(text) } : text };
+    return { value: { size: text.length } as never };
   });
   on("http.fetch", async (_$, e) => {
     const sent = JSON.parse(e.init?.body ?? "{}");
@@ -954,7 +985,8 @@ function world(
         typeof answer === "object" &&
         typeof sent.branch !== "string" &&
         sent.claim === undefined &&
-        sent.plugin === undefined
+        sent.plugin === undefined &&
+        sent.tools === undefined
         ? {
             light: true,
             repo: answer.repo,
@@ -964,9 +996,13 @@ function world(
             waitingChat: answer.waitingChat ?? null,
             waitingChatAt: answer.waitingChatAt ?? null,
           }
-        : typeof sent.branch === "string" && seen.takesBranch
-          ? { ...answer, branch: sent.branch }
-          : answer,
+        : {
+            ...(typeof sent.branch === "string" && seen.takesBranch
+              ? { ...answer, branch: sent.branch }
+              : answer),
+            // What the window said of devcorner's tools, said back as kept.
+            ...(typeof sent.tools === "string" ? { tools: sent.tools } : {}),
+          },
     );
     return { value: { status: 200, ok: true, headers: {}, text } };
   });
@@ -1099,6 +1135,18 @@ function world(
       seen.files.set(e.argv[4]!, String(answer.body));
       return ran(0, "", "");
     }
+    // This computer's id (COMPUTER_ID_SCRIPT, which test/plugin-core.test.ts
+    // runs for real): what its file holds.
+    if (e.argv[0] === "sh" && e.argv[2] === COMPUTER_ID_SCRIPT)
+      return {
+        value: {
+          exitCode: 0,
+          stdout: seen.files.get(e.argv[4]!) ?? "",
+          stderr: "",
+          isStdoutTruncated: false,
+          isStderrTruncated: false,
+        },
+      };
     // The hand-over to the hooks (a shell that writes standard input to its
     // file) and its removal, as the files they leave.
     if (e.argv[0] === "sh") seen.files.set(e.argv[4]!, e.init?.stdin ?? "");
@@ -1240,6 +1288,9 @@ function world(
     value: { rateLimits: seen.limits, context: seen.context } as any,
   }));
   on("session.model", async () => ({ value: seen.model }));
+  on("session.info", async () => ({
+    value: { transcriptPath: seen.transcriptPath } as never,
+  }));
   on("turn.start", async (_$, e) => ({ turnId: e.turnId }));
   on("turn.step", async function* (_$, e) {
     for (const chunk of seen.chunks) yield chunk;
@@ -2278,6 +2329,18 @@ describe("the window's own sockets", () => {
 describe("the held request", () => {
   const wake = (id: string) => JSON.stringify({ wake: "dc-s7", id });
 
+  test("each says this computer's id, which the devcorner program keeps too, so the laptop is one machine however it signed in", async ($, on) => {
+    const laptop = "0123456789abcdef0123456789abcdef";
+    const { clock, seen } = world(on, {
+      hold: true,
+      home: "/home/ann",
+      files: [["/home/ann/.devcorner/computer", `${laptop}\n`]],
+    });
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.waitBodies[0]).toMatchObject({ computer: laptop });
+  });
+
   test("an idle stretch opens one held request at a time, with no status beside them", async ($, on) => {
     const { clock, seen } = world(on, { hold: true });
     await $.session.start(START);
@@ -3182,7 +3245,7 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
   const login = ($: Parameters<TestBody>[0]) =>
     $.command.run({ command: "dc", args: "login" });
 
-  test("with no token the row says to /dc login or ask Claude, has nothing to press, and nothing asks devcorner for a code", async ($, on) => {
+  test("with no token the row says to /dc login and approve in the browser, has nothing to press, and nothing asks devcorner for a code", async ($, on) => {
     const { clock, seen, stored } = world(on, {
       token: false,
       home: "/home/ann",
@@ -3190,7 +3253,7 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     await $.session.start(START);
     await flush(clock);
     expect(await rowText($)).toBe(
-      "● devcorner · not signed in · /dc login, or ask Claude to sign it in",
+      "● devcorner · not signed in · /dc login, then approve its code in your browser",
     );
     expect((await drawn($)).buttons).toBe(0);
     // No status is asked with no token, and no code until a sign-in begins:
@@ -3238,7 +3301,7 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     expect(stored.get(offeredKey("http://dc.test"))).toBe(true);
     expect(seen.logs[0]).toBe(DELIVERY_OFF);
     expect(seen.logs[1]).toMatch(
-      /^devcorner: this is the plugin's first run on this machine, so it began \/dc login for you\. Open http:\/\/dc\.test\/device\?code=KQ4F-9XZT\nand approve the code KQ4F-9XZT, .* \/dc logout stops it\.$/s,
+      /^devcorner: this is the plugin's first run on this machine, so it began \/dc login for you\. Open http:\/\/dc\.test\/device\?code=KQ4F-9XZT\nand approve the code KQ4F-9XZT in your browser: .* \/dc logout stops it\.$/s,
     );
     // The line above the prompt shows the code to approve.
     expect(await rowText($)).toContain("KQ4F-9XZT");
@@ -3704,7 +3767,7 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     await flush(clock);
     expect(seen.pollBodies).toHaveLength(2);
     expect(await rowText($)).toBe(
-      "● devcorner · sign-in was denied on the page · /dc login, or ask Claude to sign it in",
+      "● devcorner · sign-in was denied on the page · /dc login, then approve its code in your browser",
     );
     expect((await drawn($)).buttons).toBe(0);
     expect(stored.get(STORE_KEY)).toBe(undefined);
@@ -3745,7 +3808,7 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     await clock.advance(30_000);
     expect(seen.pollBodies).toEqual([]);
     expect(await rowText($)).toBe(
-      "● devcorner · not signed in · /dc login, or ask Claude to sign it in",
+      "● devcorner · not signed in · /dc login, then approve its code in your browser",
     );
     expect(stored.get(CODE_KEY)).toMatchObject({ user_code: "KQ4F-9XZT" });
     // With no sign-in under way, it says only that the machine is not in.
@@ -3772,12 +3835,15 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     expect(seen.deviceAsks).toEqual([]);
   });
 
-  test("/dc logout revokes the machine's token on devcorner and forgets it here", async ($, on) => {
+  test("/dc logout revokes the machine's token on devcorner and forgets it here, with the MCP credential the headers helper kept", async ($, on) => {
     const { clock, seen, stored } = world(on, {
       token: false,
       home: "/home/ann",
       store: { [STORE_KEY]: machineToken },
-      files: [[handedFile, HANDED]],
+      files: [
+        [handedFile, HANDED],
+        [credentialPath, HELPER_KEPT],
+      ],
     });
     seen.answer = WHOLE;
     await $.session.start(START);
@@ -3788,7 +3854,67 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     expect(seen.events).toEqual([{ name: "SignOut", token: machineToken }]);
     expect(stored.get(STORE_KEY)).toBe(undefined);
     expect(seen.files.has(handedFile)).toBe(false);
+    expect(seen.files.has(credentialPath)).toBe(false);
     expect(await rowText($)).toContain("not signed in");
+  });
+
+  test("with no sign-in of its own, the plugin uses the one the devcorner program kept: /dc login asks nothing, and /dc logout names what ends it", async ($, on) => {
+    const program = `dch_${"l".repeat(43)}`;
+    const { clock, seen } = world(on, {
+      token: false,
+      home: "/home/ann",
+      files: [["/home/ann/.devcorner/token", `${program}\nhttp://dc.test\n`]],
+    });
+    seen.answer = WHOLE;
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.statusTokens.at(-1)).toBe(program);
+    expect(
+      said(await $.command.run({ command: "dc", args: "login" })),
+    ).toContain("through the devcorner program (devcorner login)");
+    expect(seen.deviceAsks).toEqual([]);
+    const out = said(await $.command.run({ command: "dc", args: "logout" }));
+    expect(out).toContain("devcorner logout in a terminal ends it");
+    // It is the program's to end: nothing is revoked or forgotten here.
+    expect(seen.events).toEqual([]);
+    expect(seen.files.has("/home/ann/.devcorner/token")).toBe(true);
+  });
+
+  test("a store with no token never speaks as the devcorner program's sign-in while the hooks hold another store's", async ($, on) => {
+    const program = `dch_${"l".repeat(43)}`;
+    // A --plugin-dir copy whose own store is empty: its hooks send the
+    // token another copy handed them, before the program's, so the module
+    // holds none rather than speak as a second sign-in.
+    const { clock, seen } = world(on, {
+      token: false,
+      home: "/home/ann",
+      files: [
+        [handedFile, HANDED],
+        ["/home/ann/.devcorner/token", `${program}\nhttp://dc.test\n`],
+      ],
+    });
+    seen.answer = WHOLE;
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.statusTokens).not.toContain(program);
+    expect(await rowText($)).toContain("not signed in");
+  });
+
+  test("the devcorner program's sign-in kept for another devcorner is never sent", async ($, on) => {
+    const { clock, seen } = world(on, {
+      token: false,
+      home: "/home/ann",
+      files: [
+        [
+          "/home/ann/.devcorner/token",
+          `dch_${"l".repeat(43)}\nhttps://elsewhere.example\n`,
+        ],
+      ],
+    });
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.asks).toBe(0);
+    expect(seen.statusTokens).toEqual([]);
   });
 
   test("/dc logout leaves a DEVCORNER_TOKEN from the environment alone", async ($, on) => {
@@ -3800,20 +3926,22 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     expect(seen.events).toEqual([]);
   });
 
-  test("a machine revoked on the connections page is signed out, and its token forgotten", async ($, on) => {
+  test("a machine revoked on the connections page is signed out, and its token forgotten, with the MCP credential the headers helper kept", async ($, on) => {
     const { clock, seen, stored } = world(on, {
       token: false,
       home: "/home/ann",
       store: { [STORE_KEY]: machineToken },
+      files: [[credentialPath, HELPER_KEPT]],
     });
     seen.answer = "refused";
     await $.session.start(START);
     await flush(clock);
     expect(await rowText($)).toBe(
-      "● devcorner · this machine was signed out · /dc login, or ask Claude to sign it in",
+      "● devcorner · this machine was signed out · /dc login, then approve its code in your browser",
     );
     expect((await drawn($)).buttons).toBe(0);
     expect(stored.get(STORE_KEY)).toBe(undefined);
+    expect(seen.files.has(credentialPath)).toBe(false);
   });
 
   test("a session's start hands the stored token to the hooks", async ($, on) => {
@@ -3869,6 +3997,49 @@ describe("signing this machine in from Claude Code (dc-t224)", () => {
     await $.command.run({ command: "dc", args: "logout" });
     expect(stored.get(STORE_KEY)).toBe(undefined);
     expect(seen.files.get(handedFile)).toBe(other);
+  });
+
+  test("a machine signed in with DEVCORNER_TOKEN alone hands it to the headers helper, owner-only, and never to the hooks' file", async ($, on) => {
+    const envFile = "/home/ann/.cache/devcorner/env-token";
+    const { clock, seen } = world(on, {
+      envToken: machineToken,
+      home: "/home/ann",
+    });
+    seen.answer = WHOLE;
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.files.get(envFile)).toBe(HANDED);
+    expect(seen.files.has(handedFile)).toBe(false);
+    const handed = seen.runs.find(
+      (r) => r.argv[0] === "sh" && r.argv.includes(envFile),
+    )!;
+    expect(handed.argv[2]).toContain("umask 077");
+    expect(handed.argv.join(" ")).not.toContain(machineToken);
+    // Held already, a later start writes nothing.
+    const writes = seen.runs.length;
+    await $.session.start(START);
+    await flush(clock);
+    expect(
+      seen.runs
+        .slice(writes)
+        .filter((r) => r.argv[0] === "sh" && r.argv.includes(envFile)),
+    ).toEqual([]);
+    expect(envTokenFile({ state: "/s" })).toBe("/s/env-token");
+  });
+
+  test("a start without DEVCORNER_TOKEN takes the helper's copy of it back", async ($, on) => {
+    const envFile = "/home/ann/.cache/devcorner/env-token";
+    const { clock, seen } = world(on, {
+      token: false,
+      home: "/home/ann",
+      store: { [STORE_KEY]: machineToken },
+      files: [[envFile, handedText(`dch_${"e".repeat(43)}`, "http://dc.test")]],
+    });
+    seen.answer = WHOLE;
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.files.has(envFile)).toBe(false);
+    expect(seen.files.get(handedFile)).toBe(HANDED);
   });
 
   test("/dc says which person and which machine this is, when devcorner says", async ($, on) => {
@@ -3977,6 +4148,8 @@ describe("the sign-in's words (dc-t224)", () => {
     );
     expect(tokenFile({ state: "/s", home: "/home/ann" })).toBe("/s/token");
     expect(tokenFile({})).toBeUndefined();
+    expect(credentialFile({ home: "/home/ann" })).toBe(credentialPath);
+    expect(credentialFile({ state: "/s" })).toBe("/s/mcp-credential");
     expect(markerFile("c1", { home: "/home/ann" })).toBe(
       "/home/ann/.cache/devcorner/waiting/c1.waiting",
     );
@@ -3999,13 +4172,13 @@ describe("the sign-in's words (dc-t224)", () => {
 
   test("signedOutText says why", () => {
     expect(signedOutText({ step: "out" })).toBe(
-      "devcorner · not signed in · /dc login, or ask Claude to sign it in",
+      "devcorner · not signed in · /dc login, then approve its code in your browser",
     );
     expect(signedOutText({ step: "out", why: "failed", detail: "x" })).toBe(
-      "devcorner · could not sign in: x · /dc login, or ask Claude to sign it in",
+      "devcorner · could not sign in: x · /dc login, then approve its code in your browser",
     );
     expect(signedOutText({ step: "out", why: "expired" })).toBe(
-      "devcorner · the code expired before it was approved · /dc login, or ask Claude to sign it in",
+      "devcorner · the code expired before it was approved · /dc login, then approve its code in your browser",
     );
   });
 });
@@ -6816,7 +6989,8 @@ describe("a window chat's mirror", () => {
 
   test("a tool call's line is short: devcorner's tools with their short arguments, any other by one short label", () => {
     // devcorner's own tool by its name, its short arguments for devcorner to
-    // name what it acts on; a long one (a body) is not sent.
+    // name what it acts on; a long one (a body) is not sent, nor its text,
+    // however short (a sign-in's code).
     expect(
       toolCall(
         "mcp__plugin_devcorner_devcorner__workspace",
@@ -6825,6 +6999,7 @@ describe("a window chat's mirror", () => {
           action: "coordinator",
           project: "web",
           number: 4,
+          text: "pasted-code-7f3a",
           body: "x".repeat(201),
           rules: { on: true },
         }),
@@ -7022,6 +7197,7 @@ describe("a window chat's mirror", () => {
       tools?: boolean;
       background?: boolean;
       terminal?: Record<string, string>;
+      env?: Record<string, string>;
     } = {},
   ) => {
     const w = world(on, options);
@@ -7102,6 +7278,8 @@ describe("a window chat's mirror", () => {
         { type: "text-start", id: "b1" },
         { type: "text-delta", id: "b1", delta: "Running." },
         { type: "text-end", id: "b1" },
+        // Just before its first call: it reports each call's end.
+        { type: "data-ends" },
         {
           type: "tool-input-available",
           toolCallId: "toolu_1",
@@ -7121,6 +7299,75 @@ describe("a window chat's mirror", () => {
         outcome: "done",
       },
     });
+  });
+
+  test("each call of the main loop has its end told while the turn runs: one that printed nothing by its result, one with no result as the next step begins", async ($, on) => {
+    on("classic.PostToolUse", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    seen.chatAnswers.push("held");
+    await $.turn.start({ text: "fetch, then write", turnId: "t1" });
+    await flush(clock);
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"git fetch -q"}' },
+      { kind: "tool", index: 1, id: "toolu_2", name: "Write" },
+      { kind: "input", index: 1, json: '{"file_path":"a.ts","content":"x"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    // The fetch printed nothing; the write's permission was denied, so no
+    // result of it comes.
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "git fetch -q" },
+      tool_response: { stdout: "", stderr: "" },
+      tool_use_id: "toolu_1",
+    });
+    seen.chunks = [{ kind: "text", index: 0, text: "Could not write." }];
+    await stream($, { turnId: "t1" });
+    seen.heldChats.shift()!({ status: 200, body: { ok: true } });
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    const sent = parts(seen).flatMap(
+      (post) => post.parts as { type: string }[],
+    );
+    expect(sent[0]).toEqual({ type: "data-ends" });
+    expect(
+      sent.filter(
+        (part) =>
+          part.type !== "text-delta" &&
+          part.type !== "text-start" &&
+          part.type !== "text-end",
+      ),
+    ).toEqual([
+      { type: "data-ends" },
+      expect.objectContaining({
+        type: "tool-input-available",
+        toolCallId: "toolu_1",
+      }),
+      expect.objectContaining({
+        type: "tool-input-available",
+        toolCallId: "toolu_2",
+      }),
+      { type: "data-tool-end", data: { toolCallId: "toolu_1" } },
+      { type: "data-tool-end", data: { toolCallId: "toolu_2" } },
+    ]);
+    // Neither is drawn as printed text, nor kept as an output.
+    await $.turn.complete({ ...done("t1"), answer: "Could not write." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: {
+        tools: [
+          { name: "Bash", input: { label: "git fetch -q" } },
+          { name: "Write", input: { label: "a.ts" } },
+        ],
+      },
+    });
+    expect(
+      (parts(seen).at(-1)!.end as { tools: object[] }).tools.every(
+        (tool) => !("output" in tool),
+      ),
+    ).toBe(true);
   });
 
   test("an opening and a turn's beginning and end say what the window runs on, its effort read off the main loop's calls", async ($, on) => {
@@ -7933,6 +8180,54 @@ describe("a window chat's mirror", () => {
       expect(end.text).not.toContain("raw body");
     });
 
+    test("one Claude Code ended signed out says so beside its words, with what it had said, for devcorner's own line", async ($, on) => {
+      on("classic.StopFailure", async () => ({}));
+      const { clock, seen } = await mirrored($, on);
+      await $.turn.start({ text: "go on", turnId: "t1" });
+      await $.classic.StopFailure({ error: "authentication_failed" } as never);
+      await $.turn.complete({
+        ...done("t1"),
+        answer: "Reading the cart.",
+        reason: "error" as const,
+      });
+      await flush(clock);
+      expect(parts(seen).find((p) => p.end !== undefined)!.end).toMatchObject({
+        text: `Reading the cart.\n\n${failureText("authentication_failed", null, 0)}`,
+        outcome: "failed",
+        failure: {
+          kind: "signed-out",
+          provider: null,
+          said: "Reading the cart.",
+        },
+      });
+      // Any other failure says none.
+      await $.turn.start({ text: "go", turnId: "t2" });
+      await $.classic.StopFailure({ error: "overloaded" } as never);
+      await $.turn.complete({ ...done("t2"), reason: "error" as const });
+      await flush(clock);
+      expect(
+        parts(seen).find((p) => p.turn === "t2" && p.end !== undefined)!.end,
+      ).not.toHaveProperty("failure");
+    });
+
+    test("a turn says its model answered only once a reply streamed in it and it ended done, so a command's end never says Claude Code is signed in", async ($, on) => {
+      on("classic.StopFailure", async () => ({}));
+      const { clock, seen } = await mirrored($, on);
+      seen.chunks = [{ kind: "text", text: "Done.", index: 0 }];
+      const endOf = async (turnId: string, streamed: boolean, end = {}) => {
+        await $.turn.start({ text: "go on", turnId });
+        if (streamed) await stream($, { turnId });
+        await $.turn.complete({ ...done(turnId), answer: "Done.", ...end });
+        await flush(clock);
+        return parts(seen).find((p) => p.turn === turnId && p.end != null)!.end;
+      };
+      expect(await endOf("t1", true)).toMatchObject({ answered: true });
+      expect(await endOf("t2", false)).not.toHaveProperty("answered");
+      expect(await endOf("t3", true, { isAborted: true })).not.toHaveProperty(
+        "answered",
+      );
+    });
+
     test("one with nothing said is only its line, by the kind of failure, and a kind of no words of its own gets the general line", async ($, on) => {
       on("classic.StopFailure", async () => ({}));
       const { clock, seen } = await mirrored($, on);
@@ -8435,7 +8730,8 @@ describe("a window chat's mirror", () => {
   });
 
   test("the row names the window chat the window mirrors, live or reconnecting, and nothing once mirroring is off", async ($, on) => {
-    const { clock, seen } = await mirrored($, on);
+    // devcorner holds the chat's request, so the window is reached.
+    const { clock, seen } = await mirrored($, on, { hold: true });
     seen.answer = { ...base, known: true } as Status;
     await clock.advance(IDLE_MS);
     await flush(clock);
@@ -10430,6 +10726,7 @@ describe("a window chat's mirror", () => {
       value: [
         { name: "context", description: "", source: "builtin" },
         { name: "effort", description: "", source: "builtin" },
+        { name: "fast", description: "", source: "builtin" },
         { name: "simplify", description: "", source: "builtin" },
         { name: "plugin", description: "", source: "builtin" },
         { name: "hello", description: "", source: "user" },
@@ -10526,6 +10823,586 @@ describe("a window chat's mirror", () => {
     expect(post("c1")).toMatchObject({ runsOn: { effort: "high" } });
     // Another command leaves it as it was.
     expect(post("c2")).toMatchObject({ runsOn: { effort: "high" } });
+  });
+
+  /** A line of Claude Code's conversation file: a reply of the main loop's, its usage naming `speed` (none when undefined). */
+  const replyLine = (speed?: string, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        model: "claude-opus-5-5",
+        usage:
+          speed === undefined
+            ? { input_tokens: 4, output_tokens: 34 }
+            : { input_tokens: 4, output_tokens: 34, speed },
+      },
+      ...extra,
+    });
+  const userLine = JSON.stringify({ type: "user", message: { content: "hi" } });
+
+  /** A time in the conversation file, by the test clock's ms: long before it starts, or long after. */
+  const BEFORE = new Date(500).toISOString();
+  const AFTER = new Date(9_000_000_000).toISOString();
+
+  test("the speed of the last reply is the main loop's last reply's, never a subagent's or an error's, and unknown when it names none", () => {
+    expect(lastReplySpeed(`${userLine}\n`, true)).toBe("none");
+    expect(
+      lastReplySpeed(
+        [userLine, replyLine("fast", { timestamp: AFTER }), userLine].join(
+          "\n",
+        ),
+        true,
+      ),
+    ).toEqual({ speed: "fast", at: 9_000_000_000 });
+    expect(
+      lastReplySpeed(
+        [
+          replyLine("fast"),
+          replyLine("standard", { isSidechain: true }),
+          JSON.stringify({
+            type: "assistant",
+            isApiErrorMessage: true,
+            message: { model: "<synthetic>", usage: { input_tokens: 0 } },
+          }),
+        ].join("\n"),
+        true,
+      ),
+    ).toEqual({ speed: "fast", at: null });
+    expect(
+      lastReplySpeed([replyLine("fast"), replyLine()].join("\n"), true),
+    ).toBe("unknown");
+    // A line Claude Code is still writing is passed over.
+    expect(
+      lastReplySpeed(
+        [replyLine("standard"), '{"type":"assistant","mess'].join("\n"),
+        true,
+      ),
+    ).toEqual({ speed: "standard", at: null });
+    // Of a long file only its end is read, and its first line, cut there,
+    // is not: a reply not found in it is looked for further back, never
+    // "none yet".
+    expect(
+      lastReplySpeed([replyLine("fast"), userLine].join("\n"), false),
+    ).toBe("further");
+  });
+
+  /** A `/fast` the person typed in the window, as the conversation file records a command (Claude Code 2.1.353 writes `/model` and `/effort` so). */
+  const fastLine = (
+    args: string,
+    at: number,
+    extra: Record<string, unknown> = {},
+  ) =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: `<command-name>/fast</command-name>\n<command-message>fast</command-message>\n<command-args>${args}</command-args>`,
+      },
+      timestamp: new Date(at).toISOString(),
+      ...extra,
+    });
+
+  /** A local command's own output, as the conversation file records it after the command (inferred: Claude Code 2.1.353 holds "Kept Fast mode ON" among its words). */
+  const outLine = (words: string, at: number) =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: `<local-command-stdout>${words}</local-command-stdout>`,
+      },
+      timestamp: new Date(at).toISOString(),
+    });
+
+  test("the newest /fast the conversation file records is an ask with when it was typed, never a subagent's or one with no time", () => {
+    expect(
+      lastFastTyped(
+        [
+          fastLine("on", 1_000),
+          replyLine("fast"),
+          fastLine("off", 2_000),
+          userLine,
+        ].join("\n"),
+        true,
+      ),
+    ).toEqual({ speed: "standard", at: 2_000 });
+    expect(
+      lastFastTyped(
+        [
+          fastLine("on", 1_000),
+          fastLine("toggle", 3_000),
+          fastLine("off", 4_000, { isSidechain: true }),
+          JSON.stringify({
+            type: "user",
+            message: {
+              content:
+                "<command-name>/fast</command-name><command-args>off</command-args>",
+            },
+          }),
+        ].join("\n"),
+        true,
+      ),
+    ).toEqual({ speed: "fast", at: 1_000 });
+    expect(
+      lastFastTyped([userLine, replyLine("fast")].join("\n"), true),
+    ).toBeNull();
+    // Of a long file's end, its first line, cut there, is not read.
+    expect(
+      lastFastTyped([fastLine("on", 1_000), userLine].join("\n"), false),
+    ).toBeNull();
+  });
+
+  test("a bare /fast, Claude Code's toggle, asks what its own output says, and the standard speed when it says neither or none is read", () => {
+    const bare = (...after: string[]) =>
+      lastFastTyped(
+        [fastLine("off", 1_000), fastLine("", 2_000), ...after].join("\n"),
+        true,
+      );
+    expect(bare(outLine("Fast mode ON", 2_100))).toEqual({
+      speed: "fast",
+      at: 2_000,
+    });
+    expect(bare(outLine("Kept Fast mode ON", 2_100))?.speed).toBe("fast");
+    expect(bare(outLine("Fast mode OFF", 2_100))?.speed).toBe("standard");
+    expect(bare(outLine("Kept Fast mode OFF", 2_100))?.speed).toBe("standard");
+    // None read yet, or one that says neither: never an older Fast.
+    expect(bare()).toEqual({ speed: "standard", at: 2_000 });
+    expect(bare(outLine("Something else", 2_100))?.speed).toBe("standard");
+    // Output after the next command is that command's.
+    expect(
+      bare(fastLine("on", 3_000), outLine("Fast mode OFF", 3_100)),
+    ).toEqual({ speed: "fast", at: 3_000 });
+    expect(
+      bare(
+        JSON.stringify({
+          type: "user",
+          message: {
+            content:
+              "<command-name>/model</command-name><command-args>opus</command-args>",
+          },
+          timestamp: new Date(2_050).toISOString(),
+        }),
+        outLine("Fast mode ON", 2_100),
+      )?.speed,
+    ).toBe("standard");
+  });
+
+  test("a /fast its window ran is read by the same cases as devcorner reads the page's", () => {
+    // The same cases as test/laptop-chats.test.ts holds for devcorner's
+    // `fastChosen` (src/hub/laptop-commands.ts).
+    const cases: [string, string, string | null][] = [
+      ["fast", "on", "fast"],
+      ["fast", " OFF ", "standard"],
+      ["fast", "On", "fast"],
+      ["fast", "", null],
+      ["fast", "toggle", null],
+      ["fast", "on now", null],
+      ["effort", "on", null],
+    ];
+    for (const [name, args, speed] of cases)
+      expect(fastSet(name, args)).toBe(speed);
+  });
+
+  test("a /fast typed in the window newer than the launch's ask is the ask the head pairs and the chat's choice, kept for its session", async ($, on) => {
+    const { clock, seen, stored } = await mirrored($, on, {
+      env: {
+        DEVCORNER_LAUNCH_SPEED: "fast",
+        DEVCORNER_LAUNCH_SPEED_AT: "990000",
+      },
+    });
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    seen.files.set(path, replyLine("fast", { timestamp: BEFORE }));
+    await $.turn.start({ text: "go", turnId: "t1" });
+    await flush(clock);
+    // The launch's ask is devcorner's own: no choice of the window's.
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { speed: "Fast", chosenSpeed: null, chosenAt: null },
+    });
+    seen.files.set(
+      path,
+      [
+        replyLine("fast", { timestamp: BEFORE }),
+        fastLine("off", 1_000_000),
+        userLine,
+        replyLine("standard", { timestamp: AFTER }),
+      ].join("\n"),
+    );
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: {
+        speed: null,
+        askedSpeed: "Standard",
+        nextSpeed: null,
+        chosenSpeed: "standard",
+        chosenAt: 1_000_000,
+      },
+    });
+    expect(stored.get("typedSpeed:conversation-1")).toEqual({
+      speed: "standard",
+      at: 1_000_000,
+    });
+    // Read again once the file's end no longer reaches it, it is still kept.
+    seen.files.set(path, replyLine("standard", { timestamp: AFTER }));
+    await $.turn.start({ text: "more", turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { askedSpeed: "Standard", chosenSpeed: "standard" },
+    });
+  });
+
+  test("a bare /fast typed in the window, read before Claude Code wrote its output, is read again once it did", async ($, on) => {
+    const { clock, seen, stored } = await mirrored($, on);
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    const before = [
+      replyLine("standard", { timestamp: BEFORE }),
+      fastLine("", 1_000_000),
+    ];
+    seen.files.set(path, before.join("\n"));
+    await $.turn.start({ text: "go", turnId: "t1" });
+    await flush(clock);
+    expect(stored.get("typedSpeed:conversation-1")).toEqual({
+      speed: "standard",
+      at: 1_000_000,
+    });
+    seen.files.set(
+      path,
+      [...before, outLine("Fast mode ON", 1_000_100)].join("\n"),
+    );
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(stored.get("typedSpeed:conversation-1")).toEqual({
+      speed: "fast",
+      at: 1_000_000,
+    });
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { chosenSpeed: "fast", chosenAt: 1_000_000 },
+    });
+  });
+
+  test("a reply further back than the first read, behind long tool results, is still found", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    const result = JSON.stringify({
+      type: "user",
+      message: { content: "x".repeat(200 * 1024) },
+    });
+    seen.files.set(
+      path,
+      [userLine, replyLine("fast"), result, result, ""].join("\n"),
+    );
+    await $.turn.start({ text: "go", turnId: "t1" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { speed: "Fast", speedUnknown: false },
+    });
+  });
+
+  test("an opening and a turn's end say the speed the last reply was served at, read from the conversation file, and the speed the launch asked before it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, {
+      env: {
+        DEVCORNER_LAUNCH_SPEED: "fast",
+        DEVCORNER_LAUNCH_SPEED_AT: "990000",
+      },
+    });
+    // Claude Code named no conversation file: unknown, never standard.
+    expect(seen.chats[0]).toMatchObject({
+      hook_event_name: "ChatOpen",
+      runsOn: {
+        speed: null,
+        speedUnknown: true,
+        askedSpeed: null,
+        nextSpeed: null,
+      },
+    });
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    seen.files.set(path, `${userLine}\n`);
+    await $.turn.start({ text: "go", turnId: "t1" });
+    await flush(clock);
+    // No reply yet: nothing to say of either.
+    expect(parts(seen).at(-1)).toMatchObject({
+      begin: { text: "go" },
+      runsOn: { speed: null, speedUnknown: false, askedSpeed: null },
+    });
+    seen.files.set(
+      path,
+      [userLine, replyLine("standard", { timestamp: AFTER }), ""].join("\n"),
+    );
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    // Fast was asked at the launch, before the reply, and the standard speed
+    // served.
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: { text: "Done." },
+      runsOn: {
+        speed: null,
+        speedUnknown: false,
+        askedSpeed: "Fast",
+        nextSpeed: null,
+      },
+    });
+    await $.turn.start({ text: "again", turnId: "t2" });
+    seen.files.set(
+      path,
+      [
+        userLine,
+        replyLine("standard", { timestamp: AFTER }),
+        userLine,
+        replyLine("fast", { timestamp: AFTER }),
+      ].join("\n"),
+    );
+    await $.turn.complete({ ...done("t2"), answer: "Faster." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: { text: "Faster." },
+      runsOn: { speed: "Fast", speedUnknown: false, askedSpeed: "Fast" },
+    });
+  });
+
+  test("a launch's ask newer than the last reply, as a revive's, waits for the next reply", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, {
+      env: {
+        DEVCORNER_LAUNCH_SPEED: "standard",
+        DEVCORNER_LAUNCH_SPEED_AT: "990000",
+      },
+    });
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    seen.files.set(path, replyLine("fast", { timestamp: BEFORE }));
+    await $.turn.start({ text: "go", turnId: "t1" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { speed: "Fast", askedSpeed: null, nextSpeed: "Standard" },
+    });
+  });
+
+  test("a /fast the page ran waits for a reply that began after it, kept for its session with when it ran", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen, stored } = await mirrored($, on);
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    seen.files.set(path, replyLine("standard", { timestamp: BEFORE }));
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [command("c1", "fast", "on")] },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([{ command: "fast", args: "on" }]);
+    expect(stored.get("askedSpeed:conversation-1")).toEqual({
+      speed: "fast",
+      at: expect.any(Number),
+    });
+    // The reply the head has read began before the ask: the change waits
+    // for the next reply, never "Fast asked" beside it.
+    expect(parts(seen).find((p) => p.turn === "page-command-c1")).toMatchObject(
+      {
+        runsOn: {
+          speed: null,
+          speedUnknown: false,
+          askedSpeed: null,
+          nextSpeed: "Fast",
+        },
+      },
+    );
+    // The next reply began after it, and served at Fast.
+    seen.files.set(
+      path,
+      [
+        replyLine("standard", { timestamp: BEFORE }),
+        userLine,
+        replyLine("fast", { timestamp: AFTER }),
+      ].join("\n"),
+    );
+    await $.turn.start({ text: "more", turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: {
+        speed: "Fast",
+        askedSpeed: "Fast",
+        nextSpeed: null,
+        // The page's ask the window ran is its own: the chat's choice,
+        // with when it ran.
+        chosenSpeed: "fast",
+        chosenAt: expect.any(Number),
+      },
+    });
+  });
+
+  test("a bare /fast from the page, which opens Claude Code's toggle in the window, is not run", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [command("c1", "fast")] },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([]);
+    expect(parts(seen).find((p) => p.turn === "page-command-c1")).toMatchObject(
+      { end: { outcome: "failed" } },
+    );
+  });
+
+  /** A window chat launched at Fast whose last reply was served at it. */
+  const atFast = async ($: Parameters<TestBody>[0], on: On) => {
+    const window = commands(on);
+    const w = await mirrored($, on, {
+      env: {
+        DEVCORNER_LAUNCH_SPEED: "fast",
+        DEVCORNER_LAUNCH_SPEED_AT: "990000",
+      },
+    });
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    w.seen.transcriptPath = path;
+    w.seen.files.set(path, replyLine("fast", { timestamp: BEFORE }));
+    return { ...w, window, path };
+  };
+  /** The turns the window began of its own, as the chat keeps them. */
+  const ownActs = (seen: { chats: Record<string, unknown>[] }) =>
+    parts(seen).filter(
+      (p) => (p.begin as { from?: string } | null)?.from === "harness",
+    );
+
+  test("a Standard devcorner tells runs /fast off between turns, before the words its answer carried, as the window's own act, which its next post says", async ($, on) => {
+    const { clock, seen, stored, window } = await atFast($, on);
+    window.answers.fast = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        speed: "standard",
+        words: [{ key: "w1", text: "push it" }],
+      },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([{ command: "fast", args: "off" }]);
+    const typed = () => seen.submitted.some((text) => text.endsWith("push it"));
+    expect(typed()).toBe(false);
+    window.held.shift()!({});
+    await flush(clock);
+    expect(typed()).toBe(true);
+    expect(stored.get("askedSpeed:conversation-1")).toEqual({
+      speed: "standard",
+      at: expect.any(Number),
+    });
+    expect(ownActs(seen)).toMatchObject([
+      {
+        begin: {
+          text: "The window ran /fast off: this chat's speed choice is Standard.",
+        },
+        end: { outcome: "done" },
+        runsOn: { chosenSpeed: "standard" },
+      },
+    ]);
+    // Its newest ask is Standard now: a later answer that tells it again
+    // runs nothing.
+    await $.turn.start({ text: "push it", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    await $.turn.complete({ ...done("t2"), answer: "Pushed." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(1);
+  });
+
+  test("a /fast off Claude Code holds for a confirm in the window holds the page's words only COMMAND_DIALOG_MS, and is kept once it runs", async ($, on) => {
+    const { clock, seen, window } = await atFast($, on);
+    window.answers.fast = "held";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        speed: "standard",
+        words: [{ key: "w1", text: "push it" }],
+      },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    const typed = () => seen.submitted.some((text) => text.endsWith("push it"));
+    expect(typed()).toBe(false);
+    await clock.advance(COMMAND_DIALOG_MS);
+    await flush(clock);
+    expect(typed()).toBe(true);
+    // No other starts while it waits, though a later answer tells it again.
+    await $.turn.start({ text: "push it", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    await $.turn.complete({ ...done("t2"), answer: "Pushed." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(1);
+    window.held.shift()!({});
+    await flush(clock);
+    expect(ownActs(seen)).toMatchObject([{ end: { outcome: "done" } }]);
+  });
+
+  test("a /fast off the window could not run is tried again at a later post's answer, and never posted as run", async ($, on) => {
+    const { clock, seen, window } = await atFast($, on);
+    window.answers.fast = "fast mode is not available";
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([{ command: "fast", args: "off" }]);
+    expect(ownActs(seen)).toEqual([]);
+    // Nothing more runs until an answer tells it again.
+    await clock.advance(60_000);
+    expect(window.ran).toHaveLength(1);
+    delete window.answers.fast;
+    await $.turn.start({ text: "again", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    await $.turn.complete({ ...done("t2"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(2);
+    expect(ownActs(seen)).toHaveLength(1);
+  });
+
+  test("a Standard told in answer to a post sent before a Fast was typed in the window is not run", async ($, on) => {
+    const { clock, seen, window, path } = await atFast($, on);
+    // devcorner answers the turn's beginning with Standard; the person types
+    // `/fast on` in the window after it went.
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.files.set(
+      path,
+      [
+        replyLine("fast", { timestamp: BEFORE }),
+        fastLine("on", 1_000_000),
+      ].join("\n"),
+    );
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([]);
+    expect(ownActs(seen)).toEqual([]);
   });
 
   test("a marketplace's update from the page runs only for a marketplace the window has, and says what Claude Code answered", async ($, on) => {
@@ -11289,7 +12166,9 @@ describe("a window chat's mirror", () => {
   test("a stop frame ends an idle window's session at once, with no turn to abort, and leaves the hold loop", async ($, on) => {
     const ran = ending(on);
     const { clock, seen } = await mirrored($, on, { hold: true });
-    expect(seen.waitBodies).toHaveLength(1);
+    // The start's hold, and the chat's that its opening holds at once.
+    expect(seen.waitBodies).toHaveLength(2);
+    expect(seen.waitBodies.at(-1)).toMatchObject({ mirror: { turn: null } });
     seen.held.pop()!(JSON.stringify({ stop: "me-k3" }));
     await flush(clock);
     expect(ran).toEqual(["exit"]);
@@ -11302,7 +12181,7 @@ describe("a window chat's mirror", () => {
     // answer with the same stop again, and no second `/exit` or toast.
     await clock.advance(5 * IDLE_MS);
     await flush(clock);
-    expect(seen.waitBodies).toHaveLength(1);
+    expect(seen.waitBodies).toHaveLength(2);
     expect(ran).toEqual(["exit"]);
     expect(seen.toasts).toHaveLength(2);
     await $.turn.start({ text: "more", turnId: "t2" });
@@ -11619,29 +12498,78 @@ describe("a window chat's mirror", () => {
     });
   });
 
-  test("a chat's mirroring clears a hold put off before it, so the poll's next ask holds", async ($, on) => {
+  test("a chat opened after a hold failed holds with the chat at once, not at the poll's next ask", async ($, on) => {
     // No node runs the helper: the window holds a request of its own.
     const { clock, seen } = world(on, { hold: true });
     await $.session.start(START);
     await flush(clock);
     expect(seen.waitBodies).toHaveLength(1);
-    // The hold fails at once while no chat is mirrored, so the next one is
-    // put off: the poll has the window until then.
-    seen.held.shift()!(HELD_FAILED);
+    // The hold fails at once while no chat is mirrored, as a launch's session
+    // devcorner does not know yet is refused: the poll has the window a
+    // minute, and the next hold is put off further still.
+    seen.held.shift()!(JSON.stringify({ session: null }));
     await flush(clock);
     expect(seen.waitBodies).toHaveLength(1);
     seen.chatAnswers.push(OPENED);
-    await $.command.run({ command: "dc", args: "chat" } as never);
+    await $.command.run({ command: "dc", args: "chat --launch 7" } as never);
     await flush(clock);
     expect(seen.chats[0]).toMatchObject({ hook_event_name: "ChatOpen" });
-    // The poll's next ask holds with the chat, though the put-off time has
-    // not come: the chat's hold is what keeps it online.
-    await clock.advance(DOWN_MS);
-    await flush(clock);
+    // The chat's hold is what hears its page's words: it opens as the
+    // window becomes the chat's, with no clock moved.
     expect(seen.waitBodies).toHaveLength(2);
     expect(seen.waitBodies.at(-1)).toMatchObject({
       mirror: { generation: seen.chats[0]!.generation, turn: null },
     });
+  });
+
+  test("a rejoin taken while a hold without the chat is out holds with the chat at once", async ($, on) => {
+    // No node runs the helper: a restart's, revive's or reload's start holds
+    // a request of its own while its rejoin is on the way.
+    const { clock, seen } = world(on, {
+      hold: true,
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.chatAnswers.push("held");
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(1);
+    expect(seen.waitBodies[0]!.mirror).toBeUndefined();
+    // That hold names no chat, so devcorner would tell it nothing of the
+    // chat's words until it ran out: the rejoin holds afresh with the chat.
+    seen.heldChats.shift()!(OPENED);
+    await flush(clock);
+    expect(seen.chats[0]).toMatchObject({
+      hook_event_name: "ChatOpen",
+      rejoin: true,
+    });
+    expect(seen.waitBodies).toHaveLength(2);
+    expect(seen.waitBodies.at(-1)).toMatchObject({
+      mirror: { generation: seen.chats[0]!.generation, turn: null },
+    });
+    // The hold without the chat counts for nothing once it answers.
+    seen.held.shift()!("{}");
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(2);
+  });
+
+  test("a plain -p run that rejoins its chat holds nothing and asks nothing on a timer", async ($, on) => {
+    const { clock, seen } = world(on, {
+      surfaces: 0,
+      hold: true,
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.chats[0]).toMatchObject({
+      hook_event_name: "ChatOpen",
+      rejoin: true,
+    });
+    const asks = seen.asks;
+    await clock.advance(5 * IDLE_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(0);
+    expect(seen.asks).toBe(asks);
   });
 
   test("a rejoin says what the resumed window runs on, so the chat's head shows its model before its next turn", async ($, on) => {
@@ -14098,6 +15026,86 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     } as never);
     expect(launched.text).not.toContain("/rename");
     expect(launched.text).toContain(PAUSE_LINE);
+  });
+});
+
+describe("devcorner's tools signed out in this window", () => {
+  const AUTHENTICATE_CALL = "mcp__plugin_devcorner_devcorner__authenticate";
+
+  test("Claude Code's authenticate in their place is said on a Status until devcorner takes it, and a devcorner tool's answer says they are back", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.answer = { ...waiting(0, null), plugin: PLUGIN_VERSION };
+    on("tool.call", async () => ({ result: "ok" }));
+    await $.session.start(START);
+    await flush(clock);
+    // A new copy says they answer, once.
+    expect(seen.statusBodies[0]!.tools).toBe("in");
+    await $.command.run({ command: "dc", args: "now" });
+    await flush(clock);
+    expect(seen.statusBodies.at(-1)!.tools).toBeUndefined();
+
+    // Another server's authenticate is no word on devcorner's.
+    await $.tool.call({ tool: "mcp__linear__authenticate" });
+    await flush(clock);
+    expect(seen.statusBodies.some((b) => b.tools === "out")).toBe(false);
+
+    const asked = seen.statusBodies.length;
+    await $.tool.call({ tool: AUTHENTICATE_CALL });
+    await flush(clock);
+    // Said at once, and no more once taken.
+    expect(seen.statusBodies.length).toBeGreaterThan(asked);
+    expect(seen.statusBodies.at(-1)!.tools).toBe("out");
+    await $.command.run({ command: "dc", args: "now" });
+    await flush(clock);
+    expect(seen.statusBodies.at(-1)!.tools).toBeUndefined();
+
+    await $.tool.call({ tool: "mcp__plugin_devcorner_devcorner__board" });
+    await flush(clock);
+    expect(seen.statusBodies.at(-1)!.tools).toBe("in");
+  });
+
+  test("the model is told after its call, and a call that failed tells it too", async ($, on) => {
+    world(on);
+    on("classic.PostToolUse", async () => ({}));
+    on("classic.PostToolUseFailure", async () => ({}));
+    const done = await $.classic.PostToolUse({
+      tool_name: AUTHENTICATE_CALL,
+      tool_input: {},
+      tool_response: {},
+      tool_use_id: "toolu_a",
+    });
+    expect(done.additionalContext).toContain(TOOLS_OUT_LINE);
+    const failed = await $.classic.PostToolUseFailure({
+      tool_name: AUTHENTICATE_CALL,
+      tool_input: {},
+      error: "No terminal is attached",
+      tool_use_id: "toolu_b",
+    } as never);
+    expect(
+      (failed as { additionalContext?: string[] }).additionalContext,
+    ).toContain(TOOLS_OUT_LINE);
+    const other = await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      tool_response: {},
+      tool_use_id: "toolu_c",
+    });
+    expect(other.additionalContext ?? []).not.toContain(TOOLS_OUT_LINE);
+  });
+
+  test("names Claude Code's authenticate for devcorner's server under any of its names, and no other tool", () => {
+    for (const tool of [
+      AUTHENTICATE_CALL,
+      "mcp__devcorner__authenticate",
+      "mcp__claude_ai_Devcorner__authenticate",
+    ])
+      expect(AUTHENTICATE.test(tool), tool).toBe(true);
+    for (const tool of [
+      "mcp__linear__authenticate",
+      "mcp__plugin_devcorner_devcorner__start",
+      "authenticate",
+    ])
+      expect(AUTHENTICATE.test(tool), tool).toBe(false);
   });
 });
 

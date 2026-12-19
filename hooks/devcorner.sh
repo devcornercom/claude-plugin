@@ -94,8 +94,10 @@
 # DEVCORNER_TOKEN, which a person makes on devcorner's connections page,
 # /settings/connections, and sets themselves; else the one the plugin's
 # module was given when this machine signed in from Claude Code (dc-t224:
-# /dc login, or Claude through its own connection). The module keeps that one in its own
-# store and hands it to these hooks as one file readable by its owner alone,
+# /dc login, or Claude through its own connection); else the one the
+# devcorner program kept at `devcorner login` (~/.devcorner/token). The
+# module keeps the plugin's own in its own store and hands it to these
+# hooks as one file readable by its owner alone,
 # in their folder beside the markers (`tokenFile` in register.tsx), which it
 # removes at sign-out. With no token this does nothing, since it could not
 # say whose conversation it is; the module says so instead, at each
@@ -133,19 +135,30 @@ if [ "$event" = SessionStart ] && [ -z "${2:-}" ] &&
   echo "export DEVCORNER_LAUNCH=" >>"$CLAUDE_ENV_FILE" 2>/dev/null || :
 fi
 
-if [ -z "$token" ]; then
-  # The file holds the token, then the devcorner that made it: it is sent
-  # only to that one.
-  token_file="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/token"
+# Sets `token` to the hook token file $1 keeps for this devcorner, else to
+# nothing. The file holds the token, then the devcorner that made it: it is
+# sent only to that one, and only of a hook token's shape: dch_ and 43
+# letters of base64url.
+kept_token() {
+  token=
   token_url=
-  [ -r "$token_file" ] && { read -r token && read -r token_url; } <"$token_file"
+  [ -r "$1" ] && { read -r token && read -r token_url; } <"$1"
   [ "$token_url" = "${url%/}" ] || token=
-  # Only a hook token's shape is sent: dch_ and 43 letters of base64url.
   case $token in
   dch_*[!A-Za-z0-9_-]*) token= ;;
   dch_*) [ ${#token} -eq 47 ] || token= ;;
   *) token= ;;
   esac
+}
+
+if [ -z "$token" ]; then
+  token_file="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/token"
+  kept_token "$token_file"
+  # With none of the plugin's own, the sign-in the devcorner program kept
+  # (`devcorner login`, `launcherTokenFile` in its hook-token.mjs), by the
+  # same rule: a laptop signed in once is one sign-in for its service and
+  # its windows.
+  [ -n "$token" ] || [ -z "${HOME:-}" ] || kept_token "$HOME/.devcorner/token"
 fi
 
 [ -n "$token" ] || exit 0

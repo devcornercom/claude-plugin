@@ -6,7 +6,8 @@
       "headers": {
         "X-Devcorner-Launch": "${DEVCORNER_LAUNCH:-}",
         "X-Devcorner-Forward": "${DEVCORNER_FORWARD:-}"
-      }
+      },
+      "headersHelper": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/mcp-headers.sh\""
     }
   }
 }

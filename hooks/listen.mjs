@@ -14,7 +14,8 @@
 // Plain JavaScript with Node's own fetch and WebSocket (Node 22 or later), no
 // dependency, run by its path with no shell, so it runs alike on macOS,
 // Linux and Windows. What it needs comes on standard input, so the token is
-// never in its arguments: { base, token, conversation, cursors }, and
+// never in its arguments: { base, token, conversation, cursors, computer }
+// (this computer's id, which each Listen says as the held request does), and
 // `pingMs`, which only a test sets, to hear silence sooner.
 //
 // Lines it prints:
@@ -85,6 +86,10 @@ async function main() {
     return end("no-input");
   }
   const { base, token, conversation } = input;
+  const computer =
+    typeof input.computer === "string" && input.computer !== ""
+      ? input.computer
+      : null;
   if (!base || !token || !conversation) return end("no-input");
   const ping =
     Number.isFinite(input.pingMs) && input.pingMs > 0 ? input.pingMs : PING_MS;
@@ -157,6 +162,7 @@ async function main() {
         body: JSON.stringify({
           hook_event_name: "Listen",
           session_id: conversation,
+          ...(computer !== null ? { computer } : {}),
           ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
         }),
         signal: AbortSignal.timeout(ASK_MS),

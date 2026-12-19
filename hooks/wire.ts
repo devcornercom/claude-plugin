@@ -56,6 +56,44 @@ export function stateDir(env: StateEnv): string | undefined {
   );
 }
 
+/**
+ * Where this computer's id is kept: `~/.devcorner/computer`, in the devcorner
+ * program's folder, read by the program's service and the plugin alike, and
+ * made by whichever comes first. Each says it on its held request, so
+ * devcorner knows a laptop whose windows and service signed in apart as one
+ * machine. Undefined with no home.
+ */
+export function computerFile(home: string | undefined): string | undefined {
+  return home ? `${home}/.devcorner/computer` : undefined;
+}
+
+/** A computer's id: 32 hex digits, 16 random bytes, as both makers write it. */
+const COMPUTER_ID = /^[0-9a-f]{32}$/;
+
+/** The id a computer file's text holds, or null when it holds none. */
+export function computerIdOf(text: string): string | null {
+  const id = text.trim();
+  return COMPUTER_ID.test(id) ? id : null;
+}
+
+/**
+ * Reads this computer's id (`computerFile`, its first argument), or makes it
+ * once, as the plugin's module runs it with `sh -c`: 16 random bytes written
+ * as hex beside the file and linked in place, which never replaces one the
+ * devcorner program made meanwhile (its `computerId` links the same way).
+ * Prints the file's text.
+ */
+export const COMPUTER_ID_SCRIPT = `f=$1
+if [ ! -s "$f" ]; then
+  umask 077
+  mkdir -p "\${f%/*}" &&
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \\n' >"$f.$$.new" &&
+    echo >>"$f.$$.new" &&
+    ln "$f.$$.new" "$f" 2>/dev/null
+  rm -f "$f.$$.new"
+fi
+cat "$f"`;
+
 /** What the row says while devcorner is updating, after a deploy. */
 export const UPDATING_LINE = "devcorner is updating, back in a moment";
 /** The longest a "try again in" from devcorner is waited, in case one is wrong. */
@@ -136,6 +174,12 @@ export type Held =
   | { kind: "claim" }
   | { kind: "chat"; chat: string }
   | { kind: "launch"; launch: string }
+  /**
+   * A machine request for the machine's devcorner service: a sign-in of
+   * one of its agent tools to begin, the code its person pasted for one,
+   * or a cancel (src/hub/laptop-sign-ins.ts), answered with `MachineDone`.
+   */
+  | { kind: "machine"; request: Record<string, unknown> }
   | { kind: "reload" }
   | { kind: "stop"; chat: string; to: string | null }
   | { kind: "not-live"; session: string }
@@ -175,6 +219,16 @@ export function readHeld(text: string): Held {
     // the launch's number alone, taken with LaunchTake.
     if (typeof o.launch === "string")
       return { kind: "launch", launch: o.launch };
+    // A machine request for the devcorner service, read by its kind there.
+    if (
+      typeof o.machine === "object" &&
+      o.machine !== null &&
+      !Array.isArray(o.machine)
+    )
+      return {
+        kind: "machine",
+        request: o.machine as Record<string, unknown>,
+      };
     // Its person asked this window to reload its plugin: a Status
     // says the ask, which `reloadWhenIdle` takes.
     if (typeof o.reload === "string") return { kind: "reload" };
