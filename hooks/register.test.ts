@@ -104,10 +104,12 @@ import {
   COMMAND_DIALOG_MS,
   SWITCH_NO,
   BACKGROUND_ASK_HOLD_MS,
+  KEEP_PLANNING,
   BACKGROUND_ASK_LINE,
   UNSEEN_LOOK_MS,
   BACKGROUND_LINE,
   HOLD_AFTER_MS,
+  tasksFolder,
   backgroundNote,
   holdOf,
   withMovedLine,
@@ -138,6 +140,7 @@ import {
 import { PLUGIN_VERSION } from "./version";
 import { SESSIONS_SEND, dcText, nowText, nudgePrompt } from "./dc-text";
 import { laptopLineText, rowSegments } from "./row";
+import { RUNNING_EVERY_MS } from "./running";
 import { cells, lineText } from "./text";
 import { TRAIL_LINES, trailWhy } from "./trail";
 import {
@@ -651,8 +654,12 @@ function world(
     } as { exitCode: number; stdout: string; stderr: string },
     /** Files other than the markers, by path: the token handed to the hooks. */
     files: new Map<string, string>(options.files ?? []),
+    /** The paths of `files` that are links, as a folder's list says. */
+    links: new Set<string>(),
     /** The conversation file `$.session.info()` names; null for none. */
     transcriptPath: null as string | null,
+    /** The session's scratchpad folder `$.session.info()` names; none for none. */
+    scratchpadDir: undefined as string | undefined,
     /** The token each Status read carried. */
     statusTokens: [] as string[],
     /** A tool the model calls answers with an error. */
@@ -792,6 +799,20 @@ function world(
     const text = seen.files.get(e.path);
     if (text === undefined) return { deny: "missing" };
     return { value: { size: text.length } as never };
+  });
+  // A folder is the files under it; one with none is missing.
+  on("fs.list", async (_$, e) => {
+    const folder = `${e.path}/`;
+    const entries = [...seen.files]
+      .filter(([path]) => path.startsWith(folder))
+      .map(([path, text]) => ({
+        name: path.slice(folder.length),
+        kind: "file" as const,
+        size: text.length,
+        mtimeMs: 0,
+        isLink: seen.links.has(path),
+      }));
+    return entries.length === 0 ? { deny: "missing" } : { value: entries };
   });
   on("http.fetch", async (_$, e) => {
     const sent = JSON.parse(e.init?.body ?? "{}");
@@ -1289,7 +1310,10 @@ function world(
   }));
   on("session.model", async () => ({ value: seen.model }));
   on("session.info", async () => ({
-    value: { transcriptPath: seen.transcriptPath } as never,
+    value: {
+      transcriptPath: seen.transcriptPath,
+      scratchpadDir: seen.scratchpadDir,
+    } as never,
   }));
   on("turn.start", async (_$, e) => ({ turnId: e.turnId }));
   on("turn.step", async function* (_$, e) {
@@ -7370,6 +7394,181 @@ describe("a window chat's mirror", () => {
     ).toBe(true);
   });
 
+  /** The folder this session's commands print into, beside the scratchpad `printing` gives the world. */
+  const TASKS = "/tmp/claude-501/-Users-me-app/s1/tasks";
+  /** A mirrored turn whose main loop runs `pnpm test` in the foreground as call toolu_1, which the test ends by `end`. */
+  const printingTurn = async ($: Parameters<TestBody>[0], on: On) => {
+    const ends: ((ran: unknown) => void)[] = [];
+    on("tool.call", () => new Promise((end) => ends.push(end)) as never);
+    on("classic.PostToolUse", async () => ({}));
+    const w = await mirrored($, on);
+    w.seen.scratchpadDir = "/tmp/claude-501/-Users-me-app/s1/scratchpad";
+    // A command of an earlier turn left its file.
+    w.seen.files.set(`${TASKS}/bold1.output`, "an earlier command\n");
+    await $.turn.start({ text: "run the tests", turnId: "t1" });
+    await flush(w.clock);
+    w.seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"pnpm test"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    const ran = $.tool.call({
+      tool: "Bash",
+      command: "pnpm test",
+      tool_use_id: "toolu_1",
+    } as never);
+    // A call the test leaves running is stopped as it ends, which rejects.
+    ran.catch(() => undefined);
+    await flush(w.clock);
+    /** A second's round and the batch after it. */
+    const second = async () => {
+      await w.clock.advance(RUNNING_EVERY_MS);
+      await flush(w.clock);
+      await w.clock.advance(MIRROR_BATCH_MS);
+      await flush(w.clock);
+    };
+    return { ...w, ran, ends, second };
+  };
+  /** Every part the turn's posts sent, in order. */
+  const sentParts = (seen: { chats: Record<string, unknown>[] }) =>
+    parts(seen).flatMap(
+      (post) =>
+        (post.parts ?? []) as {
+          type: string;
+          toolCallId?: string;
+          output?: string;
+          data?: { toolCallId: string; output: string };
+        }[],
+    );
+  const printedLines = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `passed ${from + i}`)
+      .join("\n")
+      .concat("\n");
+
+  test("where a running command's output goes: beside the session's scratchpad, else under Claude Code's own temporary folder, never on Windows", () => {
+    expect(
+      tasksFolder(
+        { scratchpadDir: "/tmp/claude-0/-home-user/s1/scratchpad" },
+        undefined,
+        null,
+      ),
+    ).toBe("/tmp/claude-0/-home-user/s1/tasks");
+    const info = {
+      transcriptPath: "/Users/me/.claude/projects/-Users-me-app/s1.jsonl",
+    };
+    expect(tasksFolder(info, undefined, "501")).toBe(
+      "/tmp/claude-501/-Users-me-app/s1/tasks",
+    );
+    expect(tasksFolder(info, "/var/tmp/", "501")).toBe(
+      "/var/tmp/claude-501/-Users-me-app/s1/tasks",
+    );
+    expect(tasksFolder(info, undefined, null)).toBe(null);
+    expect(tasksFolder({ transcriptPath: "" }, undefined, "501")).toBe(null);
+    expect(tasksFolder({ ...info, platform: "windows" }, undefined, "1")).toBe(
+      null,
+    );
+  });
+
+  test("a foreground command of the main loop has its latest output shown while it runs, its last lines alone, each part in place of the one before, and its end after them", async ($, on) => {
+    const { seen, ran, ends, second } = await printingTurn($, on);
+    const printing = () =>
+      sentParts(seen).filter((part) => part.type === "data-tool-output");
+    // Nothing printed yet: nothing shown, and the earlier file is not its.
+    await second();
+    expect(printing()).toEqual([]);
+    seen.files.set(`${TASKS}/b7q2.output`, printedLines(1, 300));
+    await second();
+    expect(printing()).toHaveLength(1);
+    const first = printing()[0].data!;
+    expect(first.toolCallId).toBe("toolu_1");
+    expect(first.output.endsWith("passed 300\n")).toBe(true);
+    expect(first.output.length).toBeLessThanOrEqual(1_000);
+    expect(first.output.startsWith("passed ")).toBe(true);
+    expect(first.output).not.toContain("passed 1\n");
+    // Unchanged, it goes again not; printed on, its newest end goes.
+    await second();
+    expect(printing()).toHaveLength(1);
+    seen.files.set(`${TASKS}/b7q2.output`, printedLines(1, 301));
+    await second();
+    expect(printing().map((part) => part.data!.output.slice(-11))).toEqual([
+      "passed 300\n",
+      "passed 301\n",
+    ]);
+    // Its end carries what it came back with, and nothing printed after.
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm test" },
+      tool_response: { stdout: "301 passed", stderr: "" },
+      tool_use_id: "toolu_1",
+    });
+    seen.files.delete(`${TASKS}/b7q2.output`);
+    ends.shift()!({ result: { stdout: "301 passed", stderr: "" }, text: "" });
+    await ran;
+    await second();
+    await second();
+    const types = sentParts(seen).map((part) => part.type);
+    expect(types.lastIndexOf("data-tool-output")).toBeLessThan(
+      types.indexOf("tool-output-available"),
+    );
+    expect(printing()).toHaveLength(2);
+  });
+
+  test("while another Bash call runs, as a subagent's, a command shows no output, as nothing says which new file is whose, and once that call ends its own shows", async ($, on) => {
+    const { seen, ends, second } = await printingTurn($, on);
+    const printing = () =>
+      sentParts(seen).filter((part) => part.type === "data-tool-output");
+    const lint = $.tool.call({
+      tool: "Bash",
+      command: "pnpm lint",
+      tool_use_id: "toolu_9",
+      agentId: "a1",
+    } as never);
+    seen.files.set(`${TASKS}/b7q2.output`, printedLines(1, 3));
+    seen.files.set(`${TASKS}/bx4k.output`, "0 problems\n");
+    await second();
+    await second();
+    expect(printing()).toEqual([]);
+    // The subagent's command ends, and its file goes with it.
+    seen.files.delete(`${TASKS}/bx4k.output`);
+    ends[1]({ result: { stdout: "0 problems", stderr: "" }, text: "" });
+    await lint;
+    await second();
+    expect(printing().map((part) => part.data)).toEqual([
+      { toolCallId: "toolu_1", output: printedLines(1, 3) },
+    ]);
+  });
+
+  test("the file of a command that runs on in the background, and a subagent's conversation linked beside it, are never a running command's, which shows its own", async ($, on) => {
+    const { clock, seen, ends, second } = await printingTurn($, on);
+    const printing = () =>
+      sentParts(seen).filter((part) => part.type === "data-tool-output");
+    // While the command waits, a subagent starts a server in the background.
+    const server = $.tool.call({
+      tool: "Bash",
+      command: "pnpm dev",
+      run_in_background: true,
+      tool_use_id: "toolu_9",
+      agentId: "a1",
+    } as never);
+    seen.files.set(`${TASKS}/bsrv.output`, "listening on 5190\n");
+    await flush(clock);
+    ends[1]({
+      result: { stdout: "", stderr: "", backgroundTaskId: "bsrv" },
+      text: "",
+    });
+    await server;
+    seen.files.set(`${TASKS}/a1.output`, '{"type":"user"}\n');
+    seen.links.add(`${TASKS}/a1.output`);
+    await second();
+    expect(printing()).toEqual([]);
+    seen.files.set(`${TASKS}/b7q2.output`, printedLines(1, 2));
+    await second();
+    expect(printing().map((part) => part.data)).toEqual([
+      { toolCallId: "toolu_1", output: printedLines(1, 2) },
+    ]);
+  });
+
   test("an opening and a turn's beginning and end say what the window runs on, its effort read off the main loop's calls", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     // No call yet: no effort, and no context before the first response.
@@ -12976,17 +13175,112 @@ describe("a window chat's mirror", () => {
     expect(seen.waitBodies).toHaveLength(waits + 1);
   });
 
-  test("a plan's approval is not asked on the page, as Claude Code takes no hook's allow for it", async ($, on) => {
+  test("a plan the main loop asks to approve is shown on the page by its words, and the page's Approve allows it, naming no mode", async ($, on) => {
+    let ran!: (result: { result: string }) => void;
+    on("tool.call", () => new Promise((resolve) => (ran = resolve)) as never);
+    // No settings hook decides beneath.
     on("classic.PermissionRequest", async () => ({}));
     const { clock, seen } = await mirrored($, on);
     await $.turn.start({ text: "plan it", turnId: "t1" });
+    await flush(clock);
+    const call = $.tool.call({
+      tool: "ExitPlanMode",
+      plan: "1. Fix it",
+    } as never);
     await flush(clock);
     const hook = $.classic.PermissionRequest({
       tool_name: "ExitPlanMode",
       tool_input: { plan: "1. Fix it" },
     } as never);
     await flush(clock);
-    expect((await hook).decision).toBeUndefined();
+    const [opened] = asksTold(seen);
+    expect(opened).toMatchObject({
+      state: "open",
+      ask: { kind: "plan", plan: "1. Fix it" },
+    });
+    seen.chatAnswer = {
+      status: 200,
+      body: {
+        ok: true,
+        answers: [{ id: opened!.id, answer: { allow: true } }],
+      },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    // Claude Code takes a plan's allow only with the call's input handed back;
+    // it names no mode, so the session goes back to the one from before.
+    expect((await hook).decision).toEqual({
+      behavior: "allow",
+      updatedInput: { plan: "1. Fix it" },
+    });
+    ran({ result: "Approved" });
+    await call;
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({
+      id: opened!.id,
+      state: "answered",
+      by: "page",
+      said: "Approved",
+    });
+  });
+
+  test("the page's Keep planning refuses a plan with words that keep the model planning, and says so on the page", async ($, on) => {
+    let refused!: (result: { deny: string }) => void;
+    on(
+      "tool.call",
+      () => new Promise((resolve) => (refused = resolve)) as never,
+    );
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "plan it", turnId: "t1" });
+    await flush(clock);
+    $.tool
+      .call({ tool: "ExitPlanMode", plan: "1. Fix it" } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    const hook = $.classic.PermissionRequest({
+      tool_name: "ExitPlanMode",
+      tool_input: { plan: "1. Fix it" },
+    } as never);
+    await flush(clock);
+    const id = asksTold(seen)[0]!.id;
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id, answer: { allow: false } }] },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect((await hook).decision).toEqual({
+      behavior: "deny",
+      message: KEEP_PLANNING,
+    });
+    refused({ deny: KEEP_PLANNING });
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({
+      id,
+      state: "answered",
+      by: "page",
+      said: "Kept planning",
+    });
+  });
+
+  test("a subagent's plan, and one longer than devcorner keeps, are approved in the window alone", async ($, on) => {
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "plan it", turnId: "t1" });
+    await flush(clock);
+    for (const asked of [
+      { tool_input: { plan: "1. Fix it" }, agent_id: "a1" },
+      { tool_input: { plan: "x".repeat(20_001) } },
+      { tool_input: {} },
+    ]) {
+      const hook = $.classic.PermissionRequest({
+        tool_name: "ExitPlanMode",
+        ...asked,
+      } as never);
+      await flush(clock);
+      expect((await hook).decision).toBeUndefined();
+    }
     expect(asksTold(seen)).toEqual([]);
   });
 
@@ -13922,7 +14216,7 @@ describe("a window chat's mirror", () => {
     return w;
   };
 
-  test("what a call holds: a foreground Bash command may go to the background, a plan's approval and a question the page cannot show are dialogs", () => {
+  test("what a call holds: a foreground Bash command may go to the background, a plan or a question the page cannot show is a dialog", () => {
     expect(holdOf("Bash", { command: "pnpm dev\n--port 1" })).toEqual({
       kind: "command",
       tool: "Bash",
@@ -13937,7 +14231,8 @@ describe("a window chat's mirror", () => {
       tool: "board",
       background: false,
     });
-    expect(holdOf("ExitPlanMode", { plan: "1. Fix it" })).toMatchObject({
+    expect(holdOf("ExitPlanMode", { plan: "1. Fix it" })).toBe(null);
+    expect(holdOf("ExitPlanMode", {})).toMatchObject({
       kind: "dialog",
       background: false,
     });

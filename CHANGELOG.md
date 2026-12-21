@@ -2,6 +2,14 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.108.0 — 2026-12-20
+
+- A window chat shows what a command run in the foreground prints while it runs, its latest lines under the line of calls, updated about once a second, as Codex and OpenCode chats do; its whole output still comes once it ends. Claude Code tells a plugin nothing of a command's output until it ends, so the plugin reads the file Claude Code writes that output to as it prints. A command that runs while another runs elsewhere in the window (a subagent's, or a second one at once) shows its output once it is the only one, since nothing says which file is whose; a command in the background, and a subagent's, show none.
+
+## 0.107.0 — 2026-12-19
+
+- A window chat's plan waiting for approval (Claude Code's `ExitPlanMode`) is shown on its page by its words, with Approve and Keep planning, where it said only that the plan waits in the window: a chat started from the page, which runs in the background with no window anyone watches, no longer stalls until a terminal attaches to it. Approve goes back to the mode the session had before planning; Keep planning keeps plan mode on and has the model ask what to change and end its turn, so words written on the page reach it as the next message. The window's own dialog still answers it too, whichever comes first. A subagent's plan, and one longer than the page keeps, are approved in the window alone, as before.
+
 ## 0.106.0 — 2026-12-19
 
 - A window chat tells its page when each tool call ends, also one that printed nothing or whose permission was denied, so the chat's head names what is running and says "Thinking" once nothing runs, where it said only "Working".

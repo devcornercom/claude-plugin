@@ -70,6 +70,7 @@ import {
   rowSegments,
   unseenAskSegments,
 } from "./row";
+import { KEPT_RUNNING, RUNNING_EVERY_MS, runningTail } from "./running";
 import type { ShellEnd, ShellLive, ShellMark, ShellPrinted } from "./shell";
 import {
   NOTHING_PRINTED,
@@ -5168,6 +5169,8 @@ export type MirrorPart =
     }
   /** A call of the main loop's ended with nothing to show of what it printed (`keepOutput`, `endLeftCalls`). */
   | { type: "data-tool-end"; data: { toolCallId: string } }
+  /** What a foreground Bash call of the main loop's still running printed last, its last lines alone (`followOutput`). */
+  | { type: "data-tool-output"; data: { toolCallId: string; output: string } }
   /** Said in each part of a turn just before its first call (`endsUnsaid`): it reports the end of every call of the main loop's, so the page names what runs. */
   | { type: "data-ends" }
   | { type: "data-ask"; data: AskState }
@@ -5208,10 +5211,11 @@ export interface AskQuestion {
   multi: boolean;
 }
 
-/** What this window waits on its person for: a tool by its name and label (never its input whole), and whether only the window can answer it (a subagent's in a window, since a background agent's dialog there waits on the hook), or the model's questions. */
+/** What this window waits on its person for: a tool by its name and label (never its input whole), and whether only the window can answer it (a subagent's in a window, since a background agent's dialog there waits on the hook), the model's questions, or the main loop's plan waiting for approval (`ExitPlanMode`), by its words. */
 export type Ask =
   | { kind: "permission"; tool: string; label: string; windowOnly: boolean }
-  | { kind: "question"; questions: AskQuestion[] };
+  | { kind: "question"; questions: AskQuestion[] }
+  | { kind: "plan"; plan: string };
 
 /** Where one of this window's asks stands, as devcorner's page is told (`data-ask`). */
 export type AskState =
@@ -5219,7 +5223,7 @@ export type AskState =
   | { id: string; state: "answered"; by: "page" | "window"; said: string }
   | { id: string; state: "expired" };
 
-/** The person's answer from devcorner's page: a permission allowed or denied, or each question's chosen labels. */
+/** The person's answer from devcorner's page: a permission allowed or denied, a plan approved (`allow`) or sent back to planning, or each question's chosen labels. */
 export type PageAnswer = { allow: boolean } | { answers: string[][] };
 
 /** One step of a mirrored turn that made tool calls: the words written before them, "" for none, and how many it made. */
@@ -7882,16 +7886,16 @@ const ATTACHED_RUN_MS = 2_000;
 const ASK_MAX_QUESTIONS = 4;
 const ASK_MAX_OPTIONS = 4;
 const ASK_MAX_OPTION = 200;
-/**
- * The tools whose permission the page is never asked for: Claude Code
- * ignores a hook's allow for a tool that needs its person's own hand in the
- * window (a plan's approval, ExitPlanMode), and AskUserQuestion is an ask of
- * its own.
- */
-const WINDOW_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "AskUserQuestion",
-  "ExitPlanMode",
-]);
+/** The most of a plan the page is sent, as devcorner keeps no more (`MAX_PLAN`, src/agent/laptop-asks.ts): a longer one is approved in the window alone. */
+const ASK_MAX_PLAN = 20_000;
+/** What a plan's answer says, from the page and from the window alike (`PLAN_APPROVED`, `PLAN_KEPT`, src/agent/laptop-asks.ts). */
+const PLAN_APPROVED = "Approved";
+const PLAN_KEPT = "Kept planning";
+/** What the model reads as its plan's approval is refused from the page: plan mode stays on, and the person's word comes next. */
+export const KEEP_PLANNING =
+  "Your person chose Keep planning on devcorner's page: they do not approve this plan yet, so plan mode stays on and nothing of it starts. Say briefly that the plan stands as it is, ask what to change, and end your turn: anything they wrote on the page reaches you as their next message. Present the revised plan with ExitPlanMode once it is ready.";
+/** The tools whose permission the page is never asked for: AskUserQuestion is an ask of its own (`askQuestions`). */
+const WINDOW_ONLY_TOOLS: ReadonlySet<string> = new Set(["AskUserQuestion"]);
 
 /** An ask open here and on the page: what it asks and whose it is (null for the main loop), how its wait ends, and whether the page's answer came. */
 interface PendingAsk {
@@ -8051,10 +8055,11 @@ function reopenAsks($: Engine): void {
   void mirrorPost($, {});
 }
 
-/** What an ask asks, in a few words, for the reply of the turn begun for it: a tool by its name and label, or its first question. */
+/** What an ask asks, in a few words, for the reply of the turn begun for it: a tool by its name and label, its first question, or a plan. */
 function askWhat(ask: Ask): string {
   if (ask.kind === "question")
     return ask.questions[0]?.question ?? "A question";
+  if (ask.kind === "plan") return "Its plan";
   return ask.label === "" ? ask.tool : `${ask.tool} (${ask.label})`;
 }
 
@@ -8436,13 +8441,17 @@ export function holdOf(tool: string, input: unknown): Hold | null {
     input !== null && typeof input === "object" && !Array.isArray(input)
       ? (input as Record<string, unknown>)
       : {};
+  // A plan the page shows waits on the page's card (`planOf`), as a
+  // question it shows does.
   if (tool === "ExitPlanMode")
-    return {
-      kind: "dialog",
-      tool,
-      label: "Its plan waits for approval in the window",
-      background: false,
-    };
+    return planOf(args) === null
+      ? {
+          kind: "dialog",
+          tool,
+          label: "Its plan waits for approval in the window",
+          background: false,
+        }
+      : null;
   if (tool === "AskUserQuestion")
     return askQuestions(args.questions) === null
       ? {
@@ -8890,6 +8899,188 @@ function keepMoved(response: unknown): void {
     return;
   if (!movedFromPage.tasks.includes(result.backgroundTaskId))
     movedFromPage.tasks.push(result.backgroundTaskId);
+}
+
+// ---- What a running command prints ----
+//
+// Claude Code points a foreground Bash call's output at a file of the
+// session's own, `<task id>.output` in a folder beside the session's
+// scratchpad (`tasksFolder`), which grows as the command prints and goes
+// once the call ends. No hook tells of it while the call runs, and nothing
+// names the call a file is for, so a call of the mirrored main loop takes
+// the one file new in that folder since it began, only while no other Bash
+// call that could have made it runs (`shellCalls`), leaving the files of
+// commands that run on in the background (`backgroundFiles`), and sends its
+// end to the page once a second while it changes (`followOutput`), each
+// part in place of the one before, until the call's result, which
+// `keepOutput` sends whole. Where Claude Code lays its files out otherwise,
+// nothing shows while a command runs, as before.
+
+/** The Bash calls under way in any loop while the window mirrors a chat, each with the output file it took, null until it took one. */
+const shellCalls = new Map<string, string | null>();
+/** The output files of the Bash commands that run on in the background, as their results named their tasks, which no call takes. */
+const backgroundFiles = new Set<string>();
+/** This machine's user id, which names Claude Code's own temporary folder; asked once, and only where the session names no scratchpad. */
+let userId: Promise<string | null> | null = null;
+
+/**
+ * The folder Claude Code keeps what the session's commands print in, from
+ * what `$.session.info()` says: beside the session's scratchpad, else as
+ * Claude Code lays it out under its temporary folder (`tmp`, its
+ * `CLAUDE_CODE_TMPDIR`, else `/tmp`), `claude-<uid>/<project>/<session>/tasks`,
+ * the project's folder and the session as the conversation's file names
+ * them. Null where neither can be read, and on Windows.
+ */
+export function tasksFolder(
+  info: {
+    transcriptPath?: unknown;
+    scratchpadDir?: unknown;
+    platform?: unknown;
+  },
+  tmp: string | undefined,
+  uid: string | null,
+): string | null {
+  if (info.platform === "windows") return null;
+  if (typeof info.scratchpadDir === "string" && info.scratchpadDir !== "")
+    return `${info.scratchpadDir.replace(/\/+$/, "").replace(/\/[^/]*$/, "")}/tasks`;
+  const path =
+    typeof info.transcriptPath === "string" ? info.transcriptPath : "";
+  const [project, file] = path.split("/").slice(-2);
+  if (uid === null || !project || !file?.endsWith(".jsonl")) return null;
+  const root = (tmp || "/tmp").replace(/\/+$/, "");
+  return `${root}/claude-${uid}/${project}/${file.slice(0, -".jsonl".length)}/tasks`;
+}
+
+/** The folder of this session's command output (`tasksFolder`), asking the machine's user id only where it is needed. */
+async function tasksFolderOf($: Engine): Promise<string | null> {
+  const info = await $.session.info();
+  if (
+    info.scratchpadDir === undefined &&
+    info.platform !== "windows" &&
+    typeof info.transcriptPath === "string" &&
+    info.transcriptPath !== ""
+  )
+    userId ??= $.process.run(["id", "-u"]).then(
+      (ran) => (/^\d+$/.test(ran.stdout.trim()) ? ran.stdout.trim() : null),
+      () => null,
+    );
+  return tasksFolder(
+    info,
+    await $.env.get("CLAUDE_CODE_TMPDIR"),
+    userId === null ? null : await userId,
+  );
+}
+
+/**
+ * The output files in `folder` now; none for a folder Claude Code has not
+ * made yet, or that went. A link there is no command's output: Claude Code
+ * names a running subagent's conversation so, `<agent id>.output`.
+ */
+const outputFiles = ($: Engine, folder: string) =>
+  $.fs.list(folder).then(
+    (entries) =>
+      entries.filter(
+        (one) =>
+          one.kind === "file" && !one.isLink && one.name.endsWith(".output"),
+      ),
+    () => [],
+  );
+
+/**
+ * Sends what the foreground Bash call `id` of the mirrored main loop prints
+ * while it runs (`ran`): once a second, the end of its output file, the one
+ * file of `folder` that was not among `before` and no other call took,
+ * taken only while every other Bash call under way took one; its last lines
+ * (`runningTail`) as a `data-tool-output` part whenever they changed. It
+ * stops as the call ends, the main loop goes on or the mirror stops.
+ */
+function followOutput(
+  $: Engine,
+  id: string,
+  folder: string,
+  before: ReadonlySet<string>,
+  ran: Promise<unknown>,
+): void {
+  const turn = mirror?.turn ?? null;
+  let over = false;
+  let timer: Timer | null = null;
+  const stop = () => {
+    over = true;
+    timer?.cancel();
+  };
+  void ran.then(stop, stop);
+  const goesOn = () =>
+    !over && turn !== null && mirror?.turn === turn && mainCalls.has(id);
+  let said = "";
+  const round = async () => {
+    timer = null;
+    if (!goesOn()) return;
+    const files = await outputFiles($, folder);
+    let file = shellCalls.get(id) ?? null;
+    if (file === null) {
+      const taken = new Set([...shellCalls.values(), ...backgroundFiles]);
+      const fresh = files.filter(
+        (one) => !before.has(one.name) && !taken.has(one.name),
+      );
+      const untaken = [...shellCalls.values()].filter((one) => one === null);
+      if (fresh.length === 1 && untaken.length === 1) {
+        file = fresh[0].name;
+        shellCalls.set(id, file);
+      }
+    }
+    const size =
+      file === null ? 0 : (files.find((one) => one.name === file)?.size ?? 0);
+    if (file !== null && size > 0) {
+      const offset = Math.max(0, size - KEPT_RUNNING);
+      // The file goes as the call ends, which the next round reads.
+      const text = await $.fs
+        .read(`${folder}/${file}`, { offset, length: size - offset })
+        .catch(() => "");
+      const output = runningTail(text);
+      if (output !== "" && output !== said && goesOn()) {
+        said = output;
+        showPrinted($, id, output);
+      }
+    }
+    if (goesOn()) timer = $.clock.after(RUNNING_EVERY_MS, () => void round());
+  };
+  timer = $.clock.after(RUNNING_EVERY_MS, () => void round());
+}
+
+/** Puts a running call's newest end in the mirrored turn's next post, in place of one of the same call's that has not gone yet. */
+function showPrinted($: Engine, id: string, output: string): void {
+  const m = mirror;
+  if (m === null) return;
+  const part: MirrorPart = {
+    type: "data-tool-output",
+    data: { toolCallId: id, output },
+  };
+  const at = m.parts.findIndex(
+    (one) => one.type === "data-tool-output" && one.data.toolCallId === id,
+  );
+  if (at === -1) m.parts.push(part);
+  else m.parts[at] = part;
+  mirrorSoon($);
+}
+
+/**
+ * The plan an `ExitPlanMode` call asks its person to approve, as the page
+ * shows it: its words as the model wrote them; null for none, or one longer
+ * than devcorner keeps, which the window alone shows.
+ */
+export function planOf(input: unknown): string | null {
+  const plan = (input as { plan?: unknown } | null)?.plan;
+  return typeof plan === "string" &&
+    plan.trim() !== "" &&
+    plan.length <= ASK_MAX_PLAN
+    ? plan
+    : null;
+}
+
+/** An answer of allow or deny in a few words, as the page says it: a plan's approved or kept planning, a permission's allowed or denied. */
+function allowWords(ask: Ask | undefined, allow: boolean): string {
+  if (ask?.kind === "plan") return allow ? PLAN_APPROVED : PLAN_KEPT;
+  return allow ? "Allowed" : "Denied";
 }
 
 /**
@@ -12859,6 +13050,40 @@ export const register: Register = (on) => {
     }
     return ran;
   });
+  // What a foreground command of the mirrored main loop prints reaches the
+  // page while it runs (see "What a running command prints"): the output
+  // folder is read before the call starts, so the file it makes is new.
+  on("tool.call", { tool: "Bash" }, async ($, e, next) => {
+    if (mirror === null || e.tool_use_id === undefined) return next(e);
+    const id = e.tool_use_id;
+    shellCalls.set(id, null);
+    try {
+      const follows =
+        e.agentId === undefined &&
+        e.run_in_background !== true &&
+        mirror.turn !== null &&
+        mainCalls.has(id);
+      // A folder that cannot be found shows nothing while the command runs,
+      // and the command runs as it would with no chat.
+      const folder = follows ? await tasksFolderOf($).catch(() => null) : null;
+      const before =
+        folder === null
+          ? null
+          : new Set((await outputFiles($, folder)).map((one) => one.name));
+      const ran = next(e);
+      if (folder !== null && before !== null)
+        followOutput($, id, folder, before, ran);
+      const result = await ran;
+      // A command that runs on in the background keeps its file, which is
+      // never another call's.
+      const task = (result.result as { backgroundTaskId?: unknown } | undefined)
+        ?.backgroundTaskId;
+      if (typeof task === "string") backgroundFiles.add(`${task}.output`);
+      return result;
+    } finally {
+      shellCalls.delete(id);
+    }
+  });
   // devcorner's tools signed out in this window (`AUTHENTICATE`): the model's
   // call of Claude Code's authenticate in their place says so to devcorner,
   // and one of devcorner's own tools answering says they are back.
@@ -13460,9 +13685,14 @@ export const register: Register = (on) => {
       const allowed = ran.deny === undefined && ran.isError !== true;
       const page = pageAllowed.get(call.id);
       pageAllowed.delete(call.id);
+      // A plan's call ends approved or not: whoever answered, it says which.
+      const ask = asks.get(call.id)?.ask;
       closeAsk($, call.id, {
         by: page === allowed ? "page" : "window",
-        said: allowed ? "Allowed" : page === false ? "Denied" : "",
+        said:
+          ask?.kind === "plan" || allowed || page === false
+            ? allowWords(ask, allowed)
+            : "",
       });
       // The page's words that wait reach the turn here, at its next step.
       return await joinPageWords($, e.agentId, ran);
@@ -13487,9 +13717,19 @@ export const register: Register = (on) => {
   // returns as it opens it; a background session, or a window nobody sees
   // (`windowUnseen`), has no window to keep blank, so there the ask waits
   // for the page as the main loop's does, a window nobody saw only until it
-  // is seen.
+  // is seen. The main loop's plan waiting for approval (`ExitPlanMode`) is
+  // asked as a plan, by its words (`planOf`): the page's Approve is this
+  // hook's allow with the call's input handed back (`updatedInput`), which
+  // names no mode, so Claude Code goes back to the mode from before the plan,
+  // and Keep planning its deny, whose words tell the model the plan stands
+  // and to ask what to change (`KEEP_PLANNING`). A subagent's plan, or one
+  // the page cannot show, stays the window's.
   on("classic.PermissionRequest", async ($, e, next) => {
     if (mirror === null || WINDOW_ONLY_TOOLS.has(e.tool_name)) return next(e);
+    const plan =
+      e.tool_name === "ExitPlanMode" ? planOf(e.tool_input) : undefined;
+    if (plan === null || (plan !== undefined && e.agent_id !== undefined))
+      return next(e);
     // The session this window runs, read before anything waits: an ask
     // opened here belongs to it, whatever chat the mirror moves to.
     const background = mirror.background;
@@ -13513,17 +13753,16 @@ export const register: Register = (on) => {
     const inWindow = agent !== null && background !== true;
     const unseen = inWindow && (await windowUnseen($));
     const windowOnly = inWindow && !unseen;
-    const page = openAsk(
-      $,
-      id,
-      {
-        kind: "permission",
-        tool: e.tool_name,
-        label: toolLabel(JSON.stringify(e.tool_input ?? null)),
-        windowOnly,
-      },
-      agent,
-    );
+    const ask: Ask =
+      plan === undefined
+        ? {
+            kind: "permission",
+            tool: e.tool_name,
+            label: toolLabel(JSON.stringify(e.tool_input ?? null)),
+            windowOnly,
+          }
+        : { kind: "plan", plan };
+    const page = openAsk($, id, ask, agent);
     if (call === undefined && asks.has(id)) looseAsks.add(id);
     // Its dialog shows once this returns; its call's end, or its agent's
     // next step, closes it on the page as answered in the window.
@@ -13551,18 +13790,26 @@ export const register: Register = (on) => {
     // Claude Code takes the first answer, the dialog's or this one, and
     // says not which: the call's end tells, unless no call was found.
     if (call === undefined)
-      closeAsk($, id, {
-        by: "page",
-        said: answer.allow ? "Allowed" : "Denied",
-      });
+      closeAsk($, id, { by: "page", said: allowWords(ask, answer.allow) });
     else pageAllowed.set(id, answer.allow);
     return {
       ...settled,
       decision: answer.allow
-        ? { behavior: "allow" as const }
+        ? plan === undefined
+          ? { behavior: "allow" as const }
+          : {
+              behavior: "allow" as const,
+              // A plan is its person's own to approve, so Claude Code
+              // ignores an allow that does not hand the call's input back:
+              // its dialog stays open and the call never ends.
+              updatedInput: e.tool_input,
+            }
         : {
             behavior: "deny" as const,
-            message: "The person denied it from devcorner's page.",
+            message:
+              plan === undefined
+                ? "The person denied it from devcorner's page."
+                : KEEP_PLANNING,
           },
     };
   });
