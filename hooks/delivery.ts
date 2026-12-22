@@ -88,6 +88,9 @@ export async function listenForMail(
         // A lost queue acknowledgement may already have started a turn.
         // The adapter retains the lease until a prompt confirms delivery.
         if (result !== "duplicate" && result !== "uncertain") {
+          // The answer that led here was no failure, however quick: `submit`
+          // queues one key once, so words nobody takes still slow it.
+          if (result === "queued") failures = 0;
           await client.pause(1000);
           continue;
         }

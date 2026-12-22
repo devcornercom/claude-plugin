@@ -2,6 +2,24 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.111.0 — 2026-12-21
+
+- A window chat goes by what Claude Code says a `/fast` came to. One it did not do ("Fast mode unavailable: …") used to count as the speed asked, whether sent from the page or typed in the window: a `/fast off` that did not take was then never tried again. Now the speed asked before it stands, and one sent from the page says Claude Code's own words.
+- When the window's own `/fast off` has not finished after 3 seconds, the chat says so, and that your messages go on meanwhile and may run at Fast.
+
+## 0.110.0 — 2026-12-21
+
+- A plan, a permission or a question answered on devcorner's page reaches its window chat hours after it was asked, through a lost network, a devcorner update or the laptop's sleep. One request lost while it waited used to end the plugin's wait about 40 seconds later with nothing said: the page kept its buttons, and an answer spun for good.
+- Where the window can no longer take the page's answer, the page says so and offers Stop, for a plan and the model's questions as for a permission; and the window tells the page as soon as it takes an answer, before the command it allowed ends.
+
+## 0.109.0 — 2026-12-21
+
+- A window chat says when Claude Code tries a failed request to Claude again by itself, as while Claude is overloaded: the chat's head says "A request failed; retrying (attempt 2)" until the answer begins, where it said only "Thinking". Claude Code tells a plugin that a retry begins and nothing more, so the line names neither why nor how many tries Claude Code makes. A subagent's retries are not said.
+
+## 0.108.1 — 2026-12-21
+
+- The how-we-work skill sends work you approved in one call: a session names where each step runs, or leaves it to the place you last chose, and tells you where each step went. It still shows you the plan first when you have not agreed, when nobody chose a place, or when a step would take a dearer model, a bigger box or another machine than you chose. It needs the devcorner that sends it so, which comes before it.
+
 ## 0.108.0 — 2026-12-20
 
 - A window chat shows what a command run in the foreground prints while it runs, its latest lines under the line of calls, updated about once a second, as Codex and OpenCode chats do; its whole output still comes once it ends. Claude Code tells a plugin nothing of a command's output until it ends, so the plugin reads the file Claude Code writes that output to as it prints. A command that runs while another runs elsewhere in the window (a subagent's, or a second one at once) shows its output once it is the only one, since nothing says which file is whose; a command in the background, and a subagent's, show none.

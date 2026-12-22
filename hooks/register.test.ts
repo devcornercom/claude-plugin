@@ -100,6 +100,7 @@ import {
   MIRROR_RETRY_MS,
   CARRIED_ON_LINE,
   LAPTOP_CHAT_INSTRUCTION,
+  ASK_LOOK_MAX_MS,
   ASK_LOOK_MS,
   COMMAND_DIALOG_MS,
   SWITCH_NO,
@@ -597,6 +598,8 @@ function world(
     /** Whether devcorner says back the branch a Status said, as it does once it took it. */
     takesBranch: true,
     held: [] as ((text: string) => void)[],
+    /** The child processes that cover a hook's wait (`coverWait`), each whether it still runs. */
+    covers: [] as { runs: boolean }[],
     capacity: [] as Record<string, unknown>[],
     /** The rate-limit windows $.session.usage() reports. */
     limits: [] as { kind: string; percentUsed: number; resetsAt?: string }[],
@@ -769,6 +772,10 @@ function world(
     heldChats: [] as ((answer: { status: number; body: unknown }) => void)[],
     /** The chunks the model's response streams at each turn.step. */
     chunks: [] as TurnStepChunk[],
+    /** Awaited before those chunks, as while a request is tried again; null streams them at once. */
+    answers: null as Promise<void> | null,
+    /** Awaited after the step's first chunk, so a test can read what was posted before the rest comes. */
+    afterFirst: null as Promise<void> | null,
     /** The turns `$.turn.abort` was asked to stop. */
     aborted: [] as string[],
   };
@@ -1030,7 +1037,16 @@ function world(
   // The window's helper: it prints the lines the test queued, then ends, as
   // one that lost its sockets for good does, unless `listenRuns` keeps it
   // running with its sockets open until the test settles it.
-  on("process.spawn", async function* (_$, e) {
+  on("process.spawn", async function* (_$, e, next) {
+    if (e.argv[0] === "sleep") {
+      const cover = { runs: true };
+      seen.covers.push(cover);
+      await new Promise<void>((resolve) =>
+        next.signal.addEventListener("abort", () => resolve()),
+      );
+      cover.runs = false;
+      return { value: { code: null, signal: "SIGTERM" } } as never;
+    }
     // A shell line from the page (SHELL_LINE_SCRIPT, which
     // test/plugin-core.test.ts runs for real), as the test says it prints
     // and ends.
@@ -1317,7 +1333,13 @@ function world(
   }));
   on("turn.start", async (_$, e) => ({ turnId: e.turnId }));
   on("turn.step", async function* (_$, e) {
-    for (const chunk of seen.chunks) yield chunk;
+    if (seen.answers !== null) await seen.answers;
+    let first = true;
+    for (const chunk of seen.chunks) {
+      yield chunk;
+      if (first && seen.afterFirst !== null) await seen.afterFirst;
+      first = false;
+    }
     return {
       turnId: e.turnId,
       index: e.index,
@@ -7325,6 +7347,47 @@ describe("a window chat's mirror", () => {
     });
   });
 
+  test("a turn runs as long as Claude Code works on it: its beats go on for hours, nothing of the plugin's ends it, and its end is said once, when Claude Code ends it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "run the whole suite", turnId: "t1" });
+    await flush(clock);
+    const hours = 3 * 60 * 60_000;
+    const before = parts(seen).length;
+    for (let ran = 0; ran < hours; ran += MIRROR_BEAT_MS) {
+      await clock.advance(MIRROR_BEAT_MS);
+      await flush(clock);
+    }
+    expect(parts(seen).length - before).toBe(hours / MIRROR_BEAT_MS);
+    expect(parts(seen).filter((post) => post.end !== undefined)).toEqual([]);
+    expect(seen.aborted).toEqual([]);
+    await $.turn.complete({ ...done("t1"), answer: "All pass." });
+    await flush(clock);
+    expect(
+      parts(seen).flatMap((post) => (post.end === undefined ? [] : [post.end])),
+    ).toEqual([
+      expect.objectContaining({ text: "All pass.", outcome: "done" }),
+    ]);
+  });
+
+  test("a turn that completed saying nothing ends done, with no failure, and news after it wakes the window", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "wait on the runs", turnId: "t1" });
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"git status"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    const end = parts(seen).at(-1)!.end;
+    expect(end).toMatchObject({ text: "", outcome: "done" });
+    expect(end).not.toHaveProperty("failure");
+    seen.answer = waiting(1, "dc-m3");
+    await clock.advance(DOWN_MS);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
   test("each call of the main loop has its end told while the turn runs: one that printed nothing by its result, one with no result as the next step begins", async ($, on) => {
     on("classic.PostToolUse", async () => ({}));
     const { clock, seen } = await mirrored($, on);
@@ -7512,6 +7575,108 @@ describe("a window chat's mirror", () => {
       types.indexOf("tool-output-available"),
     );
     expect(printing()).toHaveLength(2);
+  });
+
+  test("a request Claude Code tries again by itself shows as retrying, with its attempt counted in its step, until the answer begins, and a subagent's shows none", async ($, on) => {
+    /** The notice Claude Code adds as a retry begins, with no words and no counts. */
+    const notice = (name: string, agentId?: string) =>
+      $.session.append({
+        message: { type: "system", name, content: [] },
+        door: "notice",
+        origin: { kind: "engine" },
+        uuid: "n1",
+        ...(agentId === undefined ? {} : { agentId }),
+      } as never);
+    const retry = (attempt: number) => ({
+      type: "data-retry",
+      data: { kind: "other", attempt, of: null },
+    });
+    const { clock, seen } = await mirrored($, on);
+    const batch = async () => {
+      await clock.advance(MIRROR_BATCH_MS);
+      await flush(clock);
+    };
+    await $.turn.start({ text: "run the tests", turnId: "t1" });
+    await flush(clock);
+    let answer = () => {};
+    let rest = () => {};
+    seen.answers = new Promise((go) => (answer = go));
+    seen.afterFirst = new Promise((go) => (rest = go));
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"pnpm test"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    const first = stream($, { turnId: "t1" });
+    await flush(clock);
+    await notice("api_error");
+    await batch();
+    expect(sentParts(seen)).toEqual([retry(1)]);
+    await notice("api_error", "a1");
+    await notice("informational");
+    await notice("api_error");
+    await batch();
+    expect(sentParts(seen)).toEqual([retry(1), retry(2)]);
+    // The call's first chunk came and its arguments are still to come: the
+    // answer began, which the page is told before they are in.
+    answer();
+    await flush(clock);
+    await batch();
+    expect(sentParts(seen).map((part) => part.type)).toEqual([
+      "data-retry",
+      "data-retry",
+      "data-ends",
+    ]);
+    rest();
+    await first;
+    await batch();
+    expect(
+      sentParts(seen)
+        .slice(2)
+        .map((part) => part.type),
+    ).toEqual(["data-ends", "tool-input-available"]);
+    seen.afterFirst = null;
+    // The next request counts its own.
+    seen.answers = new Promise((go) => (answer = go));
+    seen.chunks = [{ kind: "text", index: 0, text: "All pass." }];
+    const second = stream($, { turnId: "t1" });
+    await flush(clock);
+    await notice("api_error");
+    answer();
+    await second;
+    await batch();
+    const after = sentParts(seen).slice(4);
+    expect(after.filter((part) => part.type === "data-retry")).toEqual([
+      retry(1),
+    ]);
+    expect(after.filter((part) => part.type === "data-ends")).toEqual([]);
+    // Between steps, a request tried again is not the reply's.
+    const said = sentParts(seen).length;
+    await notice("api_error");
+    await batch();
+    expect(sentParts(seen)).toHaveLength(said);
+    // A step that ends with no chunk, as when Claude Code goes to a fallback
+    // model, takes the line down with it: the page is not left saying retrying
+    // until the next step's call has its arguments.
+    let cut: (error: Error) => void = () => {};
+    seen.answers = new Promise((_, no) => (cut = no));
+    const lost = stream($, { turnId: "t1" }).catch(() => {});
+    await flush(clock);
+    await notice("api_error");
+    await batch();
+    expect(
+      sentParts(seen)
+        .slice(said)
+        .map((part) => part.type),
+    ).toEqual(["data-retry"]);
+    cut(new Error("step ended"));
+    await lost;
+    await batch();
+    expect(
+      sentParts(seen)
+        .slice(said)
+        .map((part) => part.type),
+    ).toEqual(["data-retry", "data-ends"]);
   });
 
   test("while another Bash call runs, as a subagent's, a command shows no output, as nothing says which new file is whose, and once that call ends its own shows", async ($, on) => {
@@ -11101,7 +11266,7 @@ describe("a window chat's mirror", () => {
       ...extra,
     });
 
-  /** A local command's own output, as the conversation file records it after the command (inferred: Claude Code 2.1.353 holds "Kept Fast mode ON" among its words). */
+  /** A local command's own output, as the conversation file records it after the command (Claude Code 2.1.354, typed and run by a plugin alike). */
   const outLine = (words: string, at: number) =>
     JSON.stringify({
       type: "user",
@@ -11117,8 +11282,10 @@ describe("a window chat's mirror", () => {
       lastFastTyped(
         [
           fastLine("on", 1_000),
+          outLine("Fast mode ON", 1_000),
           replyLine("fast"),
           fastLine("off", 2_000),
+          outLine("Fast mode OFF", 2_000),
           userLine,
         ].join("\n"),
         true,
@@ -11128,6 +11295,7 @@ describe("a window chat's mirror", () => {
       lastFastTyped(
         [
           fastLine("on", 1_000),
+          outLine("Fast mode ON", 1_000),
           fastLine("toggle", 3_000),
           fastLine("off", 4_000, { isSidechain: true }),
           JSON.stringify({
@@ -11146,8 +11314,41 @@ describe("a window chat's mirror", () => {
     ).toBeNull();
     // Of a long file's end, its first line, cut there, is not read.
     expect(
-      lastFastTyped([fastLine("on", 1_000), userLine].join("\n"), false),
+      lastFastTyped(
+        [fastLine("on", 1_000), outLine("Fast mode ON", 1_000)].join("\n"),
+        false,
+      ),
     ).toBeNull();
+  });
+
+  test("a /fast Claude Code says it did not do, or has not answered yet, is no ask: the one before it stands", () => {
+    const after = (args: string, ...out: string[]) =>
+      lastFastTyped(
+        [
+          fastLine("off", 1_000),
+          outLine("Fast mode OFF (this session only)", 1_000),
+          fastLine("on", 2_000),
+          outLine("↯ Fast mode ON · $8/$40 per Mtok", 2_000),
+          fastLine(args, 3_000),
+          ...out.map((words) => outLine(words, 3_000)),
+        ].join("\n"),
+        true,
+      );
+    const stands = { speed: "fast", at: 2_000 };
+    expect(after("off", "Fast mode OFF")).toEqual({
+      speed: "standard",
+      at: 3_000,
+    });
+    for (const words of [
+      "Kept Fast mode ON",
+      "Fast mode unchanged (cancelled)",
+      "Couldn't change fast mode. Try again.",
+    ])
+      expect(after("off", words)).toEqual(stands);
+    expect(after("off")).toEqual(stands);
+    expect(
+      after("on", "Fast mode unavailable: Fast mode requires usage credits"),
+    ).toEqual(stands);
   });
 
   test("a bare /fast, Claude Code's toggle, asks what its own output says, and the standard speed when it says neither or none is read", () => {
@@ -11167,9 +11368,9 @@ describe("a window chat's mirror", () => {
     expect(bare()).toEqual({ speed: "standard", at: 2_000 });
     expect(bare(outLine("Something else", 2_100))?.speed).toBe("standard");
     // Output after the next command is that command's.
-    expect(
-      bare(fastLine("on", 3_000), outLine("Fast mode OFF", 3_100)),
-    ).toEqual({ speed: "fast", at: 3_000 });
+    expect(bare(fastLine("on", 3_000), outLine("Fast mode ON", 3_100))).toEqual(
+      { speed: "fast", at: 3_000 },
+    );
     expect(
       bare(
         JSON.stringify({
@@ -11222,6 +11423,7 @@ describe("a window chat's mirror", () => {
       [
         replyLine("fast", { timestamp: BEFORE }),
         fastLine("off", 1_000_000),
+        outLine("Fast mode OFF", 1_000_000),
         userLine,
         replyLine("standard", { timestamp: AFTER }),
       ].join("\n"),
@@ -11393,6 +11595,12 @@ describe("a window chat's mirror", () => {
     await $.turn.complete({ ...done("t1"), answer: "Done." });
     await flush(clock);
     expect(window.ran).toEqual([{ command: "fast", args: "on" }]);
+    // The run says nothing itself: it is kept once its own output is in the
+    // conversation file.
+    expect(stored.has("askedSpeed:conversation-1")).toBe(false);
+    recorded(seen, path, "on", "Fast mode ON", await clock.now());
+    await clock.advance(100);
+    await flush(clock);
     expect(stored.get("askedSpeed:conversation-1")).toEqual({
       speed: "fast",
       at: expect.any(Number),
@@ -11433,6 +11641,34 @@ describe("a window chat's mirror", () => {
     });
   });
 
+  test("a /fast the page ran that Claude Code did not do says its words there and is no ask", async ($, on) => {
+    const window = commands(on);
+    const { clock, seen, stored } = await mirrored($, on);
+    const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
+    seen.transcriptPath = path;
+    seen.files.set(path, replyLine("standard", { timestamp: BEFORE }));
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, words: [command("c1", "fast", "on")] },
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(1);
+    const words = "Fast mode unavailable: Fast mode requires usage credits";
+    recorded(seen, path, "on", words, await clock.now());
+    await clock.advance(100);
+    await flush(clock);
+    expect(parts(seen).find((p) => p.turn === "page-command-c1")).toMatchObject(
+      {
+        end: { text: words, outcome: "failed" },
+        runsOn: { nextSpeed: null, chosenSpeed: null },
+      },
+    );
+    expect(stored.has("askedSpeed:conversation-1")).toBe(false);
+  });
+
   test("a bare /fast from the page, which opens Claude Code's toggle in the window, is not run", async ($, on) => {
     const window = commands(on);
     const { clock, seen } = await mirrored($, on);
@@ -11449,6 +11685,19 @@ describe("a window chat's mirror", () => {
       { end: { outcome: "failed" } },
     );
   });
+
+  /** Adds to the conversation file the rows Claude Code writes of a `/fast` a plugin ran, just after the run resolved. */
+  const recorded = (
+    seen: { files: Map<string, string> },
+    path: string,
+    args: string,
+    words: string,
+    at: number,
+  ) =>
+    seen.files.set(
+      path,
+      [seen.files.get(path), fastLine(args, at), outLine(words, at)].join("\n"),
+    );
 
   /** A window chat launched at Fast whose last reply was served at it. */
   const atFast = async ($: Parameters<TestBody>[0], on: On) => {
@@ -11488,7 +11737,7 @@ describe("a window chat's mirror", () => {
     expect(window.ran).toEqual([{ command: "fast", args: "off" }]);
     const typed = () => seen.submitted.some((text) => text.endsWith("push it"));
     expect(typed()).toBe(false);
-    window.held.shift()!({});
+    window.held.shift()!({ text: "Fast mode OFF" });
     await flush(clock);
     expect(typed()).toBe(true);
     expect(stored.get("askedSpeed:conversation-1")).toEqual({
@@ -11517,7 +11766,7 @@ describe("a window chat's mirror", () => {
     expect(window.ran).toHaveLength(1);
   });
 
-  test("a /fast off Claude Code holds for a confirm in the window holds the page's words only COMMAND_DIALOG_MS, and is kept once it runs", async ($, on) => {
+  test("a /fast off that waits in the window holds the page's words only COMMAND_DIALOG_MS, is said on the page as waiting, and is kept once it runs", async ($, on) => {
     const { clock, seen, window } = await atFast($, on);
     window.answers.fast = "held";
     await $.turn.start({ text: "work", turnId: "t1" });
@@ -11537,6 +11786,14 @@ describe("a window chat's mirror", () => {
     await clock.advance(COMMAND_DIALOG_MS);
     await flush(clock);
     expect(typed()).toBe(true);
+    // A turn that has ended, with no hold: the page's words do not wait.
+    const waits = {
+      begin: {
+        text: "The window's /fast off waits at the laptop: this chat's speed choice is Standard.",
+      },
+      end: { outcome: "done" },
+    };
+    expect(ownActs(seen)).toMatchObject([waits]);
     // No other starts while it waits, though a later answer tells it again.
     await $.turn.start({ text: "push it", turnId: "t2" });
     await flush(clock);
@@ -11547,9 +11804,12 @@ describe("a window chat's mirror", () => {
     await $.turn.complete({ ...done("t2"), answer: "Pushed." });
     await flush(clock);
     expect(window.ran).toHaveLength(1);
-    window.held.shift()!({});
+    window.held.shift()!({ text: "Fast mode OFF" });
     await flush(clock);
-    expect(ownActs(seen)).toMatchObject([{ end: { outcome: "done" } }]);
+    expect(ownActs(seen)).toMatchObject([
+      waits,
+      { end: { text: "Fast mode OFF" }, runsOn: { chosenSpeed: "standard" } },
+    ]);
   });
 
   test("a /fast off the window could not run is tried again at a later post's answer, and never posted as run", async ($, on) => {
@@ -11568,7 +11828,7 @@ describe("a window chat's mirror", () => {
     // Nothing more runs until an answer tells it again.
     await clock.advance(60_000);
     expect(window.ran).toHaveLength(1);
-    delete window.answers.fast;
+    window.answers.fast = { text: "Fast mode OFF" };
     await $.turn.start({ text: "again", turnId: "t2" });
     await flush(clock);
     seen.chatAnswers.push({
@@ -11579,6 +11839,58 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(window.ran).toHaveLength(2);
     expect(ownActs(seen)).toHaveLength(1);
+  });
+
+  test("a /fast off Claude Code did not do is no ask: it runs again at a later post's answer, never at once", async ($, on) => {
+    const { clock, seen, stored, window } = await atFast($, on);
+    window.answers.fast = { text: "Couldn't change fast mode. Try again." };
+    // Every post is answered with Standard, as while the choice is Standard.
+    seen.chatAnswer = { status: 200, body: { ok: true, speed: "standard" } };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toEqual([{ command: "fast", args: "off" }]);
+    expect(stored.has("askedSpeed:conversation-1")).toBe(false);
+    expect(ownActs(seen)).toEqual([]);
+    window.answers.fast = { text: "Fast mode OFF" };
+    await $.turn.start({ text: "again", turnId: "t2" });
+    await flush(clock);
+    await $.turn.complete({ ...done("t2"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(2);
+    expect(stored.get("askedSpeed:conversation-1")).toMatchObject({
+      speed: "standard",
+    });
+  });
+
+  test("a /fast off said to wait that then does not take says so on the page, and runs again only after a later turn", async ($, on) => {
+    const { clock, seen, window } = await atFast($, on);
+    window.answers.fast = "held";
+    // Every post is answered with Standard, the turns that say how it goes too.
+    seen.chatAnswer = { status: 200, body: { ok: true, speed: "standard" } };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    await clock.advance(COMMAND_DIALOG_MS);
+    await flush(clock);
+    window.held.shift()!({ text: "Fast mode unchanged (cancelled)" });
+    await flush(clock);
+    expect(ownActs(seen).slice(1)).toMatchObject([
+      {
+        begin: {
+          text: "The window's /fast off did not take: it is tried again after a later turn.",
+        },
+        end: { text: "Fast mode unchanged (cancelled)", outcome: "failed" },
+      },
+    ]);
+    expect(window.ran).toHaveLength(1);
+    await $.turn.start({ text: "again", turnId: "t2" });
+    await flush(clock);
+    await $.turn.complete({ ...done("t2"), answer: "Done." });
+    await flush(clock);
+    expect(window.ran).toHaveLength(2);
   });
 
   test("a Standard told in answer to a post sent before a Fast was typed in the window is not run", async ($, on) => {
@@ -11596,6 +11908,7 @@ describe("a window chat's mirror", () => {
       [
         replyLine("fast", { timestamp: BEFORE }),
         fastLine("on", 1_000_000),
+        outLine("Fast mode ON", 1_000_000),
       ].join("\n"),
     );
     await $.turn.complete({ ...done("t1"), answer: "Done." });
@@ -13032,8 +13345,10 @@ describe("a window chat's mirror", () => {
     ran({ result: "ok" });
     await call;
     await flush(clock);
+    // That it was taken is told at once, however long the call then runs.
     expect(asksTold(seen).filter((a) => a.id === id)).toEqual([
       opened,
+      { id, state: "taken" },
       { id, state: "answered", by: "page", said: "Allowed" },
     ]);
   });
@@ -13173,6 +13488,62 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(await hook).toMatchObject({ decision: { behavior: "allow" } });
     expect(seen.waitBodies).toHaveLength(waits + 1);
+  });
+
+  test("a plan answered on the page hours after it was asked reaches its hook, through lost requests, updates and a message waiting, and a child process covers the whole wait", async ($, on) => {
+    on("tool.call", () => new Promise(() => undefined) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    await $.turn.start({ text: "plan it", turnId: "t1" });
+    await flush(clock);
+    $.tool
+      .call({ tool: "ExitPlanMode", plan: "1. Fix it" } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    const hook = $.classic.PermissionRequest({
+      tool_name: "ExitPlanMode",
+      tool_input: { plan: "1. Fix it" },
+    } as never);
+    let settled = false;
+    void hook.then(() => (settled = true));
+    await flush(clock);
+    const id = asksTold(seen)[0]!.id;
+    // The hook's own clock runs while no `$` call of its does, a pause on
+    // the clock included: one runs from its start to its end.
+    expect(seen.covers).toEqual([{ runs: true }]);
+    const holds = () => seen.waitBodies.length;
+    for (const [lost, times] of [
+      [HELD_FAILED, 12],
+      [HELD_UPDATING, 12],
+    ] as const)
+      for (let i = 0; i < times; i++) {
+        const before = holds();
+        seen.held.at(-1)!(lost);
+        await flush(clock);
+        // Held again within the longest pause, however many failed.
+        await clock.advance(ASK_LOOK_MAX_MS);
+        await flush(clock);
+        expect(holds()).toBe(before + 1);
+      }
+    // A message that would wake an idle window answers a hold at once; the
+    // next says it is past it, and the window's own cursor stays, so the
+    // message still wakes it once the turn is over.
+    seen.held.at(-1)!('{"wake":"dc-s7","id":"dc-m9"}');
+    await flush(clock);
+    expect(seen.waitBodies.at(-1)).toMatchObject({ cursors: ["dc-m9"] });
+    await clock.advance(3 * 60 * 60_000);
+    await flush(clock);
+    expect(settled).toBe(false);
+    expect(seen.covers).toEqual([{ runs: true }]);
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id, answer: { allow: true } }] },
+    };
+    seen.held.at(-1)!('{"chat":"me-k3"}');
+    await flush(clock);
+    expect((await hook).decision).toMatchObject({ behavior: "allow" });
+    await flush(clock);
+    expect(seen.covers).toEqual([{ runs: false }]);
   });
 
   test("a plan the main loop asks to approve is shown on the page by its words, and the page's Approve allows it, naming no mode", async ($, on) => {
@@ -13354,6 +13725,7 @@ describe("a window chat's mirror", () => {
             multi: false,
           },
         ],
+        windowOnly: false,
       },
     });
     seen.chatAnswer = {
@@ -14023,6 +14395,7 @@ describe("a window chat's mirror", () => {
               multi: false,
             },
           ],
+          windowOnly: false,
         },
       },
     ]);
@@ -14616,6 +14989,45 @@ describe("a window chat's mirror", () => {
     });
     await flush(clock);
     expect(parts(seen).at(-1)).toMatchObject({ turn: "t2", running: [] });
+  });
+
+  test("the page's Stop ends the turn's foreground subagent with it: the turn's end alone is said, and the page lists the subagent no more", async ($, on) => {
+    on("tool.call", () => new Promise(() => undefined) as never);
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "check the date", turnId: "t1" });
+    await flush(clock);
+    const date = { description: "Check the date", prompt: "Run date." };
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Agent" },
+      { kind: "input", index: 0, json: JSON.stringify(date) },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    // The turn's abort stops the call, which then rejects.
+    $.tool
+      .call({ tool: "Agent", ...date, tool_use_id: "toolu_1" } as never)
+      .catch(() => undefined);
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      running: [{ id: "toolu_1", label: "Check the date", kind: "subagent" }],
+    });
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t1"]);
+    await $.turn.complete({
+      ...done("t1"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t1",
+      running: [],
+      end: { outcome: "stopped" },
+    });
+    expect(new Set(parts(seen).map((post) => post.turn)).size).toBe(1);
   });
 
   test("with no words waiting, the note alone tells the model to carry on, kept on the page as the harness's line", async ($, on) => {

@@ -3649,7 +3649,8 @@ function launchListener($: Engine, ready: boolean): void {
   );
 }
 
-async function waitOnce($: Engine): Promise<Held> {
+/** Holds devcorner's request once, past the messages this window has woken for, or those `past` names. */
+async function waitOnce($: Engine, past?: string[]): Promise<Held> {
   let url: string;
   let init: { method: string; headers: Record<string, string>; body: string };
   try {
@@ -3657,7 +3658,7 @@ async function waitOnce($: Engine): Promise<Held> {
     if (!token) return { kind: "failed", why: "no token" };
     const base = await baseOf($);
     const from = (await read($, woke)) ?? undefined;
-    const each = await read($, cursors);
+    const each = past ?? (await read($, cursors));
     const said = mirrorSaid();
     url = `${base}/mcp/hooks/claude-code`;
     init = {
@@ -5176,6 +5177,8 @@ export type MirrorPart =
   | { type: "data-ask"; data: AskState }
   | { type: "data-hold"; data: HoldState }
   | { type: "data-tasks"; data: { tasks: WindowTask[] } }
+  /** A request of the main loop's Claude Code tries again by itself (`tellRetry`), as devcorner's `LaptopRetry`: Claude Code tells a plugin neither why nor how many tries it makes. */
+  | { type: "data-retry"; data: { kind: "other"; attempt: number; of: null } }
   | ShellMark;
 
 /**
@@ -5211,15 +5214,16 @@ export interface AskQuestion {
   multi: boolean;
 }
 
-/** What this window waits on its person for: a tool by its name and label (never its input whole), and whether only the window can answer it (a subagent's in a window, since a background agent's dialog there waits on the hook), the model's questions, or the main loop's plan waiting for approval (`ExitPlanMode`), by its words. */
+/** What this window waits on its person for: a tool by its name and label (never its input whole), the model's questions, or the main loop's plan waiting for approval (`ExitPlanMode`), by its words; and whether only the window can answer it (a subagent's permission in a window, since a background agent's dialog there waits on the hook, or any whose hook no longer waits for the page, `giveAskToWindow`). */
 export type Ask =
   | { kind: "permission"; tool: string; label: string; windowOnly: boolean }
-  | { kind: "question"; questions: AskQuestion[] }
-  | { kind: "plan"; plan: string };
+  | { kind: "question"; questions: AskQuestion[]; windowOnly: boolean }
+  | { kind: "plan"; plan: string; windowOnly: boolean };
 
-/** Where one of this window's asks stands, as devcorner's page is told (`data-ask`). */
+/** Where one of this window's asks stands, as devcorner's page is told (`data-ask`): `taken` once the page's answer reached its hook, before the call it settles ends. */
 export type AskState =
   | { id: string; state: "open"; ask: Ask }
+  | { id: string; state: "taken" }
   | { id: string; state: "answered"; by: "page" | "window"; said: string }
   | { id: string; state: "expired" };
 
@@ -5520,8 +5524,16 @@ async function windowModel($: Engine): Promise<WindowModel> {
 // devcorner takes as the chat's newest choice when it ran after the one it
 // holds, and starts the chat's next launch at; a launch's own ask is
 // devcorner's already. Times are this machine's own clock, as the
-// conversation file's. A bare `/fast` opens Claude Code's toggle, so what it
-// asked is read from its own output (`bareFast`).
+// conversation file's.
+//
+// Claude Code may not do what a `/fast` asks ("Fast mode unavailable: …",
+// "Couldn't change fast mode. Try again."), and a run of it from the plugin
+// (`$.command.run`) resolves all the same, with no text in a window (Claude
+// Code 2.1.354, tried). So each `/fast`, the page's and the typed alike, is
+// read by its own output in the conversation file (`fastOutput`): one that did
+// not leave fast mode as it asked is no ask, and the ask before it stands. A
+// bare `/fast` opens Claude Code's toggle, so its output alone says what it
+// asked (`bareFast`).
 
 /** The speed a window says its last reply was served at, and the speed it was asked for (`LaptopWindowModel` in devcorner). */
 interface WindowSpeed {
@@ -5650,34 +5662,63 @@ function userRow(line: string): { words: string; at: number | null } | null {
 }
 
 /**
- * Where a bare `/fast` (the row at `from` of `lines`) left fast mode: it
- * opens Claude Code's toggle, which the person switches and confirms, or
- * leaves as it was, so its own output says it ("Fast mode ON", "Kept Fast
- * mode OFF"), in its row or the rows after it before the next command.
- * The standard speed for an output that says neither, or none read: Fast
- * bills extra, so an older Fast is never assumed.
+ * What Claude Code said a `/fast` (the row at `from` of `lines`) came to: its
+ * own output, in its row or the rows after it before the next command. Null
+ * for none written yet.
  */
-function bareFast(lines: readonly string[], from: number): string {
+function fastOutput(lines: readonly string[], from: number): string | null {
   for (let i = from; i < lines.length; i++) {
     const line = lines[i]!;
     if (i > from && line.includes(COMMAND_ROW)) break;
     if (!line.includes(COMMAND_OUT)) continue;
     const out = tagWords(userRow(line)?.words ?? "", "local-command-stdout");
-    if (out === null) continue;
-    const said = FAST_RESULT.exec(out)?.[1]?.toLowerCase();
-    return said === "on" ? "fast" : "standard";
+    if (out !== null) return out;
   }
-  return "standard";
+  return null;
 }
+
+/** The speed a `/fast`'s own output says it left the window at; null for one that says neither, as one Claude Code did not apply. */
+function fastLeft(out: string): string | null {
+  const said = FAST_RESULT.exec(out)?.[1]?.toLowerCase();
+  return said === undefined ? null : said === "on" ? "fast" : "standard";
+}
+
+/**
+ * Where a bare `/fast` left fast mode, by its output (`out`): it opens Claude
+ * Code's toggle, which the person switches and confirms, or leaves as it was
+ * ("Fast mode ON", "Kept Fast mode OFF"). The standard speed for an output
+ * that says neither, or none read: Fast bills extra, so an older Fast is
+ * never assumed.
+ */
+const bareFast = (out: string | null): string =>
+  (out === null ? null : fastLeft(out)) ?? "standard";
 
 /**
  * The newest `/fast` the conversation file records as a command of the main
  * loop's (`text`, as `lastReplySpeed` reads it), as an ask with when Claude
- * Code wrote it: `/fast on` or `/fast off` by its words, a bare `/fast` by
- * its output (`bareFast`). Null for none, words that ask neither, and a row
- * that says no time, which no reply can be paired with.
+ * Code wrote it: `/fast on` or `/fast off` once its output says it did that
+ * (`fastLeft`), a bare `/fast` by its output (`bareFast`). Passed over for an
+ * older one: words that ask neither, one Claude Code did not apply or has not
+ * answered yet, and a row that says no time, which no reply can be paired
+ * with. Null for none.
  */
 export function lastFastTyped(text: string, whole: boolean): SpeedAsk | null {
+  for (const row of fastRows(text, whole)) {
+    const speed =
+      row.args === "" ? bareFast(row.out) : fastSet("fast", row.args);
+    if (speed === null) continue;
+    if (row.args !== "" && (row.out === null || fastLeft(row.out) !== speed))
+      continue;
+    return { speed, at: row.at };
+  }
+  return null;
+}
+
+/** Each `/fast` the conversation file records as a command of the main loop's (`text`, as `lastReplySpeed` reads it), the newest first: its words, its output (`fastOutput`) and when Claude Code wrote it. */
+function* fastRows(
+  text: string,
+  whole: boolean,
+): Generator<{ args: string; out: string | null; at: number }> {
   const lines = text.split("\n");
   if (!whole) lines.shift();
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -5686,12 +5727,12 @@ export function lastFastTyped(text: string, whole: boolean): SpeedAsk | null {
     const row = userRow(line);
     if (row === null || !row.words.includes(FAST_ROW) || row.at === null)
       continue;
-    const args = tagWords(row.words, "command-args") ?? "";
-    const speed = args === "" ? bareFast(lines, i) : fastSet("fast", args);
-    if (speed === null) continue;
-    return { speed, at: row.at };
+    yield {
+      args: tagWords(row.words, "command-args") ?? "",
+      out: fastOutput(lines, i),
+      at: row.at,
+    };
   }
-  return null;
 }
 
 /** A speed as the page names it: Claude Code's `fast` is its "Fast"; the standard one is none. */
@@ -5788,6 +5829,83 @@ async function askedSpeed(
   return newest;
 }
 
+/** The end of the conversation file, at most its last `back` bytes, and whether that is the whole of it; null when Claude Code names no file or no size for it. Rejects when it cannot be read. */
+async function conversationEnd(
+  $: Engine,
+  back: number,
+): Promise<{ text: string; whole: boolean } | null> {
+  const path = (await $.session.info()).transcriptPath;
+  if (typeof path !== "string" || path === "") return null;
+  const size = (await $.fs.stat(path)).size;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
+    return null;
+  const offset = Math.max(0, size - back);
+  const text = String(await $.fs.read(path, { offset, length: size - offset }));
+  return { text, whole: offset === 0 };
+}
+
+/** How long a `/fast` the plugin ran is waited for in the conversation file, which Claude Code writes about 0.1 s after the run resolves (2.1.354), and how often it is read meanwhile. */
+const FAST_OUTPUT_MS = 2_000;
+const FAST_OUTPUT_LOOK_MS = 100;
+
+/**
+ * What Claude Code said the `/fast` the plugin ran came to (`ran`, begun at
+ * `began`): what the run printed, else its output in the conversation file.
+ * Null when neither says it within `FAST_OUTPUT_MS`.
+ */
+async function fastSaid(
+  $: Engine,
+  ran: CommandRunResult,
+  began: number,
+): Promise<string | null> {
+  const printed = ran.text?.trim() ?? "";
+  if (printed !== "") return printed;
+  try {
+    for (let waited = 0; ; waited += FAST_OUTPUT_LOOK_MS) {
+      const end = await conversationEnd($, SPEED_READ_FIRST);
+      if (end === null) return null;
+      const [newest] = fastRows(end.text, end.whole);
+      if (newest !== undefined && newest.at >= began && newest.out !== null)
+        return newest.out.trim();
+      if (waited >= FAST_OUTPUT_MS) return null;
+      await $.clock.sleep(FAST_OUTPUT_LOOK_MS);
+    }
+  } catch {
+    // Not readable here: what it came to is not known.
+    return null;
+  }
+}
+
+/**
+ * Runs `/fast on|off` with `$.command.run` and keeps `speed`, what it asks,
+ * as the window's newest ask with when it ran, so the head pairs it only with
+ * a reply that began after it. Not when Claude Code says it did not do it:
+ * the ask before stands, and the page reads Claude Code's words. One whose
+ * output cannot be read is taken as done. Rejects when Claude Code refuses to
+ * run it.
+ */
+async function runFast(
+  $: Engine,
+  args: string,
+  speed: string,
+  line: string,
+): Promise<CommandEnd> {
+  const began = await $.clock.now();
+  const ran = await $.command.run({ command: "fast", args });
+  // Read before its output is waited for, so a choice made meanwhile is newer.
+  const at = await $.clock.now();
+  const said = await fastSaid($, ran, began);
+  if (said !== null && fastLeft(said) !== speed)
+    return { text: said, outcome: "failed" };
+  speedAsks += 1;
+  newestAsk = speed;
+  await $.session
+    .id()
+    .then((id) => $.store.set(askedSpeedKey(id), { speed, at }))
+    .catch(() => {});
+  return { text: said ?? commandOutcome(line, ran), outcome: "done" };
+}
+
 /**
  * What served the last reply, from the end of the conversation file
  * (`lastReplySpeed`), read further back while it holds none, with the newest
@@ -5799,22 +5917,14 @@ async function servedSpeed($: Engine): Promise<{
   typed: SpeedAsk | null;
 }> {
   try {
-    const path = (await $.session.info()).transcriptPath;
-    if (typeof path !== "string" || path === "")
-      return { served: "unknown", typed: null };
-    const size = (await $.fs.stat(path)).size;
-    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0)
-      return { served: "unknown", typed: null };
     for (let back = SPEED_READ_FIRST; ; back *= 2) {
-      const offset = Math.max(0, size - Math.min(back, SPEED_READ_MOST));
-      const text = String(
-        await $.fs.read(path, { offset, length: size - offset }),
-      );
-      const read = lastReplySpeed(text, offset === 0);
+      const end = await conversationEnd($, Math.min(back, SPEED_READ_MOST));
+      if (end === null) return { served: "unknown", typed: null };
+      const read = lastReplySpeed(end.text, end.whole);
       if (read !== "further" || back >= SPEED_READ_MOST)
         return {
           served: read === "further" ? "unknown" : read,
-          typed: lastFastTyped(text, offset === 0),
+          typed: lastFastTyped(end.text, end.whole),
         };
     }
   } catch {
@@ -5901,12 +6011,20 @@ let standardTold: number | null = null;
 /** Whether the window runs `/fast off` of its own now (`runStandardTold`), which holds the page's words meanwhile. */
 let standardRuns = false;
 
-/** The window's own `/fast off` while it has not ended (`ranStandard`), as one waiting on a confirm in the window may outlast the hold, so no other is started meanwhile; null for none. */
-let standardRun: Promise<void> | null = null;
+/** The window's own `/fast off` while it has not ended (`ranStandard`), as one Claude Code keeps waiting may outlast the hold, so no other is started meanwhile; null for none. */
+let standardRun: Promise<CommandEnd> | null = null;
 
 /** The line a turn of the window's own `/fast off` keeps on its chat, as the window's act, never as its person's words. */
 const STANDARD_TOLD_LINE =
   "The window ran /fast off: this chat's speed choice is Standard.";
+
+/** The line a turn that says the window's own `/fast off` still waits keeps on its chat, and its words; and the line of the turn that says it then did not take, for one said to wait. */
+const STANDARD_WAITS_LINE =
+  "The window's /fast off waits at the laptop: this chat's speed choice is Standard.";
+const STANDARD_WAITS =
+  "Claude Code has not finished it and may be asking something in the window. Your messages go on meanwhile, and may run at Fast until it ends.";
+const STANDARD_KEPT_LINE =
+  "The window's /fast off did not take: it is tried again after a later turn.";
 
 /**
  * Reads the speed a post's answer tells the window to run at (`told`), the
@@ -5927,8 +6045,9 @@ function speedTold(told: unknown, sent: number): void {
  * conversation file holds, wins, and nothing runs when the window's newest
  * ask is Standard already. What ran is kept as the window's own ask, which
  * its next post says (`chosenSpeed`), and posted on the chat as a turn the
- * harness began (`STANDARD_TOLD_LINE`). One that fails is tried again only
- * once a later post's answer tells it again.
+ * harness began (`STANDARD_TOLD_LINE`). One that fails, or that Claude Code
+ * did not apply, is tried again only once a later post's answer tells it
+ * again.
  */
 async function runStandardTold($: Engine): Promise<void> {
   const told = standardTold;
@@ -5940,10 +6059,11 @@ async function runStandardTold($: Engine): Promise<void> {
   if (told !== speedAsks) return;
   const asked = await askedSpeed($).catch(() => undefined);
   if (asked === undefined || asked?.speed === "standard") return;
-  // Claude Code may ask its person to confirm it in the window
-  // (`CONFIRMED_BUILTINS`), where no hook sees it: the page's words wait for
-  // it only `COMMAND_DIALOG_MS`, then go on, and what it comes to is kept
-  // whenever it ends.
+  // Claude Code may keep it waiting in the window (`CONFIRMED_BUILTINS`),
+  // where no hook sees it: the page's words wait for it only
+  // `COMMAND_DIALOG_MS`, then the page is told and they go on, and what it
+  // comes to is kept whenever it ends. Told as a turn that has ended, never a
+  // hold: a hold says the page's words wait, and these do not.
   const ran = ranStandard($, from).finally(() => {
     standardRun = null;
   });
@@ -5956,50 +6076,68 @@ async function runStandardTold($: Engine): Promise<void> {
     }),
   ]);
   timer?.cancel();
-  if (waits)
-    noteTrail(
-      $,
-      "speed",
-      "/fast off waits at the laptop; the page's words go on",
-    );
+  if (!waits) return;
+  noteTrail(
+    $,
+    "speed",
+    "/fast off waits at the laptop; the page's words go on",
+  );
+  await postOwnAct($, from, STANDARD_WAITS_LINE, {
+    text: STANDARD_WAITS,
+    outcome: "done",
+  });
+  void ran.then((end) =>
+    end.outcome === "failed"
+      ? postOwnAct($, from, STANDARD_KEPT_LINE, end)
+      : undefined,
+  );
 }
 
 /**
  * Runs the window's own `/fast off` (`runStandardTold`) and keeps what it
  * came to: the window's newest ask, which its next post says, and a turn the
  * harness began on the chat it mirrored as it began (`from`). One Claude
- * Code refuses is noted in the trail alone. Never rejects.
+ * Code refuses or does not apply is noted in the trail, and on the chat only
+ * when the chat was told it waits (`runStandardTold`), since it is tried
+ * again after every turn. Never rejects.
  */
-async function ranStandard($: Engine, from: Mirror | null): Promise<void> {
+async function ranStandard(
+  $: Engine,
+  from: Mirror | null,
+): Promise<CommandEnd> {
   const line = "/fast off";
-  let end: CommandEnd;
-  try {
-    const ran = await $.command.run({ command: "fast", args: "off" });
-    const at = await $.clock.now();
-    await $.store.set(askedSpeedKey(await $.session.id()), {
-      speed: "standard",
-      at,
-    });
-    speedAsks += 1;
-    newestAsk = "standard";
-    end = { text: commandOutcome(line, ran), outcome: "done" };
-  } catch (error) {
-    noteTrail($, "speed", `${line} not run: ${commandRefused(error)}`);
-    return;
-  }
+  const end = await runFast($, "off", "standard", line).catch(
+    (error: unknown): CommandEnd => ({
+      text: `Not run in the window: ${commandRefused(error)}.`,
+      outcome: "failed",
+    }),
+  );
+  if (end.outcome === "failed")
+    noteTrail($, "speed", `${line} did not take: ${end.text}`);
+  else await postOwnAct($, from, STANDARD_TOLD_LINE, end);
+  return end;
+}
+
+/** How the key of a turn of the window's own act begins (`postOwnAct`). */
+const OWN_ACT = "standard-told-";
+/** Names those turns, with the clock's time, so no two share a key. */
+let ownActs = 0;
+
+/** Posts an act of the window's own on the chat it mirrored as the act began (`from`), whole, as a turn the harness began with `line`; nothing once it mirrors another. Its answer tells no Standard (`speedTold`). Never rejects. */
+async function postOwnAct(
+  $: Engine,
+  from: Mirror | null,
+  line: string,
+  end: CommandEnd,
+): Promise<void> {
+  const key = `${OWN_ACT}${++ownActs}-${await $.clock.now().catch(() => 0)}`;
   if (mirror === null || mirror !== from) return;
-  const key = `standard-told-${speedAsks}-${await $.clock.now().catch(() => 0)}`;
   await mirrorPost($, {
     whole: {
       thread: mirror.thread,
       turn: key,
       of: null,
-      begin: {
-        text: STANDARD_TOLD_LINE,
-        from: "harness",
-        took: [],
-        images: [],
-      },
+      begin: { text: line, from: "harness", took: [], images: [] },
       parts: [],
       join: [],
       held: {},
@@ -7389,8 +7527,11 @@ async function postMirror(
     // The page's ask to move a held command to the background, by its hold.
     if (typeof body.background === "string" && payload.of !== null)
       await backgroundFromPage($, payload.of, body.background);
-    if (Array.isArray(body.answers)) takeAnswers(body.answers);
-    speedTold(body.speed, asksSent);
+    if (Array.isArray(body.answers)) takeAnswers($, body.answers);
+    // A turn that says how the window's own `/fast off` goes is answered with
+    // Standard while it has not taken: acting on that would run it again at
+    // once, and again with the turn that says so.
+    if (!payload.turn?.startsWith(OWN_ACT)) speedTold(body.speed, asksSent);
     if (Array.isArray(body.words)) {
       // Read first, so nothing comes between the words and what they set.
       const now = await $.clock.now();
@@ -7499,9 +7640,58 @@ function keepStep(m: Pick<Mirror, "steps" | "said">, part: MirrorPart): void {
  */
 let endsUnsaid = false;
 
+/**
+ * How often Claude Code tried the request of the main loop's step under way
+ * again, counted over the whole step, also where Claude Code begins its own
+ * count again (its rows say attempt 1 again after a stream cut half way), and
+ * whether the page's head still says so: it was told, and nothing of the
+ * step came since. Null while no step is under way, when no request is the
+ * reply's.
+ */
+let retries: { made: number; shown: boolean } | null = null;
+
+/**
+ * Tells the page that Claude Code tries a request of the main loop's again
+ * by itself, with its attempt. Claude Code adds an `api_error` notice to the
+ * conversation as each retry begins, which `session.append` raises with no
+ * words and no counts, and a session that is not `claude -p` keeps the
+ * notice in no file: so the attempt is counted here, and the kind of failure
+ * and the most tries are not known.
+ */
+function tellRetry($: Engine): void {
+  if (retries === null) return;
+  retries.made += 1;
+  if (mirror === null || mirror.turn === null) return;
+  retries.shown = true;
+  mirror.parts.push({
+    type: "data-retry",
+    data: { kind: "other", attempt: retries.made, of: null },
+  });
+  mirrorSoon($);
+}
+
+/**
+ * Ends the page's retrying line with `data-ends`, which draws nothing, for an
+ * answer that began with no part to draw, or a step that ended before one.
+ */
+function endRetryLine($: Engine, m: Mirror): void {
+  if (retries === null) return;
+  retries.shown = false;
+  endsUnsaid = false;
+  m.parts.push({ type: "data-ends" });
+  mirrorSoon($);
+}
+
 /** Gathers the parts a chunk of the mirrored turn's response makes, its tool lines kept for the reply, and posts them soon. */
 function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
   const parts = stepParts(m, chunk);
+  // The page says retrying until another part comes, and a tool call makes
+  // none until its arguments are all in: `data-ends`, which draws nothing,
+  // says the answer began.
+  if (retries?.shown && chunk.kind !== "engine") {
+    if (parts.length === 0) endRetryLine($, m);
+    else retries.shown = false;
+  }
   if (parts.length === 0) return;
   for (const part of parts) {
     keepStep(m, part);
@@ -7865,17 +8055,24 @@ function endSession($: Engine): void {
 // The page's answer comes back on a post's answer (`answers`). While an ask
 // waits on the page, the hook that waits holds devcorner's held request
 // (`Wait`), which the page's answer ends with the `{chat}` frame, and then
-// posts a look that takes it (`holdForPage`): a hook's own time is bounded
-// (10 s) but time inside a `$` call is not, so the page may answer for as
-// long as the window's dialog waits (a background session's subagent's ask,
-// or one in a window nobody sees, which has no dialog until its hook
-// returns, for `BACKGROUND_ASK_HOLD_MS`).
+// posts a look that takes it (`holdForPage`), and holds again, however many
+// holds fail between: a network lost, a devcorner updating or a laptop
+// asleep only puts the next one off. A hook's own time is bounded (10 s, 40
+// in a build with no JIT) but time inside a `$` call is not, so a permission
+// hook keeps one running for its whole wait (`coverWait`), and the page may
+// answer for as long as the window's dialog waits (a background session's
+// subagent's ask, or one in a window nobody sees, which has no dialog until
+// its hook returns, for `BACKGROUND_ASK_HOLD_MS`). A hook Claude Code ends
+// all the same leaves its dialog to the window, and the page is told so
+// (`giveAskToWindow`), never left with buttons nothing listens to.
 // Only a tool's name and its label go, never its input whole nor anything it
 // read or wrote.
 
-/** Where holds fail, how soon a turn asks devcorner for the page's answer instead; each look after waits half as long again, up to `ASK_LOOK_MAX_MS`. */
+/** How long a wait for the page's answer pauses after a hold that failed or answered at once, before it holds again; each pause after in a row is half as long again, up to `ASK_LOOK_MAX_MS`. */
 export const ASK_LOOK_MS = 1_500;
 export const ASK_LOOK_MAX_MS = 15_000;
+/** How long the child process that covers a hook's wait sleeps (`coverWait`), in seconds: started again as it ends, and at most this long left behind by a Claude Code that was killed. */
+export const COVER_S = 3_600;
 /** How long a subagent's permission ask in a background session, or in a window nobody sees, waits for the page before its hook returns and the window's own dialog takes it. Long, as the person is often away and the page is where they answer. */
 export const BACKGROUND_ASK_HOLD_MS = 30 * 60_000;
 /** How often a subagent's ask held for the page while nobody sees its window looks again whether anyone does (`windowUnseen`): an engine read and a local command, never a devcorner call. */
@@ -7918,9 +8115,6 @@ export const BACKGROUND_ASK_LINE = "A background agent waits on your answer";
 let askTurn: { id: string; said: string[]; command: boolean } | null = null;
 /** Names the turns begun for asks, with the clock's time, so no two share a key. */
 let askTurns = 0;
-let askLook: Timer | undefined;
-/** How long the next look waits. */
-let askLookMs = ASK_LOOK_MS;
 /** The permission asks no tool call of the turn was found for, which the turn's next step closes as answered in the window. */
 const looseAsks = new Set<string>();
 /** The page's answer to each permission ask under its tool call's id, until the call's end says whose answer Claude Code took. */
@@ -8065,80 +8259,111 @@ function askWhat(ask: Ask): string {
 
 /**
  * Looks for the page's answer to ask `id` while it waits, from inside `$`
- * calls alone: devcorner's held request, which the page's answer ends at
- * once (`{chat}`), then a look post, whose answer carries it. A hook that
- * awaits this spends almost none of its own time (`HookBudget` counts only
- * the gaps between those calls), so the page can answer for as long as the
- * window's dialog waits. Resolves once the ask is answered or closed; or,
- * once holds fail or answer at once `QUICK_MAX` times in a row, hands the
- * looking to the clock (`lookForAnswers`), whose waits a hook pays from
- * its own time. A `{chat}` frame given at once counts as quick, as in
- * `hold`: devcorner gives it to every hold until a post is heard, so posts
- * that never go would otherwise hold again and again at once.
+ * calls alone, until it is answered or closed: devcorner's held request,
+ * which the page's answer ends at once (`{chat}`), then a look post, whose
+ * answer carries it.
  */
 function holdForPage($: Engine, id: string): Promise<void> {
-  return holdWhile(
-    $,
-    () => {
-      const pending = asks.get(id);
-      return (
-        pending !== undefined && !pending.taken && !byWindowAlone(pending.ask)
-      );
-    },
-    () => {
-      askLookMs = ASK_LOOK_MS;
-      lookForAnswers($);
-    },
-  );
+  return holdWhile($, () => {
+    const pending = asks.get(id);
+    return (
+      pending !== undefined && !pending.taken && !byWindowAlone(pending.ask)
+    );
+  });
 }
 
 /**
  * Holds devcorner's held request while `waiting` says something waits on the
- * page, posting a look each time it ends, as `holdForPage` says; `fallback`
- * takes the looking over once holds fail or answer at once.
+ * page, posting a look each time it ends, as `holdForPage` says. A hold that
+ * failed, or that devcorner answered `updating`, is asked again after a pause
+ * (`ASK_LOOK_MS`, growing to `ASK_LOOK_MAX_MS` while they go on), never given
+ * up; one that failed once it had run its length was cut on the way, and is
+ * asked again at once, as in `hold`. So are holds answered at once, up to
+ * `QUICK_MAX` in a row, a `{chat}` frame's among them: devcorner gives it to
+ * every hold until a post is heard. A message that would wake an idle window
+ * answers every hold at once, ahead of the page's answer, until a hold says
+ * it is past it: these say so, and only these, so the message still wakes
+ * the window once its turn is over.
  */
-async function holdWhile(
-  $: Engine,
-  waiting: () => boolean,
-  fallback: () => void,
-): Promise<void> {
+async function holdWhile($: Engine, waiting: () => boolean): Promise<void> {
   let quickly = 0;
+  let pause = ASK_LOOK_MS;
+  let past = await read($, cursors);
   while (waiting()) {
     const began = await $.clock.now();
-    const held = await waitOnce($);
+    const held = await waitOnce($, past);
     if (!waiting()) return;
-    const fast = (await $.clock.now()) - began < QUICK_MS;
+    const lasted = (await $.clock.now()) - began;
     // Whatever ended the hold, the look takes any answer the page gave.
     await mirrorPost($, {});
-    quickly = fast ? quickly + 1 : 0;
-    if (held.kind === "not-live") {
-      asideEndedSession($, held.session);
-      if (quickly < QUICK_MAX) continue;
+    if (held.kind === "not-live") asideEndedSession($, held.session);
+    if (held.kind === "wake" || held.kind === "notice")
+      past = withCursor(past, held.id);
+    const failed =
+      held.kind === "updating" || (held.kind === "failed" && lasted < HOLD_MS);
+    quickly = !failed && lasted < QUICK_MS ? quickly + 1 : 0;
+    if (!failed && quickly < QUICK_MAX) {
+      if (quickly === 0) pause = ASK_LOOK_MS;
+      continue;
     }
-    if (
-      held.kind === "failed" ||
-      held.kind === "updating" ||
-      quickly >= QUICK_MAX
-    ) {
-      if (waiting()) fallback();
+    if (!waiting()) return;
+    try {
+      await $.clock.sleep(pause);
+    } catch {
+      // The module unloaded with it: nothing is left to wait for.
       return;
     }
+    pause = Math.min(ASK_LOOK_MAX_MS, Math.round(pause * 1.5));
+  }
+}
+
+/**
+ * Waits for `answer` in a hook with one `$` call kept running all along, a
+ * child process that sleeps: a hook's clock stands still while one of its
+ * `$` calls runs, a `$.clock` wait excepted (`HookBudget`), so what the wait
+ * itself does, its pauses between failed holds above all, spends none of the
+ * hook's own time, however long the person takes. Where no `sleep` runs
+ * (Windows), the hook pays its pauses, and is ended once they come to its
+ * budget.
+ */
+async function coverWait<T>($: Engine, answer: Promise<T>): Promise<T> {
+  let over = false;
+  let child: ReturnType<Engine["process"]["spawn"]> | null = null;
+  void (async () => {
+    try {
+      while (!over) {
+        const began = await $.clock.now();
+        if (over) return;
+        child = $.process.spawn({ argv: ["sleep", String(COVER_S)] });
+        for await (const _ of child) if (over) return;
+        // One that ends at once sleeps nowhere: never started in a loop.
+        if ((await $.clock.now()) - began < QUICK_MS) return;
+      }
+    } catch (error) {
+      $.ui.log(`a hook's wait goes uncovered: ${errorText(error)}`, {
+        to: "debug",
+      });
+    }
+  })();
+  try {
+    return await answer;
+  } finally {
+    over = true;
+    // Kills the child (`$.process.spawn`'s contract for `return()`).
+    void child?.return({ code: null, signal: null });
   }
 }
 
 /**
  * Turns an ask still waiting on the page into the window's alone, as its hold
- * ran out (`BACKGROUND_ASK_HOLD_MS`) or its window was seen again
- * (`windowSeen`): the page is told, so it drops its buttons for an answer
+ * ran out (`BACKGROUND_ASK_HOLD_MS`), its window was seen again
+ * (`windowSeen`) or Claude Code ended the hook that waited, its dialog still
+ * open: the page is told, so it drops its buttons for an answer
  * that can no longer land, and the hook's wait ends.
  */
 function giveAskToWindow($: Engine, id: string): void {
   const pending = asks.get(id);
-  if (
-    pending === undefined ||
-    pending.taken ||
-    pending.ask.kind !== "permission"
-  )
+  if (pending === undefined || pending.taken || byWindowAlone(pending.ask))
     return;
   pending.ask = { ...pending.ask, windowOnly: true };
   sayAsk($, { id, state: "open", ask: pending.ask });
@@ -8319,18 +8544,15 @@ function dropAsks(): void {
   asks.clear();
   looseAsks.clear();
   pageAllowed.clear();
-  askLook?.cancel();
-  askLook = undefined;
   askTurn = null;
   callsUnderWay.length = 0;
 }
 
-/** Whether only the window answers an ask: a subagent's permission, which no hook waits on. */
-const byWindowAlone = (ask: Ask): boolean =>
-  ask.kind === "permission" && ask.windowOnly;
+/** Whether only the window answers an ask, which no hook waits on. */
+const byWindowAlone = (ask: Ask): boolean => ask.windowOnly;
 
-/** The page's answers a post's answer carries, each handed to its ask's wait once. */
-function takeAnswers(answers: unknown[]): void {
+/** The page's answers a post's answer carries, each handed to its ask's wait once. An allow or a deny is told to the page as taken at once: its call may run long before its end says how the ask closed. */
+function takeAnswers($: Engine, answers: unknown[]): void {
   for (const raw of answers) {
     if (raw === null || typeof raw !== "object") continue;
     const { id, answer } = raw as { id?: unknown; answer?: unknown };
@@ -8346,6 +8568,7 @@ function takeAnswers(answers: unknown[]): void {
     )
       continue;
     pending.taken = true;
+    if ("allow" in read) sayAsk($, { id: id as string, state: "taken" });
     pending.done(read);
   }
 }
@@ -8363,21 +8586,6 @@ export function pageAnswer(value: unknown): PageAnswer | null {
   )
     return { answers: raw.answers as string[][] };
   return null;
-}
-
-/** Posts while an ask waits on the page's answer, which a post's answer carries: soon, then less often (`ASK_LOOK_MS`, `ASK_LOOK_MAX_MS`). */
-function lookForAnswers($: Engine): void {
-  if (askLook !== undefined) return;
-  askLook = $.clock.after(askLookMs, () => {
-    askLook = undefined;
-    askLookMs = Math.min(ASK_LOOK_MAX_MS, Math.round(askLookMs * 1.5));
-    if (mirror === null || mirror.turn === null) return;
-    if (
-      ![...asks.values()].some((one) => !one.taken && !byWindowAlone(one.ask))
-    )
-      return;
-    void mirrorPost($, {}).then(() => lookForAnswers($));
-  });
 }
 
 // ---- What holds a window chat's turn ----
@@ -8549,13 +8757,10 @@ function tellHold($: Engine, held: HeldCall): void {
   sayHold($, { id: held.id, state: "held", hold: held.hold });
   if (!held.hold.background || holdingForPage) return;
   holdingForPage = true;
-  void holdWhile(
-    $,
-    () =>
-      [...holds.values()].some(
-        (one) => one.told && one.hold.background && one.turn === mirror?.turn,
-      ),
-    () => undefined,
+  void holdWhile($, () =>
+    [...holds.values()].some(
+      (one) => one.told && one.hold.background && one.turn === mirror?.turn,
+    ),
   ).finally(() => {
     holdingForPage = false;
   });
@@ -10918,6 +11123,8 @@ async function runOnce(
 ): Promise<CommandEnd> {
   running.runs = true;
   try {
+    const fast = fastSet(running.name, args);
+    if (fast !== null) return await runFast($, args, fast, line);
     const ran = await $.command.run({
       command: running.name,
       ...(args === "" ? {} : { args }),
@@ -10925,18 +11132,6 @@ async function runOnce(
     // The effort is known only from a model call (`turn.step`), so the one
     // `/effort` set is what the chat's head is told now, with this post.
     windowEffort = effortSet(running.name, args) ?? windowEffort;
-    // What the page asked for is kept for the session with when it ran, so
-    // the head pairs it only with a reply that began after it.
-    const fast = fastSet(running.name, args);
-    if (fast !== null) {
-      speedAsks += 1;
-      newestAsk = fast;
-      const at = await $.clock.now();
-      await $.session
-        .id()
-        .then((id) => $.store.set(askedSpeedKey(id), { speed: fast, at }))
-        .catch(() => {});
-    }
     return { text: commandOutcome(line, ran), outcome: "done" };
   } catch (error) {
     // Handed over and no turn took it: no turn will, so its end says why.
@@ -10971,13 +11166,18 @@ async function runOnce(
 // `COMMAND_DIALOG_MS` is said on the page as waiting at the laptop
 // (`dialogOnPage`), never a silent wait.
 
-/** The built-ins of `PAGE_BUILTINS` Claude Code may ask its person to confirm in the window before they run. */
+/**
+ * The built-ins of `PAGE_BUILTINS` Claude Code may keep waiting in the window
+ * before they run: `/model` and `/effort` on a confirm; `/fast` on what is not
+ * known, since `/fast off` asked nothing where it was tried (Claude Code
+ * 2.1.354, on no account with Fast).
+ */
 const CONFIRMED_BUILTINS: ReadonlySet<string> = new Set([
   "model",
   "effort",
   "fast",
 ]);
-/** How long a page's `/model`, `/effort` or `/fast` may run before the page is told the window waits on its person: each ends at once unless Claude Code asks to confirm it. */
+/** How long a page's `/model`, `/effort` or `/fast` may run before the page is told it waits in the window: each ends at once unless Claude Code keeps it waiting (`CONFIRMED_BUILTINS`). */
 export const COMMAND_DIALOG_MS = 3_000;
 /** The page's answer to a switch held back that keeps the window's model, as Claude Code's dialog words it. */
 export const SWITCH_NO = "No, go back";
@@ -11025,6 +11225,7 @@ function switchAsk(sw: ModelSwitch): Ask {
         multi: false,
       },
     ],
+    windowOnly: false,
   };
 }
 
@@ -11089,7 +11290,7 @@ async function dialogOnPage(
       tool: `/${running.name}`,
       label:
         running.name === "fast"
-          ? `Claude Code asks there to confirm ${line}`
+          ? `Claude Code has not finished ${line} and may be asking something there`
           : `Claude Code asks there to confirm ${line}, as the switch re-reads the whole conversation`,
       background: false,
     },
@@ -13482,8 +13683,10 @@ export const register: Register = (on) => {
     const mirrored = () =>
       mirror?.turn === e.turnId && e.agentId === undefined ? mirror : null;
     // A subagent may run at an effort of its own; the window's is the main loop's.
-    if (e.agentId === undefined)
+    if (e.agentId === undefined) {
       windowEffort = typeof e.effort === "string" ? e.effort : null;
+      retries = { made: 0, shown: false };
+    }
     // An agent going on, the main loop or a subagent, means any dialog it
     // waited on was answered; and after a stop a stop hook carried on, that
     // the next part begins.
@@ -13498,19 +13701,34 @@ export const register: Register = (on) => {
     }
     const going = mirrored();
     if (going !== null) nextPart($, going);
-    for await (const chunk of next(e)) {
-      const m = mirrored();
-      if (m !== null) {
-        modelAnswered = m.turn;
-        mirrorChunk($, m, chunk);
+    try {
+      for await (const chunk of next(e)) {
+        const m = mirrored();
+        if (m !== null) {
+          modelAnswered = m.turn;
+          mirrorChunk($, m, chunk);
+        }
+        yield chunk;
       }
-      yield chunk;
+      // A response that ended with no stop of its own leaves nothing open for
+      // the next one to run into.
+      const m = mirrored();
+      if (m !== null)
+        mirrorChunk($, m, { kind: "stop", stopReason: null, usage: null });
+    } finally {
+      // A step that ends before any chunk, as when Claude Code goes to a
+      // fallback model, leaves the next one to begin with the line unsaid.
+      const m = mirrored();
+      if (m !== null && retries?.shown) endRetryLine($, m);
+      if (e.agentId === undefined) retries = null;
     }
-    // A response that ended with no stop of its own leaves nothing open for
-    // the next one to run into.
-    const m = mirrored();
-    if (m !== null)
-      mirrorChunk($, m, { kind: "stop", stopReason: null, usage: null });
+  });
+
+  // A request of the main loop's Claude Code tries again by itself. A
+  // subagent's says nothing of the turn's own.
+  on("session.append", { door: "notice" }, ($, e, next) => {
+    if (e.agentId === undefined && e.message.name === "api_error") tellRetry($);
+    return next(e);
   });
 
   on("turn.complete", async ($, e, next) => {
@@ -13709,10 +13927,10 @@ export const register: Register = (on) => {
   // settings hook had its say, in the mirrored turn, or in one begun for it
   // when none is (`beginAskTurn`). Claude Code runs this hook beside its
   // dialog, so the person may answer either; the page's answer is this
-  // hook's. It waits for it inside `$` calls (`holdForPage`), so its own
-  // time stays short of its budget however long the dialog waits; only where
-  // holds fail does it wait on the clock, and then the page answers within
-  // that budget. A background agent's dialog in a window waits on this hook
+  // hook's. It waits for it with a `$` call running all along (`coverWait`),
+  // so none of the wait is its own time, however long the dialog waits and
+  // however many holds fail; ended all the same, it leaves the ask to the
+  // window (`next.signal`). A background agent's dialog in a window waits on this hook
   // instead, so there a subagent's ask is the window's alone and the hook
   // returns as it opens it; a background session, or a window nobody sees
   // (`windowUnseen`), has no window to keep blank, so there the ask waits
@@ -13761,7 +13979,7 @@ export const register: Register = (on) => {
             label: toolLabel(JSON.stringify(e.tool_input ?? null)),
             windowOnly,
           }
-        : { kind: "plan", plan };
+        : { kind: "plan", plan, windowOnly: false };
     const page = openAsk($, id, ask, agent);
     if (call === undefined && asks.has(id)) looseAsks.add(id);
     // Its dialog shows once this returns; its call's end, or its agent's
@@ -13775,11 +13993,10 @@ export const register: Register = (on) => {
       agent === null
         ? undefined
         : $.clock.after(BACKGROUND_ASK_HOLD_MS, () => giveAskToWindow($, id));
+    next.signal.addEventListener("abort", () => giveAskToWindow($, id));
     if (unseen && asks.has(id)) await holdUnseen($, id, e.tool_name);
-    await Promise.race([page, holdForPage($, id)]);
-    // Holds that fail hand the looking to the clock, so the ask may still
-    // wait here: the cap stands until it is answered or closed.
-    const answer = await page;
+    void holdForPage($, id);
+    const answer = await coverWait($, page);
     cap?.cancel();
     await letGoUnseen($, id);
     if (answer === null) return settled;
@@ -13864,9 +14081,12 @@ export const register: Register = (on) => {
     const page = openAsk(
       $,
       id,
-      { kind: "question", questions },
+      { kind: "question", questions, windowOnly: false },
       e.agentId ?? null,
     );
+    // Its time is never counted while the dialog beneath is open, so this
+    // hook needs no cover (`coverWait`).
+    next.signal.addEventListener("abort", () => giveAskToWindow($, id));
     void holdForPage($, id);
     const beneath = next(e);
     const first = await Promise.race([
