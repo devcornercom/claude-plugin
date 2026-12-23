@@ -104,6 +104,21 @@
 # session's start and in /dc, and on a machine's first run begins /dc login
 # itself (dc-t576).
 #
+# A compaction drops what the conversation read, and devcorner forgets what it
+# holds only when it hears of one. So a compaction's SessionStart is kept in a
+# file of its caller's own (`compacted`) before it is posted, and removed once
+# devcorner answered it. One it refused, as while devcorner updates, is told by
+# the caller's next hook in place of what that hook asks: a prompt's, a tool
+# call's, which waits for it this once, or PreToolUse, which runs before each
+# call of a devcorner tool, so devcorner answers no such call on a set the
+# conversation has lost. That hook gives the briefing the compaction's own
+# would have, in its own event's name. A turn's end leaves it, since the
+# briefing would carry the turn on for nothing, and so does a resume, which
+# its next prompt follows. One whose answer ran out of time may have been
+# taken all the same, so the hooks leave it alone for a minute, then tell it
+# again. Each telling after the first says how many seconds ago the compaction
+# was: devcorner owes nothing again for one it had recorded.
+#
 # DEVCORNER_URL overrides the local address, as it does in the plugin's
 # .mcp.json.
 #
@@ -185,6 +200,8 @@ fi
 HEAD_BYTES=8192
 # Seconds to leave devcorner alone after a call to it failed.
 DOWN_HOLD=60
+# How curl exits when a call ran out of time.
+OUT_OF_TIME=28
 # One small file per session: when it last asked, how that call went, and
 # when an ask last handed over all there was.
 state="${DEVCORNER_HOOK_STATE:-${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}}/hook-stamps"
@@ -334,7 +351,9 @@ claims="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/claim
 # Passes the whole event on, with the repo and branch from git, and the
 # session the conversation states it runs as when $1 names one (dc-t588).
 # With $2, the number of SessionStart hooks the instructions have, asks for
-# them on lines of their own, one a hook.
+# them on lines of their own, one a hook. $3 is how many seconds ago the
+# compaction it tells again was. Fails as curl does when devcorner did not
+# answer that it took it: with OUT_OF_TIME when it may have.
 forward() {
   dir="${CLAUDE_PROJECT_DIR:-$PWD}"
   repo=$(remote "$dir")
@@ -349,7 +368,8 @@ forward() {
     ${launch:+-H "X-Devcorner-Idle-Wakes: $idle"} \
     ${1:+-H "X-Devcorner-Claim: $1"} \
     ${2:+-H "X-Devcorner-Instruction-Hooks: $2"} \
-    --data-binary @- || true
+    ${3:+-H "X-Devcorner-Compacted-Ago: $3"} \
+    --data-binary @-
 }
 
 # The instructions the first SessionStart hook leaves for the others, one
@@ -374,6 +394,19 @@ claim_of() {
   esac
 }
 
+# Keeps the compaction $chunk in the caller's file $compacted: when it was,
+# $1, then when a telling of it last ran out of time, $2, 0 for none; then the
+# event. Written whole and then moved in place, so a script killed as it
+# writes never leaves a part of an event.
+keep_compacted() {
+  (
+    umask 077
+    mkdir -p "$state" &&
+      printf '%s %s\n%s\n' "$1" "$2" "$chunk" >"$compacted.$$" &&
+      mv -f "$compacted.$$" "$compacted"
+  ) 2>/dev/null || rm -f "$compacted.$$"
+}
+
 # Passes a SessionStart on with the session its conversation states it runs
 # as (dc-t588), so a resume or a compaction is briefed on that session when
 # the window had drifted from it. The event holds no words of the model's,
@@ -391,6 +424,8 @@ start_event() {
       ;;
     esac
   fi
+  source=
+  field "$chunk" source && source=$value
   if [ -z "$conversation" ]; then
     printf '%s' "$chunk" | forward "$said"
     return 0
@@ -401,7 +436,24 @@ start_event() {
     rm -f "$file.$i"
     i=$((i + 1))
   done
+  agent=
+  field "$chunk" agent_id && agent=$value
+  compacted="$state/$conversation${agent:+.$agent}.compacted"
+  if [ "$source" = compact ]; then
+    was=$(date +%s)
+    keep_compacted "$was" 0
+  fi
   answer=$(printf '%s' "$chunk" | forward "$said" "$instruction_hooks")
+  went=$?
+  if [ "$source" = compact ]; then
+    if [ "$went" -eq 0 ]; then
+      rm -f "$compacted"
+    elif [ -s "$compacted" ]; then
+      # Told again whole, so nothing of an answer cut short is given now.
+      answer=
+      [ "$went" -ne "$OUT_OF_TIME" ] || keep_compacted "$was" "$(date +%s)"
+    fi
+  fi
   first=${answer%%"$nl"*}
   # Each instructions hook's file, written whole and then moved in place;
   # empty when its hook has nothing to give, so it stops waiting either way.
@@ -494,9 +546,11 @@ SessionStart)
   fi
   start_event
   # Stamps and markers of conversations that ended a day or more ago are no
-  # use; a claim is kept a month, for a resume.
+  # use; a claim is kept a month, for a resume, and so is a compaction
+  # devcorner never took.
   find "$state" -maxdepth 1 -type f -name '*.stamp' -mtime +1 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type f -name '*.held*' -mtime +1 -delete 2>/dev/null
+  find "$state" -maxdepth 1 -type f -name '*.compacted*' -mtime +30 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type d -name '*.asking' -mtime +1 -exec rm -rf {} + 2>/dev/null
   find "$markers" -maxdepth 1 -type f -name '*.waiting' -mtime +1 -delete 2>/dev/null
   find "$claims" -maxdepth 1 -type f -name '*.claim' -mtime +30 -delete 2>/dev/null
@@ -511,7 +565,7 @@ SubagentStop)
   # Whole: the background tasks come after the model's last message.
   chunk=$(cat)
   ;;
-PostToolUse | UserPromptSubmit | Stop)
+PreToolUse | PostToolUse | UserPromptSubmit | Stop)
   # The start of each line is enough, and reading to the end lets Claude Code
   # finish writing.
   chunk=$(cut -b "1-$HEAD_BYTES")
@@ -533,7 +587,7 @@ PostToolUse | UserPromptSubmit | Stop)
     printf '%s' "$chunk" | forward
     exit 0
     ;;
-  PostToolUse | UserPromptSubmit | Stop | SubagentStop) ;;
+  PreToolUse | PostToolUse | UserPromptSubmit | Stop | SubagentStop) ;;
   *) exit 0 ;;
   esac
   ;;
@@ -579,6 +633,8 @@ caller="$state/$session${agent:+.$agent}"
 stamp="$caller.stamp"
 held="$caller.held"
 asking="$caller.asking"
+# A compaction of the caller's that devcorner has not answered (`start_event`).
+compacted="$caller.compacted"
 
 # How devcorner writes a delivery for this event and for PostToolUse, up to
 # the context's text, and the blank line between two deliveries' texts, as
@@ -679,6 +735,41 @@ say() {
   esac
 }
 
+# Whether a compaction is to be told now: one is kept, and no telling of it
+# ran out of time within the last DOWN_HOLD seconds. Sets `was`, when it was,
+# and `now`.
+compaction_waits() {
+  [ -s "$compacted" ] || return 1
+  was=
+  late=
+  read -r was late 2>/dev/null <"$compacted" || return 1
+  case $was in '' | *[!0-9]*) was=0 ;; esac
+  case $late in '' | *[!0-9]*) late=0 ;; esac
+  now=$(date +%s)
+  [ "$now" -ge "$((late + DOWN_HOLD))" ]
+}
+
+# Tells devcorner of the compaction it has not answered, and sets `out` to the
+# briefing it answers, in this event's own name; to nothing when another hook
+# of the caller's told it meanwhile.
+tell_compacted() {
+  out=
+  compaction_waits || return 0
+  chunk=$(sed 1d "$compacted")
+  out=$(printf '%s' "$chunk" |
+    forward "$(claim_of "$session")" "" "$((now - was))")
+  went=$?
+  if [ "$went" -ne 0 ]; then
+    [ "$went" -ne "$OUT_OF_TIME" ] || keep_compacted "$was" "$(date +%s)"
+    return 1
+  fi
+  rm -f "$compacted"
+  case $out in
+  "$opening"*) out="$own${out#"$opening"}" ;;
+  *) out= ;;
+  esac
+}
+
 # Give the server fresh checkout evidence before it hands over any mail.
 # Starts already include the remote in forward.
 launch_repo=
@@ -714,6 +805,21 @@ if [ "$event" = SubagentStop ]; then
   exit 0
 fi
 
+# Before a call of a devcorner tool: a compaction devcorner has not answered is
+# told first, though a call to it was refused a moment ago, since this one may
+# reach it. Of calls made side by side one tells it, and the others wait.
+if [ "$event" = PreToolUse ]; then
+  compaction_waits || exit 0
+  trap '[ "$(cat "$asking/pid" 2>/dev/null)" = "$$" ] && drop_asking' EXIT
+  trap 'exit 1' HUP INT TERM PIPE
+  claim_asking || {
+    wait_asking
+    claim_asking
+  }
+  tell_compacted && [ -n "$out" ] && printf '%s\n' "$out"
+  exit 0
+fi
+
 # What an earlier ask kept for this caller. A tool call's hook gives it at
 # once and asks nothing more this time. A prompt's or a turn's end gives it
 # with its own answer, once an ask still on its way has ended, and still
@@ -727,6 +833,12 @@ if [ "$event" = PostToolUse ]; then
 else
   wait_asking
 fi
+
+# A compaction still to be told: a turn's end leaves it to the hook after it,
+# and so does one that gives what was kept, which the briefing would push past
+# one hook's cap.
+owed=
+[ "$event" != Stop ] && [ ! -s "$held" ] && compaction_waits && owed=yes
 
 every="${DEVCORNER_HOOK_EVERY:-10}"
 case $every in '' | *[!0-9]*) every=10 ;; esac
@@ -765,6 +877,8 @@ fresh=$last
 due=yes
 if [ "$mark" = down ]; then
   [ "$now" -lt "$((last + DOWN_HOLD))" ] && due=
+elif [ -n "$owed" ]; then
+  :
 elif [ "$pending" = 0 ] && [ "$now" -lt "$((fresh + fallback))" ]; then
   due=
 elif [ "$event" = PostToolUse ]; then
@@ -804,11 +918,16 @@ if [ "$event" = PostToolUse ]; then
     # the hook that took it.
     trap '[ "$(cat "$asking/pid" 2>/dev/null)" = "$$" ] && drop_asking' EXIT
     trap 'exit 1' HUP INT TERM PIPE
-    printf '{"async":true}\n'
+    # A compaction is told while Claude Code waits, once: kept for the next
+    # hook, its briefing could reach a turn's end and carry the turn on.
+    if [ -n "$owed" ]; then aside=; else printf '{"async":true}\n'; fi
   fi
 fi
 
-if out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
+if [ -n "$owed" ]; then
+  # The briefing alone: what waits stays devcorner's until the next hook asks.
+  if tell_compacted; then went=ok; else went=down; fi
+elif out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
   -H "Authorization: Bearer $token" \
   -H "Content-Type: application/json" \
   ${launch:+-H "X-Devcorner-Launch: $launch"} \
@@ -825,8 +944,8 @@ if out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
   went=ok
 else
   went=down
-  out=
 fi
+[ "$went" = ok ] || out=
 line="$now $went $cleared"
 { printf '%s\n' "$line" >"$stamp"; } 2>/dev/null ||
   { mkdir -p "$state" && printf '%s\n' "$line" >"$stamp"; } 2>/dev/null ||

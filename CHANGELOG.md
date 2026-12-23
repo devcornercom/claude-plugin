@@ -2,6 +2,32 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.115.0 — 2026-12-22
+
+- A compaction is no longer missed when devcorner cannot be reached, as while it updates. The plugin tells devcorner of it at your next prompt or tool call, and always before the next call of a devcorner tool. Claude is then given its rules and memories to read again, where devcorner said it held them still. When devcorner's answer comes too late, the plugin waits a minute before it tells it again.
+- A message you send from the page as Claude Code compacts shows as read only once Claude read it. One that was left only in the compaction's summary was shown as read. It now reaches Claude again after its next step, or begins a turn of its own.
+
+## 0.114.0 — 2026-12-22
+
+- A message you send from the page is no longer lost when it says again, or begins with, one that Claude had not read as its turn stopped: "yes", then "yes, and deploy it". The later one was left out of what Claude is sent along with the first, while the chat showed both as read. What another plugin's or your own hook added after the same step stays too.
+
+## 0.113.0 — 2026-12-22
+
+- A window chat that asks your permission no longer says that the tool runs while it waits for you. Its "The window runs … in the foreground" comes 10 seconds after the tool began to run, where it counted the time the permission waited too.
+- A permission or a plan you answer in the window closes on the chat's page as the tool begins to run, where it stayed open until the tool ended. With the devcorner that comes with it, the chat list says "waits on you" from the ask until your answer, and no longer.
+- A background command or subagent that ends while a permission or a question waits for you leaves the chat's list of what runs at once. Claude Code hands its end to the conversation only once you answer, and the list said it was running until then.
+- A permission a background subagent waits on stays on the chat's page, and in the chat list, when a stop hook or a message from devcorner carries the turn on. The page lost it until that turn ended.
+
+## 0.112.0 — 2026-12-22
+
+- Words you send from the page while the window works ask for a brief answer now, before the work goes on, as they do in Codex and OpenCode chats. They show as read only once Claude read them: when a turn stops or fails first, or Claude Code is killed and restarts, they begin a turn of their own and are read once, where they used to show as read and were never answered. They reach Claude as the calls of a step are over, also when the last of them was denied.
+- A subagent's reply shows under its call in the chat once it ends. One that ends after its turn, as a subagent in the background often does, shows its reply in the turn its end begins.
+- The chat's head names the model that answers while the turn runs. When Claude Code goes to its fallback model, as while the one you picked is overloaded, it names that one with yours beside it, until a turn runs on yours again.
+- The page's Stop ends the commands and subagents the window left running in the background, and the command the stopped turn itself ran, which Claude Code used to move to the background and leave running. A Stop pressed in the window leaves them running, as before.
+- A chat started from the page ends what it left running on the laptop when you terminate it. A window you opened yourself keeps running, with what it runs.
+- When Claude Code ends unexpectedly and restarts a background session by itself, the chat says that Claude Code restarted and goes on with the work, where it said "A message Claude Code made".
+- A window stays itself when Claude Code connects devcorner again, as it does each hour when the machine's sign-in is renewed and at each `/reload-plugins`. devcorner used to forget which window the new connection was: runs and questions it sent were missing from its window chat, a hand-off on your word was refused, and its subagents could not update their own pull requests, until the agent called `start` again. The plugin now says a key of the window's own, random and kept on your machine alone, both in its status and with the connection. It needs the devcorner that reads it, which comes before it; an older one works as before.
+
 ## 0.111.0 — 2026-12-21
 
 - A window chat goes by what Claude Code says a `/fast` came to. One it did not do ("Fast mode unavailable: …") used to count as the speed asked, whether sent from the page or typed in the window: a `/fast off` that did not take was then never tried again. Now the speed asked before it stands, and one sent from the page says Claude Code's own words.

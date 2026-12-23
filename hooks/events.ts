@@ -69,6 +69,12 @@ export function statusEvent(e: {
    * plugin loaded again. Absent from a harness that cannot tell.
    */
   tools?: "out" | "in" | null;
+  /**
+   * The key the window's MCP connections send too, said with the plugin's
+   * version. Absent from a harness whose client names its
+   * conversation on each call.
+   */
+  connectionKey?: string | null;
 }) {
   return {
     hook_event_name: "Status",
@@ -87,6 +93,7 @@ export function statusEvent(e: {
     ...(e.light ? { light: true } : {}),
     ...(e.delivery !== null ? { delivery: e.delivery } : {}),
     ...(e.tools ? { tools: e.tools } : {}),
+    ...(e.connectionKey ? { connection_key: e.connectionKey } : {}),
   };
 }
 

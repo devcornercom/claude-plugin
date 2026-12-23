@@ -13,7 +13,6 @@ import {
   machineBrowseOf,
   onMachine,
   profileName,
-  JOINED_FROM_PAGE,
   sentBefore,
   PASTE_USAGE,
   PASTER,
@@ -138,6 +137,7 @@ import {
   whoText,
   PAUSE_LINE,
 } from "./register";
+import { midTurnWords } from "./mid-turn";
 import { PLUGIN_VERSION } from "./version";
 import { SESSIONS_SEND, dcText, nowText, nudgePrompt } from "./dc-text";
 import { laptopLineText, rowSegments } from "./row";
@@ -554,6 +554,8 @@ function world(
     return { value: variables[e.name] };
   });
   const seen = {
+    /** The main conversation as the next request sends it, each message by its text (`$.session.messages({ as: "api" })`): the first, and what each step's results went on with (`stepDone`). */
+    request: ["the first prompt"],
     /** Variables whose next read fails, once each (dc-t577). */
     envFails: [] as string[],
     asks: 0,
@@ -1184,6 +1186,18 @@ function world(
           isStderrTruncated: false,
         },
       };
+    // The window's connection key (hooks/connection-key.sh, which
+    // test/mcp-headers.test.ts runs for real).
+    if (e.argv[1]?.endsWith("/hooks/connection-key.sh"))
+      return {
+        value: {
+          exitCode: 0,
+          stdout: `${CONNECTION_KEY}\n`,
+          stderr: "",
+          isStdoutTruncated: false,
+          isStderrTruncated: false,
+        },
+      };
     // The hand-over to the hooks (a shell that writes standard input to its
     // file) and its removal, as the files they leave.
     if (e.argv[0] === "sh") seen.files.set(e.argv[4]!, e.init?.stdin ?? "");
@@ -1268,6 +1282,12 @@ function world(
     value: seen.focus,
   }));
   on("session.id", async () => ({ value: "conversation-1" }));
+  on("session.messages", async () => ({
+    value: seen.request.map((text) => ({
+      role: "user" as const,
+      content: [{ type: "text", text }],
+    })),
+  }));
   on("session.cwd", async () => ({ value: seen.cwd }));
   on("session.surfaces", async () => ({
     value: seen.surfaces === 0 ? [] : (["terminal"] as const),
@@ -1317,6 +1337,7 @@ function world(
       ) as never;
     });
   }
+  on("classic.PostToolBatch", async () => ({}));
   on("session.start", async (_$, e) => ({ cwd: e.cwd }));
   on("session.end", async (_$, e) => ({ sessionId: e.sessionId }));
   on("session.measure", async (_$, e) => e);
@@ -1356,6 +1377,9 @@ function world(
   on("turn.complete", async () => ({ text: "" }));
   return { clock, seen, stored };
 }
+
+/** What the window's connection key script prints. */
+const CONNECTION_KEY = "a1".repeat(32);
 
 const START = {
   cwd: "/work/shop",
@@ -7211,7 +7235,17 @@ describe("a window chat's mirror", () => {
       resume: "claude --resume conversation-1",
     },
   };
-  const STEP = { index: 0, model: "opus", messageCount: 1 } as const;
+  const STEP = {
+    index: 0,
+    // The window's own (`seen.model`), as a request names it.
+    model: "claude-opus-5-5",
+    messageCount: 1,
+  };
+  /** The word a turn's stream begins with once its model answers: the window's own model serves it. */
+  const SERVED = {
+    type: "data-served",
+    data: { model: STEP.model, asked: null },
+  };
   // The posts of a turn this window mirrored: a look names no turn, and is no
   // part of one (one is asked as a chat opens, and by a `{chat}` frame).
   const parts = (seen: { chats: Record<string, unknown>[] }) =>
@@ -7223,7 +7257,7 @@ describe("a window chat's mirror", () => {
     seen.chats.filter((c) => c.hook_event_name === "ChatParts");
   const stream = async (
     $: Parameters<TestBody>[0],
-    input: { turnId: string; agentId?: string },
+    input: { turnId: string; agentId?: string; model?: string },
   ) => {
     for await (const _ of $.turn.step({ ...STEP, ...input })) {
       /* read to its end */
@@ -7265,6 +7299,27 @@ describe("a window chat's mirror", () => {
     await flush(w.clock);
     return w;
   };
+
+  /** The calls of one step all have their results, the main loop's or a subagent's: what its next request reads after them. */
+  const stepDone = async (
+    $: Parameters<TestBody>[0],
+    seen: { request: string[] },
+    agent?: string,
+  ) => {
+    const { additionalContext: added } = await $.classic.PostToolBatch({
+      tool_calls: [],
+      ...(agent !== undefined && { agent_id: agent }),
+    } as never);
+    if (agent === undefined) seen.request.push((added ?? []).join("\n"));
+    return added;
+  };
+
+  /** The page's words in what a step's results go on with, each out of the marks of its join. */
+  const joinedWords = (added: readonly string[] | undefined) =>
+    added?.map(
+      (one) =>
+        /^<page-words-([\w-]+)>\n([^]*)\n<\/page-words-\1>$/.exec(one)?.[2],
+    );
 
   test("an opening sends the conversation so far, a wake's prompt left out", async ($, on) => {
     const { clock, seen, stored } = world(on);
@@ -7321,6 +7376,7 @@ describe("a window chat's mirror", () => {
     expect(parts(seen)[1]).toMatchObject({
       turn: "t1",
       parts: [
+        SERVED,
         { type: "text-start", id: "b1" },
         { type: "text-delta", id: "b1", delta: "Running." },
         { type: "text-end", id: "b1" },
@@ -7415,9 +7471,7 @@ describe("a window chat's mirror", () => {
     seen.heldChats.shift()!({ status: 200, body: { ok: true } });
     await clock.advance(MIRROR_BATCH_MS);
     await flush(clock);
-    const sent = parts(seen).flatMap(
-      (post) => post.parts as { type: string }[],
-    );
+    const sent = sentParts(seen);
     expect(sent[0]).toEqual({ type: "data-ends" });
     expect(
       sent.filter(
@@ -7493,17 +7547,19 @@ describe("a window chat's mirror", () => {
     };
     return { ...w, ran, ends, second };
   };
-  /** Every part the turn's posts sent, in order. */
+  /** Every part the turns' posts sent, in order, but the model each turn is served on, which its own test holds. */
   const sentParts = (seen: { chats: Record<string, unknown>[] }) =>
-    parts(seen).flatMap(
-      (post) =>
-        (post.parts ?? []) as {
-          type: string;
-          toolCallId?: string;
-          output?: string;
-          data?: { toolCallId: string; output: string };
-        }[],
-    );
+    parts(seen)
+      .flatMap(
+        (post) =>
+          (post.parts ?? []) as {
+            type: string;
+            toolCallId?: string;
+            output?: string;
+            data?: { toolCallId: string; output: string };
+          }[],
+      )
+      .filter((part) => part.type !== "data-served");
   const printedLines = (from: number, to: number) =>
     Array.from({ length: to - from + 1 }, (_, i) => `passed ${from + i}`)
       .join("\n")
@@ -7766,6 +7822,63 @@ describe("a window chat's mirror", () => {
         effort: "high",
         context: { used: 24_000, window: 200_000 },
       },
+    });
+  });
+
+  test("a turn Claude Code serves on another model by itself, as its fallback, says that model with the window's beside it, on its stream and on the chat, and the next turn served on the window's own says it alone", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const own = "claude-opus-5-5";
+    const fallback = "claude-haiku-5-5";
+    const served = () =>
+      parts(seen).flatMap((post) =>
+        ((post.parts ?? []) as { type: string; data?: unknown }[]).flatMap(
+          (part) =>
+            part.type === "data-served" ? [[post.turn, part.data]] : [],
+        ),
+      );
+    const answer = async (turnId: string, model: string) => {
+      seen.chunks = [{ kind: "text", index: 0, text: "On it." }];
+      await stream($, { turnId, model });
+      await clock.advance(MIRROR_BATCH_MS);
+      await flush(clock);
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await answer("t1", own);
+    expect(served()).toEqual([["t1", { model: own, asked: null }]]);
+    // The model devcorner holds already: nothing more of the window is said.
+    expect(parts(seen).at(-1)).not.toHaveProperty("runsOn");
+    // A subagent's model is its own.
+    await stream($, { turnId: "t1", agentId: "a1", model: fallback });
+    await answer("t1", fallback);
+    expect(served().slice(1)).toEqual([
+      ["t1", { model: fallback, asked: own }],
+    ]);
+    // Said on the chat too while the turn runs.
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { model: fallback, askedModel: own },
+    });
+    await answer("t1", fallback);
+    expect(served()).toHaveLength(2);
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: { text: "Done." },
+      runsOn: { model: fallback, askedModel: own },
+    });
+    await $.turn.start({ text: "more", turnId: "t2" });
+    await flush(clock);
+    await answer("t2", own);
+    expect(served().slice(2)).toEqual([["t2", { model: own, asked: null }]]);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { model: own, askedModel: null },
+    });
+    // A window set to another model since runs on that one.
+    await answer("t2", fallback);
+    seen.model = "claude-sonnet-5-5";
+    await $.turn.complete({ ...done("t2"), answer: "Done." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      runsOn: { model: "claude-sonnet-5-5", askedModel: null },
     });
   });
 
@@ -9332,19 +9445,19 @@ describe("a window chat's mirror", () => {
     await $.turn.start({ text: "work", turnId: "t1" });
     await flush(clock);
     // A subagent's result never takes them.
-    const inside = await $.tool.call({
-      tool: "Read",
-      file_path: "a",
-      agentId: "agent-1",
-    } as never);
-    expect(inside.context).toBeUndefined();
-    const ran = await $.tool.call({ tool: "Read", file_path: "b" } as never);
-    expect(ran.context).toEqual([
-      `${JOINED_FROM_PAGE}\n\nonly src/\n\n---\n\n> its reply\n\nand keep the tests`,
+    expect(await stepDone($, seen, "agent-1")).toBeUndefined();
+    expect(joinedWords(await stepDone($, seen))).toEqual([
+      midTurnWords("only src/\n\n---\n\n> its reply\n\nand keep the tests"),
     ]);
     expect(seen.toasts.at(-1)).toBe(
       "dc: your words from the page reached this turn",
     );
+    // Told joined once the model answers the request that carried them.
+    await flush(clock);
+    expect(parts(seen).filter((post) => post.join !== undefined)).toEqual([]);
+    seen.chunks = [{ kind: "text", index: 0, text: "Only src/ it is." }];
+    await stream($, { turnId: "t1" });
+    await clock.advance(MIRROR_BATCH_MS);
     await flush(clock);
     expect(parts(seen).at(-1)).toMatchObject({
       turn: "t1",
@@ -9352,8 +9465,7 @@ describe("a window chat's mirror", () => {
     });
     // Every answer still naming them until devcorner took the join, none is
     // joined again; the command waits, and the words behind it with it.
-    const again = await $.tool.call({ tool: "Read", file_path: "c" } as never);
-    expect(again.context).toBeUndefined();
+    expect(await stepDone($, seen)).toBeUndefined();
     seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
     await $.turn.complete(done("t1"));
     await flush(clock);
@@ -9361,6 +9473,24 @@ describe("a window chat's mirror", () => {
     expect(parts(seen).filter((post) => post.join !== undefined)).toHaveLength(
       1,
     );
+  });
+
+  test("words said while a step's calls run join once they all have their results, the last one denied too, as the next request waits for them all", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    // The person may still take them back while another call runs.
+    const read = await $.tool.call({ tool: "Read", file_path: "b" } as never);
+    expect(read.context).toBeUndefined();
+    seen.toolRefused = true;
+    await $.tool.call({ tool: "Bash", command: "git push" } as never);
+    expect(joinedWords(await stepDone($, seen))).toEqual([
+      midTurnWords("only src/"),
+    ]);
   });
 
   test("words a page Stop holds since devcorner's last answer never join: it is asked first", async ($, on) => {
@@ -9376,11 +9506,234 @@ describe("a window chat's mirror", () => {
       status: 200,
       body: { ok: true, stop: true, words: [] },
     };
-    const ran = await $.tool.call({ tool: "Read", file_path: "b" } as never);
-    expect(ran.context).toBeUndefined();
+    expect(await stepDone($, seen)).toBeUndefined();
     await flush(clock);
     expect(seen.aborted).toEqual(["t1"]);
     expect(parts(seen).filter((post) => post.join !== undefined)).toEqual([]);
+  });
+
+  test("the page's words joined to a turn are marked as the person's own, who waits on them, and ask a brief answer now before the work goes on", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    const words = joinedWords(await stepDone($, seen));
+    // The one wording every agent tool's chat is handed them in.
+    expect(words).toEqual([midTurnWords("only src/")]);
+    expect(words![0]).toMatch(
+      /their own words, sent mid-turn, and they are waiting to hear back\. Answer them briefly now, then go on with your work[\s\S]*only src\/$/,
+    );
+  });
+
+  test("words joined to a turn that ended before its model read them never join it, leave its conversation, and begin the next, where they are read once", async ($, on) => {
+    // Claude Code's own part: each row's text as it stands.
+    on("prompt.attachment", async (_$, e) => ({ text: e.text }));
+    const again: string[] = [];
+    on("ui.invalidate", async (_$, e) => {
+      again.push(e.event);
+      return { value: undefined };
+    });
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    const joins = () => parts(seen).filter((post) => post.join !== undefined);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    // A call runs while the step that made it is still being answered: what
+    // comes of that step after the join is not the words read.
+    let rest = () => {};
+    seen.afterFirst = new Promise((go) => (rest = go));
+    seen.chunks = [
+      { kind: "text", index: 0, text: "Reading." },
+      { kind: "text", index: 0, text: " And more." },
+    ];
+    const step = stream($, { turnId: "t1" });
+    await flush(clock);
+    const unread = (await stepDone($, seen))!;
+    expect(joinedWords(unread)).toEqual([midTurnWords("only src/")]);
+    rest();
+    await step;
+    seen.afterFirst = null;
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(joins()).toEqual([]);
+    // The next request fails before the model answers, and the turn with it.
+    seen.chunks = [];
+    await stream($, { turnId: "t1" });
+    const failed = $.turn.complete({ ...done("t1"), reason: "error" });
+    await clock.advance(FAILURE_WAIT_MS);
+    await failed;
+    await flush(clock);
+    expect(joins()).toEqual([]);
+    expect(seen.submitted).toEqual(["only src/"]);
+    expect(again).toContain("prompt.attachment");
+    // Claude Code kept them after that step's results, in one row with what
+    // other hooks added there: it is asked again what each such row says,
+    // and theirs are left out of it.
+    const label = "PostToolBatch hook additional context: ";
+    const row = async (...added: string[]) =>
+      (
+        await $.prompt.attachment({
+          type: "hook_additional_context",
+          text: label + added.join("\n"),
+          origin: { kind: "hook", event: "PostToolBatch" },
+        } as never)
+      ).text;
+    expect(await row(...unread)).toBeNull();
+    expect(await row("Lint passed.", ...unread, "Two files.")).toBe(
+      `${label}Lint passed.\n\nTwo files.`,
+    );
+    // Their own turn takes them, once, by what its person wrote.
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    await $.turn.start({ text: seen.submitted[0]!, turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t2",
+      begin: { from: "page", took: ["w1"], text: "only src/" },
+    });
+    // The same words said again, and then others that begin with them: each
+    // is read, and the first ones stay out.
+    for (const [key, text] of [
+      ["w2", "only src/"],
+      ["w3", "only src/, and deploy it"],
+    ] as const) {
+      seen.chatAnswer = {
+        status: 200,
+        body: { ok: true, words: [{ key, text, at: 2 }] },
+      };
+      await clock.advance(MIRROR_BEAT_MS);
+      await flush(clock);
+      const read = (await stepDone($, seen))!;
+      expect(joinedWords(read)).toEqual([midTurnWords(text)]);
+      expect(await row(...read)).toBe(label + read[0]);
+      expect(await row(...unread)).toBeNull();
+      seen.chunks = [{ kind: "text", index: 0, text: "On it." }];
+      await stream($, { turnId: "t2" });
+    }
+    await $.turn.complete({ ...done("t2"), answer: "On it." });
+    await flush(clock);
+    expect(seen.submitted).toHaveLength(1);
+    expect(joins().flatMap((post) => post.join)).toEqual(["w2", "w3"]);
+  });
+
+  test("words a compaction took before a request carried them are not read by its summary: they join again after a later step, or begin a turn of their own", async ($, on) => {
+    on("ui.invalidate", async () => ({ value: undefined }));
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    const joins = () =>
+      parts(seen).flatMap((post) => (post.join as string[] | undefined) ?? []);
+    const answered = async (turnId: string) => {
+      seen.chunks = [{ kind: "text", index: 0, text: "Going on." }];
+      await stream($, { turnId });
+      await clock.advance(MIRROR_BATCH_MS);
+      await flush(clock);
+    };
+    /** What a compaction that keeps no step leaves of the conversation: its summary, which may quote the words with their marks. */
+    const compact = (quoted: readonly string[]) => {
+      seen.request = [`The summary. The person said: ${quoted.join("\n")}`];
+    };
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    compact((await stepDone($, seen))!);
+    await answered("t1");
+    expect(joins()).toEqual([]);
+    // devcorner still names them waiting: they join after the next step, and
+    // are read once a request carried them.
+    const again = await stepDone($, seen);
+    expect(joinedWords(again)).toEqual([midTurnWords("only src/")]);
+    await answered("t1");
+    expect(joins()).toEqual(["w1"]);
+
+    // Taken again, with no step after: they begin the next turn.
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w2", text: "then push", at: 2 }] },
+    };
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    compact((await stepDone($, seen))!);
+    await answered("t1");
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(joins()).toEqual(["w1"]);
+    expect(seen.submitted).toEqual([expect.stringContaining("then push")]);
+  });
+
+  test("words a compaction kept with their step are read by the first request after it, once", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    const kept = (await stepDone($, seen))!;
+    seen.request = ["The summary.", kept.join("\n")];
+    seen.chunks = [{ kind: "text", index: 0, text: "Going on." }];
+    await stream($, { turnId: "t1" });
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({ turn: "t1", join: ["w1"] });
+    expect(await stepDone($, seen)).toBeUndefined();
+  });
+
+  test("words a turn joined as its Claude Code was killed, before its model read them, leave the conversation it is restarted with, whose first turn says it was restarted", async ($, on) => {
+    on("prompt.attachment", async (_$, e) => ({ text: e.text }));
+    on("ui.invalidate", async () => ({ value: undefined }));
+    on("classic.SessionStart", async () => ({}));
+    const joined = "laptopJoined:conversation-1";
+    const { clock, seen, stored } = await mirrored($, on, { tools: true });
+    let words: string[] = [];
+    const row = async () =>
+      (
+        await $.prompt.attachment({
+          type: "hook_additional_context",
+          text: `PostToolBatch hook additional context: ${words[0]}`,
+          origin: { kind: "hook", event: "PostToolBatch" },
+        } as never)
+      ).text;
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "only src/", at: 1 }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    words = [...(await stepDone($, seen))!];
+    // Kept past the process, until the model answers with them read.
+    expect(stored.get(joined)).toEqual([
+      /^<page-words-([\w-]+)>/.exec(words[0]!)![1],
+    ]);
+    expect(await row()).toContain("only src/");
+    // Killed there, and brought back by Claude Code: all the plugin has is
+    // what its store kept.
+    seen.chatAnswers.push(OPENED);
+    await $.classic.SessionStart({ source: "resume" } as never);
+    await $.session.start(START);
+    await flush(clock);
+    expect(await row()).toBeNull();
+    // It goes on with the turn that was cut off, with no prompt of anyone's.
+    await $.turn.start({ text: "", turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).findLast((post) => post.begin)).toMatchObject({
+      begin: {
+        from: "harness",
+        text: "Claude Code restarted and goes on with the work",
+      },
+    });
+    seen.chunks = [{ kind: "text", index: 0, text: "Going on." }];
+    await stream($, { turnId: "t2" });
+    await flush(clock);
+    // Left out for good once a request went without them.
+    expect(stored.has(joined)).toBe(false);
+    expect(await row()).toBeNull();
   });
 
   test("a message sent before the reply it came during is typed in marked as such, quoting it", async ($, on) => {
@@ -10079,6 +10432,7 @@ describe("a window chat's mirror", () => {
     // parts since, and two responses with no stop of their own each close
     // their block.
     const one = [
+      SERVED,
       { type: "text-start", id: "b1" },
       { type: "text-delta", id: "b1", delta: "one" },
       { type: "text-end", id: "b1" },
@@ -10112,13 +10466,13 @@ describe("a window chat's mirror", () => {
     await clock.advance(MIRROR_BATCH_MS);
     seen.heldChats.shift()!({ status: 200, body: { ok: true } });
     await flush(clock);
-    // A start, a delta a chunk, and the end the stream's close makes.
+    // The model, a start, a delta a chunk, and the end the stream's close makes.
     expect(
       parts(seen).map((p) => [p.post, (p.parts as unknown[]).length]),
     ).toEqual([
       [0, 0],
       [1, MIRROR_POST_PARTS],
-      [2, 2],
+      [2, 3],
     ]);
   });
 
@@ -12589,7 +12943,7 @@ describe("a window chat's mirror", () => {
       ["t1", false, true],
       ["t2", true, false],
     ]);
-    expect(parts(seen)[1]!.parts).toHaveLength(3);
+    expect(parts(seen)[1]!.parts).toHaveLength(4);
   });
 
   test("a turn the person begins in the window lets go of the words a stop held", async ($, on) => {
@@ -13419,6 +13773,57 @@ describe("a window chat's mirror", () => {
     refused({ deny: "The person denied it from devcorner's page." });
     await flush(clock);
     expect(asksTold(seen).at(-1)).toMatchObject({ by: "page", said: "Denied" });
+  });
+
+  test("a permission given in the window closes its ask as its call begins to run, and the call holds the turn only from then", async ($, on) => {
+    // Claude Code settles the call's permission between the ask and the run.
+    let allow!: (verdict: { decision: "allow" }) => void;
+    on("tool.check", () => new Promise((resolve) => (allow = resolve)));
+    on("tool.run", () => new Promise(() => undefined) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "deploy it", turnId: "t1" });
+    await flush(clock);
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"pnpm deploy"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    $.tool
+      .call({
+        tool: "Bash",
+        command: "pnpm deploy",
+        tool_use_id: "toolu_1",
+      } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    const hook = $.classic.PermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm deploy" },
+    } as never);
+    // However long the person takes, nothing says the command runs.
+    await clock.advance(HOLD_AFTER_MS * 3);
+    await flush(clock);
+    expect(asksTold(seen).map((a) => a.state)).toEqual(["open"]);
+    expect(holdsTold(seen)).toEqual([]);
+    // They allow it in the window's own dialog: Claude Code runs it, long
+    // before the call ends.
+    allow({ decision: "allow" });
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({
+      id: "toolu_1",
+      state: "answered",
+      by: "window",
+      said: "Allowed",
+    });
+    expect((await hook).decision).toBeUndefined();
+    await clock.advance(HOLD_AFTER_MS - 1);
+    await flush(clock);
+    expect(holdsTold(seen)).toEqual([]);
+    await clock.advance(1);
+    await flush(clock);
+    expect(holdsTold(seen)).toMatchObject([{ id: "toolu_1", state: "held" }]);
   });
 
   test("a permission answered in the window closes on the page as its tool call ends, and the hook asks no more", async ($, on) => {
@@ -14783,6 +15188,49 @@ describe("a window chat's mirror", () => {
     expect(parts(seen).at(-1)).toMatchObject({ turn: "t1", running: [] });
   });
 
+  test("a background command that ends while the turn waits on its person leaves the page's list at once, before its notification reaches the turn", async ($, on) => {
+    on("classic.PostToolUse", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "start it", turnId: "t1" });
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm test", run_in_background: true },
+      tool_response: { backgroundTaskId: "bg1" },
+      tool_use_id: "toolu_bg1",
+    });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    const listed = () =>
+      parts(seen)
+        .filter((post) => "running" in post)
+        .at(-1)?.running;
+    expect(listed()).toEqual([
+      { id: "bg1", label: "pnpm test", kind: "command" },
+    ]);
+    /** A record of Claude Code's queue, as it raises one: the text of what was queued, and who queued it. */
+    const queued = (origin: string) =>
+      $.session.append({
+        door: "queue",
+        origin: { kind: origin },
+        message: {
+          type: "user",
+          role: "user",
+          content: [
+            { type: "text", text: NOTIFICATION.replace("bq2x8f1", "bg1") },
+          ],
+        },
+      } as never);
+    // The same words typed by the person while the turn runs end nothing.
+    await queued("composer");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(listed()).toHaveLength(1);
+    await queued("engine");
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    expect(listed()).toEqual([]);
+  });
+
   test("a background command killed from Claude Code's tasks dialog, which says nothing to the main loop, leaves the page's list at the next stop that no longer counts it in flight", async ($, on) => {
     expect(
       endedAtStop(
@@ -15030,6 +15478,329 @@ describe("a window chat's mirror", () => {
     expect(new Set(parts(seen).map((post) => post.turn)).size).toBe(1);
   });
 
+  /** A mirrored window whose turn `t1` left `pnpm serve` running in the background, and a subagent beside it. */
+  const leftRunning = async (
+    $: Parameters<TestBody>[0],
+    on: On,
+    options: { background?: boolean; env?: Record<string, string> } = {},
+  ) => {
+    on("classic.PostToolUse", async () => ({}));
+    const w = await mirrored($, on, { tools: true, ...options });
+    const { clock, seen } = w;
+    await $.turn.start({ text: "serve it", turnId: "t1" });
+    await flush(clock);
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm serve", run_in_background: true },
+      tool_response: { backgroundTaskId: "bg1" },
+      tool_use_id: "toolu_1",
+    });
+    await $.classic.PostToolUse({
+      tool_name: "Agent",
+      tool_input: { description: "Watch the log", prompt: "Watch it." },
+      tool_response: { status: "async_launched", agentId: "a1" },
+      tool_use_id: "toolu_2",
+    });
+    await $.turn.complete({ ...done("t1"), answer: "It serves." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      running: [
+        { id: "bg1", label: "pnpm serve", kind: "command" },
+        { id: "a1", label: "Watch the log", kind: "subagent" },
+      ],
+    });
+    return {
+      ...w,
+      /** The background tasks the window asked Claude Code to stop. */
+      stopped: () =>
+        seen.toolCalls.flatMap((call) =>
+          call.tool === "TaskStop" ? [call.task_id] : [],
+        ),
+    };
+  };
+
+  test("the page's Stop ends what earlier turns left running, and the command its own turn ran, which Claude Code moves to the background as it aborts, and nothing of their ends begins a turn", async ($, on) => {
+    const { clock, seen, stopped } = await leftRunning($, on);
+    await $.turn.start({ text: "run the tests", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t2"]);
+    // What the turn ran is named only as it ends.
+    expect(stopped()).toEqual([]);
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm test" },
+      tool_response: { backgroundTaskId: "bg2", backgroundedByTurnAbort: true },
+      tool_use_id: "toolu_3",
+    });
+    await $.turn.complete({
+      ...done("t2"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(stopped()).toEqual(["bg1", "a1", "bg2"]);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t2",
+      running: [],
+      end: { outcome: "stopped" },
+    });
+    // Claude Code tells the main loop of a subagent stopped so: no turn.
+    const notice = (id: string) =>
+      $.prompt.submit({
+        text: NOTIFICATION.replace("bq2x8f1", id),
+        origin: { kind: "task-notification" },
+        wait: false,
+      } as never);
+    expect((await notice("a1")).drop).toBeDefined();
+    expect(seen.submitted).toEqual([]);
+    // One the person did not stop still does.
+    expect((await notice("bg9")).drop).toBeUndefined();
+  });
+
+  test("a turn that begins while what a stopped turn left running is still being stopped leaves that turn's end said, first", async ($, on) => {
+    on("classic.PostToolUse", async () => ({}));
+    let over = () => {};
+    on(
+      "tool.call",
+      () =>
+        new Promise((done) => {
+          over = () => done({ result: "stopped" } as never);
+        }) as never,
+    );
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "serve it", turnId: "t1" });
+    await flush(clock);
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm serve", run_in_background: true },
+      tool_response: { backgroundTaskId: "bg1" },
+      tool_use_id: "toolu_1",
+    });
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    const ending = $.turn.complete({
+      ...done("t1"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    // Typed in the window meanwhile.
+    await $.turn.start({ text: "no, build it", turnId: "t2" });
+    await flush(clock);
+    over();
+    await ending;
+    await flush(clock);
+    expect(parts(seen).slice(-2)).toMatchObject([
+      { turn: "t1", running: [], end: { outcome: "stopped" } },
+      { turn: "t2", begin: { text: "no, build it" } },
+    ]);
+  });
+
+  test("the page's Stop of a turn of a subagent's asks ends what runs in the background too", async ($, on) => {
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen, stopped } = await leftRunning($, on);
+    $.classic
+      .PermissionRequest({
+        tool_name: "Bash",
+        tool_input: { command: "git push" },
+        agent_id: "a1",
+      } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    expect(parts(seen).at(-1)?.turn).toMatch(/^asks-/);
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    expect(seen.aborted).toEqual([]);
+    expect(stopped()).toEqual(["bg1", "a1"]);
+  });
+
+  test("a turn stopped in the window leaves what runs in the background running, as Claude Code does", async ($, on) => {
+    const { clock, stopped } = await leftRunning($, on);
+    await $.turn.start({ text: "run the tests", turnId: "t2" });
+    await $.turn.complete({
+      ...done("t2"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(stopped()).toEqual([]);
+  });
+
+  const TERMINATED = {
+    status: 409,
+    body: {
+      error: "me-k3 was terminated: it takes nothing more.",
+      code: "laptop-ended",
+    },
+  };
+
+  test("a chat started from the page ends what its turns left running as its person terminates it in a turn, once that turn ends", async ($, on) => {
+    const { clock, seen, stopped } = await leftRunning($, on, {
+      background: true,
+      env: { DEVCORNER_FORWARD: "stand-in" },
+    });
+    await $.turn.start({ text: "run the tests", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push(TERMINATED);
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t2"]);
+    await $.turn.complete({
+      ...done("t2"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(stopped()).toEqual(["bg1", "a1"]);
+  });
+
+  test("a chat started from the page that is terminated while idle ends what its turns left running at once", async ($, on) => {
+    const { clock, seen, stopped } = await leftRunning($, on, {
+      background: true,
+      env: { DEVCORNER_FORWARD: "stand-in" },
+    });
+    // Told on its next post, a turn's beginning, which devcorner never takes.
+    seen.chatAnswers.push(TERMINATED);
+    await $.turn.start({ text: "one it never took", turnId: "t2" });
+    await flush(clock);
+    expect(seen.aborted).toEqual([]);
+    expect(stopped()).toEqual(["bg1", "a1"]);
+  });
+
+  test("a window whose chat is terminated keeps what it left running, since the window stays open", async ($, on) => {
+    const { clock, seen, stopped } = await leftRunning($, on, {
+      background: false,
+      env: { DEVCORNER_FORWARD: "stand-in" },
+    });
+    await $.turn.start({ text: "run the tests", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswers.push(TERMINATED);
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    await $.turn.complete({
+      ...done("t2"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t2"]);
+    expect(stopped()).toEqual([]);
+  });
+
+  test("a subagent's reply is under its Agent call once it ends: at the call's result in the foreground, as its run ends in the background, and in the turn its end begins where its call's turn is over", async ($, on) => {
+    on("classic.PostToolUse", async () => ({}));
+    const { clock, seen } = await mirrored($, on, { tools: true });
+    const call = async (turnId: string, id: string, description: string) => {
+      seen.chunks = [
+        { kind: "tool", index: 0, id, name: "Agent" },
+        { kind: "input", index: 0, json: JSON.stringify({ description }) },
+        { kind: "stop", stopReason: "tool_use", usage: null },
+      ];
+      await stream($, { turnId });
+    };
+    const returns = (id: string, description: string, response: unknown) =>
+      $.classic.PostToolUse({
+        tool_name: "Agent",
+        tool_input: { description },
+        tool_response: response,
+        tool_use_id: id,
+      } as never);
+    const ends = (agentId: string, answer: string) =>
+      $.turn.complete({ ...done(`run-${agentId}`), agentId, answer });
+    const batch = async () => {
+      await clock.advance(MIRROR_BATCH_MS);
+      await flush(clock);
+    };
+    /** What each Agent call of turn `turnId` came back with, in order. */
+    const replies = (turnId: string) =>
+      parts(seen)
+        .filter((post) => post.turn === turnId)
+        .flatMap((post) => (post.parts ?? []) as Record<string, unknown>[])
+        .flatMap((part) =>
+          part.type === "tool-output-available"
+            ? [[part.toolCallId, part.output]]
+            : [],
+        );
+    await $.turn.start({ text: "look into it", turnId: "t1" });
+    await call("t1", "toolu_1", "In front");
+    await returns("toolu_1", "In front", {
+      status: "completed",
+      content: [{ type: "text", text: "The cart is empty." }],
+    });
+    await call("t1", "toolu_2", "Behind");
+    await returns("toolu_2", "Behind", {
+      status: "async_launched",
+      agentId: "a2",
+    });
+    await call("t1", "toolu_3", "Slow");
+    await returns("toolu_3", "Slow", {
+      status: "async_launched",
+      agentId: "a3",
+    });
+    await batch();
+    expect(replies("t1")).toEqual([["toolu_1", "The cart is empty."]]);
+    await ends("a2", "The tax is wrong.");
+    await batch();
+    expect(replies("t1").slice(1)).toEqual([["toolu_2", "The tax is wrong."]]);
+    await $.turn.complete({ ...done("t1"), answer: "One still looks." });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: {
+        tools: [
+          { input: { label: "In front" }, output: "The cart is empty." },
+          { input: { label: "Behind" }, output: "The tax is wrong." },
+          { input: { label: "Slow" } },
+        ],
+      },
+    });
+    // The slow one ends once its call's turn is over: its reply comes with
+    // the turn its end begins.
+    await ends("a3", "The log is fine.");
+    await batch();
+    expect(replies("t1")).toHaveLength(2);
+    await $.turn.start({
+      text: NOTIFICATION.replace("bq2x8f1", "a3"),
+      turnId: "t2",
+    });
+    await $.turn.complete({ ...done("t2"), answer: "All looked at." });
+    await flush(clock);
+    expect(replies("t2").map(([, output]) => output)).toEqual([
+      "The log is fine.",
+    ]);
+    expect(parts(seen).at(-1)).toMatchObject({
+      end: {
+        tools: [
+          {
+            name: "Agent",
+            input: { label: "Slow" },
+            output: "The log is fine.",
+          },
+        ],
+      },
+    });
+    // One that said nothing, or was stopped, has no reply.
+    await $.turn.start({ text: "again", turnId: "t3" });
+    await call("t3", "toolu_4", "Stopped");
+    await returns("toolu_4", "Stopped", {
+      status: "async_launched",
+      agentId: "a4",
+    });
+    await $.turn.complete({
+      ...done("run-a4"),
+      agentId: "a4",
+      answer: "Half a",
+      isAborted: true,
+      reason: "aborted",
+    });
+    await batch();
+    expect(replies("t3")).toEqual([]);
+  });
+
   test("with no words waiting, the note alone tells the model to carry on, kept on the page as the harness's line", async ($, on) => {
     const { seen, clock } = await heldTurn($, on);
     seen.chatAnswers.push({
@@ -15177,6 +15948,45 @@ describe("a window chat's mirror", () => {
           .map((x) => x.data),
       ),
     ).toEqual([opened]);
+  });
+
+  test("a subagent's ask still open as a stop hook carries the turn on is asked again as the next part begins", async ($, on) => {
+    on("tool.call", () => new Promise(() => undefined) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    let hook: { block?: string } = {};
+    on("classic.Stop", async () => hook);
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "deploy it", turnId: "t1" });
+    await flush(clock);
+    $.tool
+      .call({ tool: "Bash", command: "pnpm deploy", agentId: "a1" })
+      .catch(() => undefined);
+    await flush(clock);
+    void $.classic.PermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm deploy" },
+      agent_id: "a1",
+    } as never);
+    await flush(clock);
+    const [opened] = asksTold(seen);
+    hook = { block: "Keep going." };
+    await $.classic.Stop({
+      stop_hook_active: false,
+      last_assistant_message: "Under way.",
+    } as never);
+    seen.chunks = [
+      { kind: "text", index: 0, text: "Meanwhile." },
+      { kind: "stop", stopReason: "end_turn", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    await flush(clock);
+    const next = parts(seen).find((p) => p.turn === "t1+1")!;
+    expect(next.begin).toMatchObject({ text: CARRIED_ON_LINE });
+    expect((next.parts as unknown[])[0]).toEqual({
+      type: "data-ask",
+      data: opened,
+    });
+    expect(asksTold(seen)).toHaveLength(2);
   });
 
   test("a question the page cannot answer, free text or a number, is not shown", () => {
@@ -15733,6 +16543,27 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     } as never);
     expect(launched.text).not.toContain("/rename");
     expect(launched.text).toContain(PAUSE_LINE);
+  });
+});
+
+describe("the window's connection key", () => {
+  test("a Status says it with the plugin's version, until devcorner says that back, and again after a start, as after a /clear", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.answer = "down";
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.statusBodies[0]!.connection_key).toBe(CONNECTION_KEY);
+    seen.answer = { ...waiting(0, null), plugin: PLUGIN_VERSION };
+    await $.command.run({ command: "dc", args: "now" });
+    await flush(clock);
+    expect(seen.statusBodies.at(-1)!.connection_key).toBe(CONNECTION_KEY);
+    await $.command.run({ command: "dc", args: "now" });
+    await flush(clock);
+    expect(seen.statusBodies.at(-1)!.connection_key).toBeUndefined();
+    const before = seen.statusBodies.length;
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.statusBodies[before]!.connection_key).toBe(CONNECTION_KEY);
   });
 });
 

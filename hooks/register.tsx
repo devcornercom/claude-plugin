@@ -62,6 +62,8 @@ import {
   whoEvent,
 } from "./events";
 import { MESSAGE, PASTE_ID } from "./ids";
+import { midTurnWords } from "./mid-turn";
+import { keepStep, saidWords, type TurnStep } from "./turn-steps";
 import { agentsListed } from "../launcher/claude";
 import type { LinkEnv } from "./row";
 import {
@@ -2863,6 +2865,27 @@ let toolsOut = false;
 /** What devcorner took of `toolsOut` for a conversation, as `<session> <out|in>`, since this window's last start. */
 let toolsTaken: string | null = null;
 
+/** This window's connection key once read: it is one for the life of the Claude Code process. */
+let connectionKeyRead: string | null = null;
+
+/**
+ * This window's connection key (hooks/connection-key.sh), which the headers
+ * helper sends with the window's MCP connection. Null where the script can
+ * tell none: the Status then says none, and devcorner goes by the window's
+ * start alone.
+ */
+async function connectionKeyOf($: Engine): Promise<string | null> {
+  if (connectionKeyRead !== null) return connectionKeyRead;
+  const root: unknown = $.plugin.root;
+  if (typeof root !== "string" || root === "") return null;
+  const done = await $.process
+    .run(["sh", `${root}/hooks/connection-key.sh`], { timeoutMs: 5000 })
+    .catch(() => null);
+  const key = done?.exitCode === 0 ? done.stdout.trim() : "";
+  if (/^[0-9a-f]{64}$/.test(key)) connectionKeyRead = key;
+  return connectionKeyRead;
+}
+
 /** What a Status says of `toolsOut` for `session`: null once devcorner took it. */
 function toolsSaying(session: string): "out" | "in" | null {
   const now = toolsOut ? "out" : "in";
@@ -3182,6 +3205,9 @@ async function fetchStatus(
     // conversation, and the reload ask this copy's load answers.
     const saysPlugin = pluginTaken !== sessionId;
     const reloaded = saysPlugin ? await reloadedFor($, sessionId) : null;
+    // Beside it, the key by which devcorner knows the MCP connections Claude
+    // Code opens anew for this window's.
+    const connectionKey = saysPlugin ? await connectionKeyOf($) : null;
     // Whether devcorner's own tools are signed out here, said until
     // devcorner says it back.
     const tools = toolsSaying(sessionId);
@@ -3212,6 +3238,7 @@ async function fetchStatus(
           light,
           delivery: telling,
           tools,
+          connectionKey,
         }),
       ),
     });
@@ -5177,6 +5204,8 @@ export type MirrorPart =
   | { type: "data-ask"; data: AskState }
   | { type: "data-hold"; data: HoldState }
   | { type: "data-tasks"; data: { tasks: WindowTask[] } }
+  /** The model that serves the turn, and the one the window is set to when Claude Code answered on another by itself (`tellServed`), as devcorner's `LaptopServed`. */
+  | { type: "data-served"; data: ServedModel }
   /** A request of the main loop's Claude Code tries again by itself (`tellRetry`), as devcorner's `LaptopRetry`: Claude Code tells a plugin neither why nor how many tries it makes. */
   | { type: "data-retry"; data: { kind: "other"; attempt: number; of: null } }
   | ShellMark;
@@ -5230,12 +5259,6 @@ export type AskState =
 /** The person's answer from devcorner's page: a permission allowed or denied, a plan approved (`allow`) or sent back to planning, or each question's chosen labels. */
 export type PageAnswer = { allow: boolean } | { answers: string[][] };
 
-/** One step of a mirrored turn that made tool calls: the words written before them, "" for none, and how many it made. */
-interface MirrorStep {
-  text: string;
-  calls: number;
-}
-
 /** This window's window chat while it mirrors one, and its turn under way. */
 interface Mirror {
   /** The chat, as the person is shown it (me-k3). */
@@ -5279,7 +5302,7 @@ interface Mirror {
   /** The turn's tool calls, for its kept reply's lines. */
   tools: MirrorTool[];
   /** The turn's steps that made tool calls, each its words and how many calls, as the page drew them live (`keepStep`). */
-  steps: MirrorStep[];
+  steps: TurnStep[];
   /** The text blocks written since the turn's last tool call: the next step's words, or the answer's. */
   said: string[];
   /** The text or reasoning block open in the stream, with its id and the response's index of it; null between blocks. */
@@ -5300,6 +5323,10 @@ interface Mirror {
   taken: string | null;
   /** Whether a Stop in the window held the page's words as devcorner last took a post (`tellHolds`); null before any. */
   holdsSent: boolean | null;
+  /** The model the window runs on as devcorner last took it (`ServedModel`, as JSON); null before any post said it. */
+  modelTaken: string | null;
+  /** The model the part of the turn under way was last told it is served on (`tellServed`, as JSON); null before any. */
+  servedSaid: string | null;
   batch?: Timer;
   /**
    * The posts in flight, one after another: each waits for the one before,
@@ -5468,16 +5495,71 @@ let failureArrived: (() => void) | null = null;
  */
 let windowEffort: string | null = null;
 
+/** The model a reply is served on, and the one the window was set to when Claude Code chose another by itself; null when it is that one. */
+interface ServedModel {
+  model: string;
+  asked: string | null;
+}
+
+/**
+ * The model that answered the main loop last, and the one the window was set
+ * to as it did (`tellServed`); null before the first answer.
+ */
+let servedOn: { model: string; set: string } | null = null;
+
+/** Whether two of Claude Code's names say one model: its long-context variant (`[1m]`) serves the same one. */
+const oneModel = (a: string, b: string) => {
+  const plain = (model: string) => model.replace(/\[1m\]$/i, "").toLowerCase();
+  return plain(a) === plain(b);
+};
+
+/**
+ * What the window runs on, set to model `set`: that one, or the one Claude
+ * Code last answered on instead, as it goes to its fallback model while the
+ * one set is overloaded, with `set` beside it. A window set to another since
+ * that answer runs on what it is set to.
+ */
+function servedNow(set: string): ServedModel {
+  return servedOn === null ||
+    servedOn.set !== set ||
+    oneModel(servedOn.model, set)
+    ? { model: set, asked: null }
+    : { model: servedOn.model, asked: set };
+}
+
+/**
+ * Tells the mirrored turn's stream which model serves it, once its model
+ * answers a request and whenever that changes: `model`, which the request
+ * named as Claude Code resolved it (the window's own, or its fallback's), and
+ * `set`, the one the window was set to as the request went. The page holds
+ * its reads of the chat while a turn streams, so the stream alone says it
+ * then; the post that carries it says what the window runs on too
+ * (`saysOfWindow`).
+ */
+function tellServed($: Engine, m: Mirror, model: string, set: string): void {
+  servedOn = { model, set };
+  const now = servedNow(set);
+  const said = JSON.stringify(now);
+  if (m.servedSaid === said) return;
+  m.servedSaid = said;
+  m.parts.push({ type: "data-served", data: now });
+  mirrorSoon($);
+}
+
 /** What a window chat's head says the window runs on (`runsOn` on ChatOpen and ChatParts). */
 interface WindowModel extends WindowSpeed {
+  /** The model that served its last reply (`servedNow`), or the one it is set to before any did. */
   model: string | null;
+  /** The model it is set to when Claude Code served the last reply on another by itself; null when it is that one. */
+  askedModel: string | null;
   effort: string | null;
   /** The tokens the last response was answered over, of the model's window; null before the first. */
   context: { used: number; window: number } | null;
 }
 
 /**
- * What this window runs on now: its model, as `/model` shows it, the effort
+ * What this window runs on now: its model, as `/model` shows it, or the one
+ * Claude Code answered on instead with that one beside it, the effort
  * its last call was sent at, how full its context is, as the status line
  * has it, and the speed its last reply was served at (`windowSpeed`). Each
  * null when Claude Code could not say.
@@ -5490,8 +5572,10 @@ async function windowModel($: Engine): Promise<WindowModel> {
   ]);
   const used = usage?.context?.tokens;
   const window = usage?.context?.window;
+  const served = model ? servedNow(model) : null;
   return {
-    model: model || null,
+    model: served?.model ?? null,
+    askedModel: served?.asked ?? null,
     effort: windowEffort,
     ...speed,
     context:
@@ -6143,6 +6227,7 @@ async function postOwnAct(
       held: {},
       post: 0,
       end: { text: end.text, tools: [], steps: [], outcome: end.outcome },
+      reply: end.text,
       tries: 0,
     },
   }).catch(() => undefined);
@@ -6398,6 +6483,12 @@ const ORIGIN_LINES: Record<string, string> = {
   "slack-ping": "A ping from Slack",
   "auto-continuation": "Claude Code went on after an action in the window",
 };
+
+/** The line of the turn a session begins by itself as Claude Code brings it back after its process ended unexpectedly. */
+const RESTARTED_LINE = "Claude Code restarted and goes on with the work";
+
+/** Whether the session came back (a `SessionStart` of source `resume`) and no turn began since. */
+let resumed = false;
 
 /** That line for a prompt's origin; null for the person's own (typed, from a phone or the SDK host, a plugin's `asUser`) and for one the engine could not name. */
 function originLine(origin: NonNullable<PromptSeen["origin"]>): string | null {
@@ -6744,17 +6835,34 @@ export function toolDetail(name: string, json: string): string | null {
 
 /**
  * What a tool call came back with, as the window's terminal shows it: what a
- * shell call printed, its output and its errors, and the lines a read gave.
- * Any other call shows nothing: its result is the model's to read, not the
- * person's to scroll. Null for none, and for a call that printed nothing.
+ * shell call printed, its output and its errors, the lines a read gave, and
+ * the reply of a subagent that ran in the foreground (one in the background
+ * replies later, `tellReply`). Any other call shows nothing: its result is
+ * the model's to read, not the person's to scroll. Null for none, and for a
+ * call that printed nothing.
  */
 export function toolOutput(name: string, response: unknown): string | null {
   const result = response as {
     stdout?: unknown;
     stderr?: unknown;
     file?: { content?: unknown } | null;
+    content?: unknown;
   } | null;
   if (result === null || typeof result !== "object") return null;
+  if (name === "Agent") {
+    const said = (Array.isArray(result.content) ? result.content : []).flatMap(
+      (block: unknown) => {
+        const { type, text } = (block ?? {}) as {
+          type?: unknown;
+          text?: unknown;
+        };
+        return type === "text" && typeof text === "string" && text.trim() !== ""
+          ? [text.trim()]
+          : [];
+      },
+    );
+    return said.length === 0 ? null : cutToolText(said.join("\n\n"));
+  }
   if (shortToolName(name) === "Bash") {
     const parts = [result.stdout, result.stderr].filter(
       (one): one is string => typeof one === "string" && one.trim() !== "",
@@ -7079,7 +7187,7 @@ interface MirrorPayload {
   end: {
     text: string;
     tools: MirrorTool[];
-    steps: MirrorStep[];
+    steps: TurnStep[];
     /** `failed` for a turn an API failure ended (`failureWords`) and for a command from the page the window did not run (`commandTurn`). */
     outcome: "done" | "stopped" | "failed";
     /** Why it failed, beside its words, when Claude Code was signed out: devcorner says so naming the laptop, and offers to sign it in again. */
@@ -7087,6 +7195,8 @@ interface MirrorPayload {
     /** True when the model answered in it, so Claude Code is signed in; absent for any other end, as a page command's, which asks no model. */
     answered?: true;
   } | null;
+  /** The reply its end carries, as the model wrote it, without the line of a failure, which quotes nothing (`markDuring`); never sent. "" for a post with no end. */
+  reply: string;
   /** How many of its retries failed once its turn was over. */
   tries: number;
 }
@@ -7131,6 +7241,8 @@ async function mirrorPost(
       failure?: MirrorFailure;
       answered?: true;
     };
+    /** The model's own reply in that end, where its text holds more (a failure's line). */
+    reply?: string;
     whole?: MirrorPayload;
     retry?: boolean;
     /** A look only to say the hold (`tellHolds`): none goes once a post before it said it. */
@@ -7171,6 +7283,7 @@ async function mirrorPost(
               ...(what.end.answered && { answered: what.end.answered }),
             }
           : null,
+      reply: what.reply ?? what.end?.text ?? "",
       tries: 0,
     };
     if (turn !== null) m.begin = null;
@@ -7341,7 +7454,8 @@ async function mirrorReached($: Engine, reached: boolean): Promise<void> {
  * (`windowWhere`): its folder and branch, which may have moved into a
  * worktree since the chat opened, and where git stands there, which the page
  * shows once the window leaves, since a closed lid sends nothing as it goes.
- * All are read at once.
+ * What it runs on is said between them too once Claude Code answers on
+ * another model than devcorner holds (`tellServed`). All are read at once.
  */
 async function saysOfWindow(
   $: Engine,
@@ -7362,7 +7476,18 @@ async function saysOfWindow(
   const running = [...runningWork.values()];
   const runningChanged = JSON.stringify(running) !== m.runningSent;
   const ran = runningChanged ? { running } : {};
-  if (!payload.begin && !payload.end) return ran;
+  // A post that says the turn is served on another model than devcorner holds
+  // says what the window runs on too.
+  if (
+    !payload.begin &&
+    !payload.end &&
+    !payload.parts.some(
+      (part) =>
+        part.type === "data-served" &&
+        JSON.stringify(part.data) !== m.modelTaken,
+    )
+  )
+    return ran;
   const [runsOn, where, commands] = await Promise.all([
     windowModel($),
     payload.end ? windowWhere($) : {},
@@ -7478,12 +7603,16 @@ async function postMirror(
           // that missed the frame), and runs on. Stopped once the mirror is
           // gone, so the turn's end posts nothing. A page's shell line has
           // no turn of the window's: its run stops.
-          if (
-            body.code === "laptop-ended" &&
-            under !== null &&
-            m.taken === under
-          ) {
-            if (shellTurn?.id === under) shellTurn.stop?.();
+          // One started from the page has no window anyone works in, so what
+          // its turns left running ends with it.
+          if (body.code === "laptop-ended") {
+            const page = await fromPage($, m);
+            if (under === null || m.taken !== under) {
+              if (page) await endRunning($);
+            } else if (shellTurn?.id === under) {
+              shellTurn.stop?.();
+              if (page) await endRunning($);
+            } else if (page) await stopTurn($, under);
             else await $.turn.abort({ turnId: under }).catch(() => undefined);
           }
         }
@@ -7506,6 +7635,11 @@ async function postMirror(
       m.commandsSent = JSON.stringify(says.commands);
     if (says.running !== undefined)
       m.runningSent = JSON.stringify(says.running);
+    if (says.runsOn?.model)
+      m.modelTaken = JSON.stringify({
+        model: says.runsOn.model,
+        asked: says.runsOn.askedModel,
+      } satisfies ServedModel);
     if (payload.begin !== null && payload.of !== null) m.taken = payload.of;
     // A stop aborts the window's turn its post was a part of, while it runs,
     // whichever of its parts the page stopped. A turn begun for asks has no
@@ -7515,13 +7649,15 @@ async function postMirror(
       if (askTurn?.id === payload.of) {
         for (const [id, one] of [...asks])
           if (!one.taken) closeAsk($, id, "expired");
+        await endRunning($);
       } else if (shellTurn?.id === payload.of) {
         // A shell line's turn has no turn of the window's to abort: its run
         // stops, and its turn ends saying so.
         shellTurn.stop?.();
+        await endRunning($);
       } else {
         stoppedFromPage = payload.of;
-        await $.turn.abort({ turnId: payload.of }).catch(() => undefined);
+        await stopTurn($, payload.of);
       }
     }
     // The page's ask to move a held command to the background, by its hold.
@@ -7553,7 +7689,7 @@ async function postMirror(
       if (payload.end !== null && payload.of !== null)
         markDuring(
           pageWords.map((w) => w.key),
-          payload.end.text,
+          payload.reply,
         );
       readyPageFiles($);
       // The answer to the end of a turn stopped in the window names the
@@ -7596,41 +7732,12 @@ function tellHolds($: Engine): void {
   void mirrorPost($, { look: true, holds: true }).catch(() => undefined);
 }
 
-/** The words of text blocks written one after another, as one step's or one reply's. */
-function saidWords(said: readonly string[]): string {
-  return said
-    .filter((text) => text.trim() !== "")
-    .join("\n\n")
-    .trim();
-}
-
 /**
  * The calls of the turn under way whose result has not come, by the engine's
  * id of each, so its `classic.PostToolUse` fills the same call's output in
  * the reply the turn's end keeps (`MirrorTool.output`).
  */
 const callOutputs = new Map<string, MirrorTool>();
-
-/**
- * Keeps one part in the turn's steps, as the page folds the live turn
- * (`liveTurn`, src/apps/app/features/chat/lib/live-parts.ts), so the kept
- * reply draws its steps where the live one did: the text blocks since the
- * last tool call are the words of the step that calls next, and a call with
- * no words before it joins the step before.
- */
-function keepStep(m: Pick<Mirror, "steps" | "said">, part: MirrorPart): void {
-  if (part.type === "text-start") m.said.push("");
-  else if (part.type === "text-delta") {
-    if (m.said.length === 0) m.said.push("");
-    m.said[m.said.length - 1] += part.delta;
-  } else if (part.type === "tool-input-available") {
-    const words = saidWords(m.said);
-    const last = m.steps.at(-1);
-    if (words === "" && last !== undefined) last.calls += 1;
-    else m.steps.push({ text: words, calls: 1 });
-    m.said = [];
-  }
-}
 
 /**
  * Whether the part of the turn under way has yet to say that it reports the
@@ -7682,6 +7789,26 @@ function endRetryLine($: Engine, m: Mirror): void {
   mirrorSoon($);
 }
 
+/** Gathers a call of the turn under way, its line kept for the reply, after the word that the turn reports each call's end where that is unsaid (`endsUnsaid`): the call as the turn's end keeps it. */
+function keepCall(
+  m: Mirror,
+  part: Extract<MirrorPart, { type: "tool-input-available" }>,
+): MirrorTool {
+  keepStep(m, part);
+  if (endsUnsaid) {
+    endsUnsaid = false;
+    m.parts.push({ type: "data-ends" });
+  }
+  const tool: MirrorTool = {
+    name: part.toolName,
+    input: part.input,
+    ...(part.detail === undefined ? {} : { detail: part.detail }),
+  };
+  m.tools.push(tool);
+  m.parts.push(part);
+  return tool;
+}
+
 /** Gathers the parts a chunk of the mirrored turn's response makes, its tool lines kept for the reply, and posts them soon. */
 function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
   const parts = stepParts(m, chunk);
@@ -7694,23 +7821,14 @@ function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
   }
   if (parts.length === 0) return;
   for (const part of parts) {
-    keepStep(m, part);
-    if (part.type === "tool-input-available") {
-      if (endsUnsaid) {
-        endsUnsaid = false;
-        m.parts.push({ type: "data-ends" });
-      }
-      const tool: MirrorTool = {
-        name: part.toolName,
-        input: part.input,
-        ...(part.detail === undefined ? {} : { detail: part.detail }),
-      };
-      m.tools.push(tool);
-      callOutputs.set(part.toolCallId, tool);
-      mainCalls.add(part.toolCallId);
+    if (part.type !== "tool-input-available") {
+      keepStep(m, part);
+      m.parts.push(part);
+      continue;
     }
+    callOutputs.set(part.toolCallId, keepCall(m, part));
+    mainCalls.add(part.toolCallId);
   }
-  m.parts.push(...parts);
   mirrorSoon($);
 }
 
@@ -7718,7 +7836,8 @@ function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
  * Begins a part of the window's turn under way in its window chat: devcorner
  * keeps it under `key` as a turn of its own, beginning with `begin`, and
  * what the turn gathers from here (its posts' numbers, tool lines, steps and
- * words) is this part's.
+ * words) is this part's. An ask still waiting is asked again in it
+ * (`reopenAsks`).
  */
 function beginPart(
   $: Engine,
@@ -7734,9 +7853,11 @@ function beginPart(
   m.said = [];
   m.open = null;
   m.tool = null;
+  m.servedSaid = null;
   endsUnsaid = true;
   // A chat opened since the list last changed is sent it with its turn.
   mirrorTasks($);
+  reopenAsks($);
   void mirrorPost($, {});
 }
 
@@ -7926,6 +8047,8 @@ function leaveMirror(): void {
   holds.clear();
   mainCalls.clear();
   callOutputs.clear();
+  launchedAgents.clear();
+  lateReplies.clear();
   backgroundedFromPage = null;
   movedFromPage = null;
   carryingOn = false;
@@ -7933,6 +8056,7 @@ function leaveMirror(): void {
   standardTold = null;
   takenAlone.clear();
   handedFromPage.clear();
+  joinedUnread.clear();
   pageTextReady.clear();
   pageHeardAt.clear();
   windowHeld.clear();
@@ -8042,16 +8166,19 @@ function endSession($: Engine): void {
 // returns, so a `claude attach` viewer gets none while it waits. Past the
 // cap the hook returns, the dialog is the session's own, and the page is told
 // the ask is the window's alone (`giveAskToWindow`).
-// No hook is told when the person answered here, so a permission ask closes
-// once its tool call ends, or at its agent's next step when no call was found
-// for it, and the main loop's asks still open close as its turn ends.
+// No hook is told what the person answered here, but `tool.run` fires as a
+// call they allowed begins to run, so a permission or a plan closes then
+// (`callRuns`), one they denied as its tool call ends, and one no call was
+// found for at its agent's next step; the main loop's asks still open close
+// as its turn ends.
 // devcorner keeps an ask only in the window's turn under way, so a subagent's
 // ask raised while no turn is mirrored (a background agent's, after the main
 // loop's turn ended) opens a turn of its own for it (`beginAskTurn`), begun
 // by the harness's line `BACKGROUND_ASK_LINE`, which ends once its last ask
 // closes, saying how each closed. A subagent's ask still open as the turn
-// it was asked in ends, or as the window begins a turn, is asked again in
-// the turn that follows (`reopenAsks`), and its subagent's end closes it.
+// it was asked in ends, as the window begins a turn, or as its turn goes on
+// under a new key (`nextPart`), is asked again in the turn that follows
+// (`reopenAsks`), and its subagent's end closes it.
 // The page's answer comes back on a post's answer (`answers`). While an ask
 // waits on the page, the hook that waits holds devcorner's held request
 // (`Wait`), which the page's answer ends with the `{chat}` frame, and then
@@ -8117,7 +8244,7 @@ let askTurn: { id: string; said: string[]; command: boolean } | null = null;
 let askTurns = 0;
 /** The permission asks no tool call of the turn was found for, which the turn's next step closes as answered in the window. */
 const looseAsks = new Set<string>();
-/** The page's answer to each permission ask under its tool call's id, until the call's end says whose answer Claude Code took. */
+/** The page's answer to each permission ask under its tool call's id, until the call's run (`callRuns`) or its end says whose answer Claude Code took. */
 const pageAllowed = new Map<string, boolean>();
 /**
  * The tool calls of the mirrored turn under way, in the order they began,
@@ -8240,13 +8367,10 @@ function endAskTurn($: Engine, end?: CommandEnd): void {
   m.next = null;
 }
 
-/** Asks again in the mirrored turn now under way each ask still waiting on the page, since devcorner keeps a turn's asks none of the next's. */
+/** Asks again, with the first post of the turn or part that begins (`beginPart`), each ask still waiting on the page, since devcorner keeps a turn's asks none of the next's. */
 function reopenAsks($: Engine): void {
-  const waiting = [...asks].filter(([, one]) => !one.taken);
-  if (waiting.length === 0) return;
-  for (const [id, one] of waiting)
-    sayAsk($, { id, state: "open", ask: one.ask }, false);
-  void mirrorPost($, {});
+  for (const [id, one] of asks)
+    if (!one.taken) sayAsk($, { id, state: "open", ask: one.ask }, false);
 }
 
 /** What an ask asks, in a few words, for the reply of the turn begun for it: a tool by its name and label, its first question, or a plan. */
@@ -8531,6 +8655,34 @@ function expireAsks($: Engine, aborted: boolean): void {
       closeAsk($, id, "expired", false);
 }
 
+/**
+ * A tool call was allowed and begins to run: its permission or its plan, if
+ * one was asked, is answered, by the page when its yes is there, else in the
+ * window, and closes on the page before the call's own time counts; a dialog
+ * only the window shows was answered there; and a command of the main loop
+ * begins to hold the turn. The model's questions close where their own hook
+ * reads the answer.
+ */
+function callRuns(
+  $: Engine,
+  e: { tool: string; tool_use_id?: string; agentId?: string },
+): void {
+  const id = e.tool_use_id;
+  if (mirror === null || id === undefined) return;
+  const ask = asks.get(id)?.ask;
+  if (ask !== undefined && ask.kind !== "question")
+    closeAsk($, id, {
+      by: pageAllowed.get(id) === true ? "page" : "window",
+      said: allowWords(ask, true),
+    });
+  endHold($, id);
+  // Its input names no agent on `classic.PreToolUse`; here it does, and the
+  // main loop's calls are those its mirrored stream made (`mainCalls`).
+  if (e.agentId !== undefined || !mainCalls.has(id)) return;
+  const hold = holdOf(e.tool, callArguments(e));
+  if (hold?.kind === "command") beginHold($, id, hold);
+}
+
 /** Closes the permission asks of an agent (null for the main loop) no tool call was found for, as answered in the window: the agent went on, so the dialog was answered. */
 function closeLooseAsks($: Engine, agent: string | null): void {
   for (const id of [...looseAsks])
@@ -8551,7 +8703,7 @@ function dropAsks(): void {
 /** Whether only the window answers an ask, which no hook waits on. */
 const byWindowAlone = (ask: Ask): boolean => ask.windowOnly;
 
-/** The page's answers a post's answer carries, each handed to its ask's wait once. An allow or a deny is told to the page as taken at once: its call may run long before its end says how the ask closed. */
+/** The page's answers a post's answer carries, each handed to its ask's wait once. An allow or a deny is told to the page as taken at once: Claude Code says how the ask closed only once it took that answer. */
 function takeAnswers($: Engine, answers: unknown[]): void {
   for (const raw of answers) {
     if (raw === null || typeof raw !== "object") continue;
@@ -8604,9 +8756,11 @@ export function pageAnswer(value: unknown): PageAnswer | null {
 // runs on (`backgroundNote`); with none waiting, the note alone goes, so the
 // model carries on as it does after Ctrl+B.
 //
-// A call is kept from `classic.PreToolUse`, which fires before it runs and
-// wraps nothing, until `classic.PostToolUse`, the main loop's next step or
-// its turn's end.
+// A dialog is kept from `classic.PreToolUse`, which fires before it opens and
+// wraps nothing, until it is answered (`callRuns`); a command from
+// `tool.run`, which fires once its permission is given, so the time it waits
+// for that is never told as running. Both end at `classic.PostToolUse`, the
+// main loop's next step or its turn's end at the latest.
 
 /** How long a tool call of the main loop runs before the page is told it holds the turn: past most calls, so the page does not flicker. */
 export const HOLD_AFTER_MS = 10_000;
@@ -8728,14 +8882,12 @@ function sayHold($: Engine, data: HoldState): void {
 }
 
 /**
- * Keeps a tool call of the main loop that may hold the mirrored turn, and
+ * Keeps what tool call `id` of the main loop holds of the mirrored turn, and
  * tells the page once it held it `HOLD_AFTER_MS`, a dialog at once.
  */
-function beginHold($: Engine, id: string, tool: string, input: unknown): void {
+function beginHold($: Engine, id: string, hold: Hold): void {
   const m = mirror;
   if (m === null || m.turn === null || holds.has(id)) return;
-  const hold = holdOf(tool, input);
-  if (hold === null) return;
   const held: HeldCall = { id, turn: m.turn, hold, told: false, timer: null };
   holds.set(id, held);
   if (hold.kind === "dialog") tellHold($, held);
@@ -8746,9 +8898,7 @@ function beginHold($: Engine, id: string, tool: string, input: unknown): void {
  * Tells the page of a hold still under way in its turn and, for one the page
  * may move to the background, holds devcorner's request while any such hold
  * lasts, one hold of the request for them all (`holdingForPage`), so the
- * page's ask comes at once (`holdWhile`). A call held this long may still
- * wait on its permission dialog rather than run; moved then, its turn ends
- * without running it, which the note says (`backgroundNote`).
+ * page's ask comes at once (`holdWhile`).
  */
 function tellHold($: Engine, held: HeldCall): void {
   held.timer = null;
@@ -8844,8 +8994,9 @@ export interface WindowRunning {
  * one run in the foreground leaves at the call's result, or at its turn's
  * end; one launched in the background goes on by its agent's id
  * (`launchedOf`), which its task's notification names. A background task
- * leaves at its notification, at a call of the main loop that says it ended
- * (`endedBy`), or at a stop of the main loop that no longer counts it in
+ * leaves as its notification is queued, which waits for the turn's next step
+ * while a dialog is open, or reaches the turn, at a call of the main loop
+ * that says it ended (`endedBy`), or at a stop of the main loop that no longer counts it in
  * flight (`endedAtStop`). Every post of the window chat says them once they
  * changed (`saysOfWindow`).
  */
@@ -8862,6 +9013,151 @@ const agentCalls = new Set<string>();
 function endAgentCalls(): void {
   for (const id of agentCalls) runningWork.delete(id);
   agentCalls.clear();
+}
+
+/** A subagent in the background as the Agent call that launched it: its label, the part of the turn that call is in (`Mirror.key`), and the call as that part's end keeps it. */
+interface Launched {
+  label: string;
+  key: string | null;
+  call: string;
+  tool: MirrorTool | undefined;
+}
+
+/** The subagents the main loop launched in the background while the window mirrors a chat, by their agent's id. */
+const launchedAgents = new Map<string, Launched>();
+/** The reply of each of them that ended once its call's part was over, by its agent's id, until its notification comes (`drawReplies`). */
+const lateReplies = new Map<string, string>();
+
+/**
+ * The reply of a subagent in the background, as its run ends: under its
+ * Agent call while the part of the turn that made it goes on, as one in the
+ * foreground gives it at the call's result (`toolOutput`); else kept for the
+ * turn its notification comes in (`drawReplies`). One that ended saying
+ * nothing, as one stopped, has none.
+ */
+function tellReply($: Engine, agent: string, answer: string): void {
+  const m = mirror;
+  const launched = launchedAgents.get(agent);
+  const output = cutToolText(answer);
+  if (m === null || launched === undefined || output === "") return;
+  if (m.key === null || m.key !== launched.key) {
+    lateReplies.set(agent, output);
+    return;
+  }
+  if (launched.tool !== undefined) launched.tool.output = output;
+  m.parts.push({
+    type: "tool-output-available",
+    toolCallId: launched.call,
+    output,
+    isError: false,
+  });
+  mirrorSoon($);
+}
+
+/**
+ * Draws the reply of each background subagent of `agents` that ended after
+ * its call's part was over, as its notification reaches the mirrored turn:
+ * an Agent call of this turn, by the same label, with the reply it came back
+ * with, since the call it answers is in a reply the page keeps already.
+ */
+function drawReplies($: Engine, agents: readonly string[]): void {
+  const m = mirror;
+  if (m === null || m.key === null) return;
+  for (const agent of agents) {
+    const output = lateReplies.get(agent);
+    const launched = launchedAgents.get(agent);
+    if (output === undefined || launched === undefined) continue;
+    lateReplies.delete(agent);
+    const toolCallId = `${launched.call}-reply`;
+    keepCall(m, {
+      type: "tool-input-available",
+      toolCallId,
+      toolName: "Agent",
+      input: { label: launched.label },
+    }).output = output;
+    m.parts.push({
+      type: "tool-output-available",
+      toolCallId,
+      output,
+      isError: false,
+    });
+    mirrorSoon($);
+  }
+}
+
+/**
+ * Whether the devcorner service started this session for its chat `m`, from
+ * devcorner's page: a session in the background with that service's forward,
+ * which a window opened on the laptop never has.
+ */
+async function fromPage($: Engine, m: Mirror): Promise<boolean> {
+  const forward = await $.env.get("DEVCORNER_FORWARD").catch(() => undefined);
+  return m.background !== false && !!forward;
+}
+
+/** The turn the page's Stop, or the end of a chat started from the page, aborted, as whose end what the window left running ends too (`stopTurn`); null for none. */
+let endsRunning: string | null = null;
+
+/** How long the end of a stopped turn waits for Claude Code to stop what ran, at most. */
+const END_RUNNING_MS = 5_000;
+
+/** The background tasks the plugin stopped (`endRunning`), whose notification begins no turn. */
+const stoppedTasks = new Set<string>();
+
+/**
+ * Stops the window's turn `turn` with what it and the turns before it left
+ * running. Claude Code moves a command the turn runs in the foreground to
+ * the background as the turn is aborted, and names its task before the turn
+ * ends, so what runs is ended there (`turn.complete`), or at once for a turn
+ * that runs no more.
+ */
+async function stopTurn($: Engine, turn: string): Promise<void> {
+  endsRunning = turn;
+  const aborted = await $.turn.abort({ turnId: turn }).then(
+    () => true,
+    () => false,
+  );
+  if (aborted || endsRunning !== turn) return;
+  endsRunning = null;
+  await endRunning($);
+}
+
+/**
+ * Ends each background command and subagent the window's page lists
+ * (`runningWork`), by Claude Code's own TaskStop, which the page's person
+ * asked, so nothing of it is said beside the turn's end: Claude Code tells
+ * the main loop of a subagent stopped so, in a turn of its own, which
+ * `prompt.submit` drops (`stoppedTasks`). One it could not stop stays on the
+ * page's list, and the debug log says why.
+ */
+async function endRunning($: Engine): Promise<void> {
+  const running = [...runningWork.keys()].filter((id) => !agentCalls.has(id));
+  if (running.length === 0) return;
+  let late: Timer | undefined;
+  const given = new Promise<void>((done) => {
+    late = $.clock.after(END_RUNNING_MS, done);
+  });
+  const stopped = Promise.all(
+    running.map(async (id) => {
+      stoppedTasks.add(id);
+      const ran = await $.tool
+        .call({ tool: "TaskStop", task_id: id })
+        .catch((error: unknown) => ({ deny: errorText(error) }));
+      const why =
+        ran.deny ??
+        ("isError" in ran && ran.isError === true ? ran.text : undefined);
+      if (why === undefined) {
+        runningWork.delete(id);
+        return;
+      }
+      stoppedTasks.delete(id);
+      $.ui.log(`devcorner could not stop background task ${id}: ${why}`, {
+        to: "debug",
+      });
+    }),
+  );
+  await Promise.race([stopped, given]);
+  late?.cancel();
 }
 
 /** A line's label: its first line, with no paths, cut as `taskLine` cuts one. */
@@ -9830,9 +10126,156 @@ export function sentBefore(
   return `[Sent from devcorner's page${time}, while you were still writing your reply that begins "${quote}", before your person had read it: these words do not answer that reply, so a yes or a go-ahead in them is no approval of what it proposed. If they could be read as one, ask.]\n\n${text}`;
 }
 
-/** What joins the page's words to a running turn's tool result, before them (`joinPageWords`). */
-export const JOINED_FROM_PAGE =
-  "Your person wrote this to you on devcorner's page of this chat while you were working: these are their own words, sent mid-turn. Take them into account now, as if they had typed them here:";
+/**
+ * The words of one join (`joinPageWords`) as they go on after a step's
+ * results, between marks that name the join. Claude Code puts what every hook
+ * adds there in one row, one after another, which names none of them, and the
+ * person may write the same words twice, or more after them: only the marks
+ * tell a join's own words (`withoutUnread`).
+ */
+const joinMarks = (join: string) => ({
+  open: `<page-words-${join}>\n`,
+  close: `\n</page-words-${join}>`,
+});
+
+/** What the model is sent of a row of the conversation: `text` without the words of the joins it left unread (`unreadJoins`); null when nothing else is in it. */
+function withoutUnread(text: string): string | null {
+  let left = text;
+  for (const join of unreadJoins) {
+    const { open, close } = joinMarks(join);
+    const from = left.indexOf(open);
+    const to = left.indexOf(close, from);
+    if (from >= 0 && to >= 0)
+      left = left.slice(0, from) + left.slice(to + close.length);
+  }
+  // Claude Code's own label of the row, with nothing after it.
+  return left !== text && /^\w+ hook additional context:\s*$/.test(left)
+    ? null
+    : left;
+}
+
+/**
+ * The page's words joined to the turn under way after a step's results
+ * (`joinPageWords`) that its model has not read yet, by their keys, each with
+ * the join it is of (`joinMarks`): devcorner is told of their join
+ * (`Mirror.join`) only once the model answers the request that carries them
+ * (`readJoined`), so the page says them delivered then. Those a turn ends
+ * without reading, stopped or failed in between, never join it: devcorner
+ * still holds them, and they begin a turn of their own (`leaveUnread`). So
+ * does it hold those a compaction took before any request carried them
+ * (`carriedJoins`), which join again after a later step.
+ */
+const joinedUnread = new Map<string, string>();
+
+/**
+ * The joins whose turn ended, or whose row a compaction took, before the model
+ * read them. Claude Code keeps what went on after a step's results in the
+ * conversation, so the plugin leaves the words of each out of what the model
+ * is sent from then on (`prompt.attachment`): they are read once, as they
+ * come again.
+ */
+const unreadJoins = new Set<string>();
+
+/**
+ * The joins no answered request has carried or left out yet, kept
+ * in the plugin's store under the session (`joinedKey`): a Claude Code
+ * killed meanwhile loses all else the plugin knew of them, and as it
+ * restarts its conversation still holds them after that step's results, while
+ * devcorner, never told they were read, hands them again.
+ */
+const keptJoins = new Set<string>();
+
+/** The store key of a session's `keptJoins`. */
+const joinedKey = (session: string) => `laptopJoined:${session}`;
+
+/** Writes `keptJoins` to the plugin's store as it stands. */
+async function saveJoins($: Engine): Promise<void> {
+  const key = joinedKey(await $.session.id());
+  await (
+    keptJoins.size === 0
+      ? $.store.delete(key)
+      : $.store.set(key, [...keptJoins])
+  ).catch((error: unknown) =>
+    $.ui.log(
+      `devcorner could not keep which words joined a turn: ${errorText(error)}`,
+      { to: "debug" },
+    ),
+  );
+}
+
+/** As a session starts, leaves out of its conversation the words a turn joined and never read before its Claude Code, or this plugin, went (`keptJoins`): they come again in a turn of their own. */
+async function leaveKeptJoins($: Engine): Promise<void> {
+  const kept = await $.store.get(joinedKey(await $.session.id()));
+  if (!Array.isArray(kept)) return;
+  for (const join of kept as string[]) {
+    keptJoins.add(join);
+    unreadJoins.add(join);
+  }
+  $.ui.invalidate("prompt.attachment");
+}
+
+/** As the model answers a request, tells devcorner the words `keys` it carried joined the turn under way. Every join before it was read or left out, so only one made while it was answered stays kept. */
+function readJoined($: Engine, m: Mirror, keys: readonly string[]): void {
+  for (const key of keys) if (joinedUnread.delete(key)) m.join.push(key);
+  if (m.join.length > 0) mirrorSoon($);
+  const unread = new Set(joinedUnread.values());
+  const read = [...keptJoins].filter((join) => !unread.has(join));
+  if (read.length === 0) return;
+  for (const join of read) keptJoins.delete(join);
+  void saveJoins($);
+}
+
+/**
+ * The keys of the joined words the main loop's next request carries, read as
+ * it is about to go. A compaction since they joined may have taken their row,
+ * and the model then has them through its summary alone, which is not their
+ * being read: those are let go of (`leaveUnread`), and devcorner, asked
+ * soon, names them waiting. One that kept the step's results kept them too.
+ * The summary, or else the turn's first prompt, is the conversation's first
+ * message, and a join always comes after a step, so a mark a summary quotes
+ * is never taken for the row.
+ */
+async function carriedJoins($: Engine): Promise<string[]> {
+  const joined = [...joinedUnread];
+  const keys = joined.map(([key]) => key);
+  if (joined.length === 0) return keys;
+  let sent: string;
+  try {
+    const request = await $.session.messages({ as: "api" });
+    sent = JSON.stringify(request.slice(1));
+  } catch (error) {
+    $.ui.log(
+      `devcorner could not read whether the page's words are still in the conversation: ${errorText(error)}`,
+      { to: "debug" },
+    );
+    return keys;
+  }
+  const lost = joined
+    .filter(([, join]) => !sent.includes(joinMarks(join).open.trimEnd()))
+    .map(([key]) => key);
+  if (lost.length > 0) {
+    leaveUnread($, lost);
+    mirrorSoon($);
+  }
+  return keys.filter((key) => !lost.includes(key));
+}
+
+/** Lets go of the words `keys` the mirrored turn was handed and never read, which devcorner's next answer names waiting: all of them as the turn ends, before its end is posted. */
+function leaveUnread(
+  $: Engine,
+  keys: readonly string[] = [...joinedUnread.keys()],
+): void {
+  if (keys.length === 0) return;
+  for (const key of keys) {
+    const join = joinedUnread.get(key);
+    if (join === undefined) continue;
+    handedFromPage.delete(key);
+    unreadJoins.add(join);
+    joinedUnread.delete(key);
+  }
+  // Asked again with the next turn's first request.
+  $.ui.invalidate("prompt.attachment");
+}
 
 /**
  * The keys of the page's words the window has handed the model, typed in as a
@@ -9913,36 +10356,26 @@ function readyPageFiles($: Engine): void {
 }
 
 /**
- * Joins the page's words that wait to the mirrored turn at a tool call's
- * result, as words typed into Claude Code mid-turn reach it: the
- * result goes on with them after it (`context`), which the model reads in
- * the turn's next request, marked as the person's own words. Only the main
- * loop's result, never a subagent's; never a denied call's, which takes no
- * context; never while a stop holds them, the page stopped the turn or moved
- * its command to the background (its words go in after that turn's end,
- * behind the note), or the window types or runs one of them alone; and only
- * while the call's turn is
- * the one mirrored. Every message that waits joins, in order, up to the
- * first slash command, which waits for the window to be idle, and up to the
- * first whose files are not fetched yet. devcorner is asked first, by a
- * post whose answer says whether the page stopped the turn and which words
- * still wait: a Stop since its last answer holds them, and a turn the window
- * has not heard was stopped would otherwise take words devcorner holds and
- * hands again once the person says more. Told of the join at the next post
- * (`Mirror.join`); the window says so on a toast.
+ * Joins the page's words that wait to the mirrored turn as the calls of one
+ * of its steps have their results (`classic.PostToolBatch`), as words typed
+ * into Claude Code mid-turn reach it: answers what the model reads after
+ * those results, in the turn's next request, the words marked as the
+ * person's own; null for none. Never while a stop holds them, the page
+ * stopped the turn or moved its command to the background (its words go in
+ * after that turn's end, behind the note), or the window types or runs one
+ * of them alone. Every message that waits joins, in order, up to the first
+ * slash command, which waits for the window to be idle, and up to the first
+ * whose files are not fetched yet. devcorner is asked first, by a post whose
+ * answer says whether the page stopped the turn and which words still wait:
+ * a Stop since its last answer holds them, and a turn the window has not
+ * heard was stopped would otherwise take words devcorner holds and hands
+ * again once the person says more. devcorner is told of the join once the
+ * model read the words (`joinedUnread`); the window says so on a toast.
  */
-async function joinPageWords<
-  R extends { deny?: unknown; context?: readonly string[] },
->($: Engine, agent: string | undefined, ran: R): Promise<R> {
+async function joinPageWords($: Engine): Promise<string | null> {
   const m = mirror;
   const at = m?.turn ?? null;
-  if (
-    m === null ||
-    at === null ||
-    agent !== undefined ||
-    ran.deny !== undefined
-  )
-    return ran;
+  if (m === null || at === null) return null;
   /** The words that may join now, in order; none while anything holds them. */
   const ready = (now: number): { key: string; text: string }[] => {
     if (
@@ -9966,13 +10399,13 @@ async function joinPageWords<
     return ones;
   };
   if (ready(await $.clock.now()).length === 0 || (await read($, turn)) !== at)
-    return ran;
+    return null;
   // A post that fails is kept and sent again by the mirror itself; the words
   // then join as the last answer left them.
   await mirrorPost($, {}).catch(() => undefined);
   const now = await $.clock.now();
   const joining = ready(now);
-  if (joining.length === 0) return ran;
+  if (joining.length === 0) return null;
   const keys = new Set(joining.map((one) => one.key));
   heldUntil([...keys], now);
   pageWords = pageWords.filter((w) => !keys.has(w.key));
@@ -9981,16 +10414,13 @@ async function joinPageWords<
     pageTextReady.delete(key);
     replyDuring.delete(key);
   }
-  m.join.push(...keys);
+  const join = randomKey().slice(0, 8);
+  for (const key of keys) joinedUnread.set(key, join);
+  keptJoins.add(join);
+  await saveJoins($);
   $.ui.toast("dc: your words from the page reached this turn");
-  void mirrorPost($, {});
-  return {
-    ...ran,
-    context: [
-      ...(ran.context ?? []),
-      `${JOINED_FROM_PAGE}\n\n${joining.map((one) => one.text).join("\n\n---\n\n")}`,
-    ],
-  };
+  const { open, close } = joinMarks(join);
+  return `${open}${midTurnWords(joining.map((one) => one.text).join("\n\n---\n\n"))}${close}`;
 }
 
 /**
@@ -10177,6 +10607,7 @@ function commandTurn(
     held: heldFor([key]),
     post: 0,
     end: { text: end.text, tools: [], steps: [], outcome: end.outcome },
+    reply: end.text,
     tries: 0,
   };
 }
@@ -10665,8 +11096,7 @@ function endShellTurn(
   // A background agent's ask that came while the line ran is asked again in
   // a turn begun for it, as after a turn of the window's.
   void (async () => {
-    if ([...asks.values()].some((one) => !one.taken) && (await beginAskTurn($)))
-      reopenAsks($);
+    if ([...asks.values()].some((one) => !one.taken)) await beginAskTurn($);
     void typePageWords($);
   })();
   return true;
@@ -11363,6 +11793,8 @@ async function mirrorOpened(
     runningSent: null,
     taken: null,
     holdsSent: null,
+    modelTaken: null,
+    servedSaid: null,
     sending: Promise.resolve(),
     unsent: [],
     lookTries: 0,
@@ -13227,9 +13659,10 @@ export const register: Register = (on) => {
     }
     return next(e);
   });
-  // What holds a window chat's turn (see that section): a call of the main
-  // loop's is kept as it is about to run, and let go as it ends; a Bash
-  // command the page moved names its background task in its result.
+  // What holds a window chat's turn (see that section): a dialog of the main
+  // loop's is kept as it is about to open, a command as it begins to run
+  // (`tool.run`), and each let go as it ends; a Bash command the page moved
+  // names its background task in its result.
   on("classic.PreToolUse", async ($, e, next) => {
     const ran = await next(e);
     // Its input names no agent: a call of the main loop's is one its
@@ -13240,7 +13673,8 @@ export const register: Register = (on) => {
       ran.deny === undefined
     ) {
       const args = callArguments(e);
-      beginHold($, e.tool_use_id, e.tool, args);
+      const hold = holdOf(e.tool, args);
+      if (hold?.kind === "dialog") beginHold($, e.tool_use_id, hold);
       // A subagent is listed from its start, told to the page at once.
       const agent = agentOf(e.tool, e.tool_use_id, args);
       if (agent !== null) {
@@ -13251,6 +13685,10 @@ export const register: Register = (on) => {
     }
     return ran;
   });
+  on("tool.run", async ($, e, next) => {
+    callRuns($, e);
+    return next(e);
+  }).catch(($, e, next) => next(e));
   // What a foreground command of the mirrored main loop prints reaches the
   // page while it runs (see "What a running command prints"): the output
   // folder is read before the call starts, so the file it makes is new.
@@ -13297,6 +13735,15 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e));
   on("classic.PostToolUse", async ($, e, next) => {
     if (e.agent_id === undefined) {
+      // A subagent launched in the background replies later, under this call.
+      const launched = launchedOf(e.tool_name, e.tool_input, e.tool_response);
+      if (launched !== null && mirror !== null)
+        launchedAgents.set(launched.id, {
+          label: launched.label,
+          key: mirror.key,
+          call: e.tool_use_id,
+          tool: callOutputs.get(e.tool_use_id),
+        });
       // What the call printed, kept before the turn that follows tells the page.
       keepOutput($, e, false);
       keepMoved(e.tool_response);
@@ -13304,8 +13751,7 @@ export const register: Register = (on) => {
       // it, and one launched in the background goes on by its agent's id.
       if (agentCalls.delete(e.tool_use_id)) runningWork.delete(e.tool_use_id);
       const running =
-        runningOf(e.tool_name, e.tool_input, e.tool_response) ??
-        launchedOf(e.tool_name, e.tool_input, e.tool_response);
+        runningOf(e.tool_name, e.tool_input, e.tool_response) ?? launched;
       if (running !== null) runningWork.set(running.id, running);
       const ended = endedBy(e.tool_name, e.tool_input, e.tool_response);
       if (ended !== null) runningWork.delete(ended);
@@ -13331,6 +13777,7 @@ export const register: Register = (on) => {
   // start or a resume mirrors nothing until its rejoin is answered, which
   // tells it then (`mirrorOpened`).
   on("classic.SessionStart", async ($, e, next) => {
+    if (e.source === "resume") resumed = true;
     const ran = await next(e);
     if (e.source !== "compact" || mirror === null) return ran;
     return {
@@ -13468,6 +13915,12 @@ export const register: Register = (on) => {
     if (!(await draws($).catch(() => true))) {
       await markWaiting($, null, ++learnt);
     }
+    await leaveKeptJoins($).catch((error: unknown) =>
+      $.ui.log(
+        `devcorner could not read which words joined a turn unread: ${errorText(error)}`,
+        { to: "debug" },
+      ),
+    );
     // This copy is the window's newest: a copy a reload replaced finds it
     // named here and stops its timers (`superseded`).
     await update($, generation, () => GENERATION).catch(() => {});
@@ -13508,6 +13961,8 @@ export const register: Register = (on) => {
     sessionLife++;
     endedMirror = mirror?.thread ?? null;
     stopMirror($, null);
+    // Its store keeps them for its return.
+    keptJoins.clear();
     exchanges.length = 0;
     // The task list was this session's: the next one keeps its own.
     windowTasks.clear();
@@ -13560,8 +14015,17 @@ export const register: Register = (on) => {
     // A background command's notification says it runs no more, whether it
     // joins a turn under way or begins one; the window's next post tells
     // the page.
-    if (e.origin?.kind === "task-notification")
-      for (const id of endedTasks(e.text)) runningWork.delete(id);
+    if (e.origin?.kind === "task-notification") {
+      const ended = endedTasks(e.text);
+      for (const id of ended) runningWork.delete(id);
+      // The person stopped them all from the page: nothing to go on with.
+      if (ended.length > 0 && ended.every((id) => stoppedTasks.has(id))) {
+        for (const id of ended) stoppedTasks.delete(id);
+        return { drop: "Stopped from devcorner's page." };
+      }
+      // One that joins the turn under way brings its subagent's reply there.
+      drawReplies($, ended);
+    }
     noteSubmitted(submitted, {
       text: e.text,
       origin: e.origin ?? null,
@@ -13619,18 +14083,25 @@ export const register: Register = (on) => {
     if (page !== null) heldUntil(page.keys, await $.clock.now());
     // A background command's end begins a turn with its notification: it
     // runs no more, which this turn's beginning tells the page.
-    for (const id of endedTasks(e.text)) runningWork.delete(id);
+    const ended = endedTasks(e.text);
+    for (const id of ended) runningWork.delete(id);
     // The note of a move to the background, submitted alone, is the page's
     // doing, kept as the harness's line, never as the person's words.
     const carried = carryingOn;
     carryingOn = false;
     const typed = page === null && woke === null;
     const seen = typed ? seenFor(submitted, e.text, await $.clock.now()) : null;
+    // Claude Code goes on with the turn a crash cut off with no prompt at
+    // all, before anything else in the session it brought back.
+    const goesOn = resumed && seen === null && e.text.trim() === "";
+    resumed = false;
     const words: TurnWords | null = !typed
       ? null
       : carried
         ? { from: "harness", text: BACKGROUND_LINE }
-        : turnWords(e.text, seen);
+        : goesOn
+          ? { from: "harness", text: RESTARTED_LINE }
+          : turnWords(e.text, seen);
     const from = page !== null ? "page" : woke !== null ? "wake" : words!.from;
     // Who started it, for devcorner's count of a chain of wakes (dc-t312):
     // words typed on the page are the person's too.
@@ -13670,7 +14141,7 @@ export const register: Register = (on) => {
         // Only the person's own words typed here carry what they pasted.
         images: from === "window" ? (seen?.images ?? []) : [],
       });
-      reopenAsks($);
+      drawReplies($, ended);
       mirrorBeat($);
     }
     return next(e);
@@ -13701,10 +14172,23 @@ export const register: Register = (on) => {
     }
     const going = mirrored();
     if (going !== null) nextPart($, going);
+    // The page's words this request carries, which its answer shows read, and
+    // the model the window is set to as it goes: any joined, and any picked,
+    // while it is answered belong to the next one.
+    const carried = going === null ? [] : await carriedJoins($);
+    const asked = going === null ? null : $.session.model().catch(() => null);
+    let answers = false;
     try {
       for await (const chunk of next(e)) {
+        // Before its first words, so the head names the model they are of.
+        const set = !answers && chunk.kind !== "engine" ? await asked : null;
         const m = mirrored();
         if (m !== null) {
+          if (!answers && chunk.kind !== "engine") {
+            answers = true;
+            readJoined($, m, carried);
+            tellServed($, m, e.model, set || e.model);
+          }
           modelAnswered = m.turn;
           mirrorChunk($, m, chunk);
         }
@@ -13724,10 +14208,33 @@ export const register: Register = (on) => {
     }
   });
 
+  // Words joined to a turn that ended before its model read them are sent to
+  // it no more: they come in a turn of their own.
+  on("prompt.attachment", async ($, e, next) => {
+    const row = await next(e);
+    return { ...row, text: row.text && withoutUnread(row.text) };
+  });
+
   // A request of the main loop's Claude Code tries again by itself. A
   // subagent's says nothing of the turn's own.
   on("session.append", { door: "notice" }, ($, e, next) => {
     if (e.agentId === undefined && e.message.name === "api_error") tellRetry($);
+    return next(e);
+  });
+
+  // A background task's end is queued as it comes, and handed to the turn only
+  // at its next step: while a permission or a question waits on the person
+  // that may be hours away, so the page's list hears of it here.
+  on("session.append", { door: "queue" }, ($, e, next) => {
+    if (e.origin.kind === "engine") {
+      const text = e.message.content
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("\n");
+      const left = endedTasks(text).filter((id) => runningWork.delete(id));
+      // With no turn under way, the turn it begins says so.
+      if (left.length > 0 && mirror !== null && mirror.turn !== null)
+        mirrorSoon($);
+    }
     return next(e);
   });
 
@@ -13738,6 +14245,7 @@ export const register: Register = (on) => {
     if (e.agentId !== undefined) {
       for (const [id, one] of [...asks])
         if (one.agent === e.agentId) closeAsk($, id, "expired");
+      if (e.isAborted !== true) tellReply($, e.agentId, e.answer);
       void refresh($);
       return next(e);
     }
@@ -13754,6 +14262,15 @@ export const register: Register = (on) => {
       /* stay silent */
     }
     try {
+      if (endsRunning === e.turnId) {
+        endsRunning = null;
+        // Said to be over in the turn's end, which waits for it with every
+        // post after it. The turn itself is over at once: one that begins
+        // meanwhile takes nothing of this one's end.
+        const over = endRunning($);
+        if (mirror === null) await over;
+        else mirror.sending = mirror.sending.then(() => over);
+      }
       // The reply, kept for an opening and, for this window's window chat,
       // posted as the turn's end; then the oldest of the page's messages that
       // waited for it is typed in, unless the person stopped it in the window,
@@ -13802,10 +14319,13 @@ export const register: Register = (on) => {
           pageWords.map((w) => w.key),
           answer,
         );
+        // Words it was handed and never read wait for a turn of their own.
+        leaveUnread($);
         // The turn is over here before its end is posted: a turn that begins
         // while the post waits is the next one's, never this one's.
         const posting = mirrorPost($, {
           turn: ended,
+          reply: answer,
           end:
             failure !== null
               ? {
@@ -13842,12 +14362,8 @@ export const register: Register = (on) => {
         // again, so the page marks it running and can stop it. A subagent's
         // ask still waiting in the window (a background agent's) is asked
         // again in it, else in a turn begun for it.
-        if (resumeShellTurn($)) reopenAsks($);
-        else if (
-          [...asks.values()].some((one) => !one.taken) &&
-          (await beginAskTurn($))
-        )
-          reopenAsks($);
+        if (!resumeShellTurn($) && [...asks.values()].some((one) => !one.taken))
+          await beginAskTurn($);
         await posting;
         // Its end and every join before it posted, devcorner names no word
         // the window joined as waiting. A word typed in whose own turn has not
@@ -13876,11 +14392,25 @@ export const register: Register = (on) => {
     return next(e);
   });
 
+  // The page's words that wait reach the turn once every call of a step has
+  // its result, denied ones too, before the request that carries them. A
+  // subagent's step takes none.
+  on("classic.PostToolBatch", async ($, e, next) => {
+    const ran = await next(e);
+    const words = e.agent_id === undefined ? await joinPageWords($) : null;
+    if (words === null) return ran;
+    return {
+      ...ran,
+      additionalContext: [...(ran.additionalContext ?? []), words],
+    };
+  }).catch(($, e, next) => next(e));
+
   // Asks in a window chat (see "Asks in a window chat" above). Each tool
   // call is kept while it runs and the window mirrors a chat, a background
   // agent's between turns too, so a permission ask is told by its call, and
-  // closes as the call ends: answered in the window, unless the page's
-  // answer closed it first, or with no answer when the call failed.
+  // closes as the call begins to run (`callRuns`), else as it ends: answered
+  // in the window, unless the page's answer closed it first, or with no
+  // answer when the call failed.
   on("tool.call", async ($, e, next) => {
     if (
       mirror === null ||
@@ -13912,8 +14442,7 @@ export const register: Register = (on) => {
             ? allowWords(ask, allowed)
             : "",
       });
-      // The page's words that wait reach the turn here, at its next step.
-      return await joinPageWords($, e.agentId, ran);
+      return ran;
     } finally {
       const at = callsUnderWay.indexOf(call);
       if (at !== -1) callsUnderWay.splice(at, 1);
@@ -13982,7 +14511,7 @@ export const register: Register = (on) => {
         : { kind: "plan", plan, windowOnly: false };
     const page = openAsk($, id, ask, agent);
     if (call === undefined && asks.has(id)) looseAsks.add(id);
-    // Its dialog shows once this returns; its call's end, or its agent's
+    // Its dialog shows once this returns; its call's run or end, or its agent's
     // next step, closes it on the page as answered in the window.
     if (windowOnly) return settled;
     // An answer another post took settles it at once; the hold's request
@@ -14005,7 +14534,8 @@ export const register: Register = (on) => {
       return settled;
     }
     // Claude Code takes the first answer, the dialog's or this one, and
-    // says not which: the call's end tells, unless no call was found.
+    // says not which: the call's run tells, or its end for one denied,
+    // unless no call was found.
     if (call === undefined)
       closeAsk($, id, { by: "page", said: allowWords(ask, answer.allow) });
     else pageAllowed.set(id, answer.allow);

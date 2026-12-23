@@ -12,12 +12,18 @@
 # server's own OAuth sign-in under, so this helper changes no window's
 # sign-in (test/plugin-mcp-key.test.ts).
 #
+# It also says the window's connection key (connection-key.sh) as
+# X-Devcorner-Connection-Key, with a credential or with none, so devcorner
+# knows a connection Claude Code opens anew for the window's own. Beside no
+# Authorization, Claude Code's own OAuth goes on as it does with `{}`.
+#
 # It prints only JSON on standard output, and nothing else anywhere:
 # - `{"Authorization":"Bearer dcm_…"}`, the machine's MCP credential, which
 #   devcorner makes for the machine's hook token (the hook route's
 #   McpCredential) and which lasts an hour;
-# - `{}` when this machine has no credential to give, so Claude Code's own
-#   OAuth goes on as it always did: a stored sign-in is used, else offered.
+# - no Authorization when this machine has no credential to give, so Claude
+#   Code's own OAuth goes on as it always did: a stored sign-in is used, else
+#   offered.
 # Claude Code turns its OAuth off for a server once a helper gives an
 # Authorization devcorner refuses, so this never prints one devcorner has
 # refused: a refusal removes what it kept, and so does the plugin's module
@@ -52,17 +58,20 @@
 #
 # A chat the devcorner service started (DEVCORNER_FORWARD) reaches devcorner
 # through the service's forward with its launch's credential alone, so it is
-# given `{}`: no real credential goes to a started tool.
+# given none: no real credential goes to a started tool.
 
 exec 2>/dev/null
 
+key=$(sh "${0%/*}/connection-key.sh")
+
 none() {
-  printf '{}\n'
+  printf '{%s}\n' "${key:+\"X-Devcorner-Connection-Key\":\"$key\"}"
   exit 0
 }
 
 give() {
-  printf '{"Authorization":"Bearer %s"}\n' "$1"
+  printf '{"Authorization":"Bearer %s"%s}\n' "$1" \
+    "${key:+,\"X-Devcorner-Connection-Key\":\"$key\"}"
   exit 0
 }
 
