@@ -320,16 +320,32 @@ own_background() {
   echo $((count))
 }
 
+# Whether folder $1 is in a repo git cannot read, as one it holds unsafe
+# (safe.directory), one with a broken config or HEAD, or a worktree whose repo
+# is gone: a .git is in the folder or above it, and git reads none. Told by
+# the .git, not by git's words (`gitUnread` in register.tsx).
+unread() {
+  at=${1%/}
+  while [ ! -e "$at/.git" ]; do
+    case $at in */*) at=${at%/*} ;; *) return 1 ;; esac
+  done
+  ! git -C "$1" rev-parse --git-dir >/dev/null 2>&1
+}
+
 # Prints the remote of origin in folder $1, whose host devcorner keeps when it
 # is not GitHub, without a user or token an https remote may hold. A remote
 # that is a folder on this machine, an absolute path as a clone of a folder
 # keeps or a file:/// URL, names no repo to devcorner, so the remote that
 # folder's repo came from is read in its place, up to three folders on
-# (dc-t565), as the plugin's module does. Prints nothing when there is none.
+# (dc-t565), as the plugin's module does. Prints nothing when there is none,
+# and fails when git could not read the repo of folder $1 (`unread`).
 remote() {
   folder=$1
   for hop in 0 1 2 3; do
-    origin=$(git -C "$folder" remote get-url origin 2>/dev/null) || return 0
+    if ! origin=$(git -C "$folder" remote get-url origin 2>/dev/null); then
+      [ "$hop" = 0 ] && unread "$folder" && return 1
+      return 0
+    fi
     case $origin in
     file:///?*) folder=${origin#file://} ;;
     /?* | [A-Za-z]:[\\/]?*) folder=$origin ;;
@@ -352,17 +368,26 @@ claims="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/claim
 # session the conversation states it runs as when $1 names one (dc-t588).
 # With $2, the number of SessionStart hooks the instructions have, asks for
 # them on lines of their own, one a hook. $3 is how many seconds ago the
-# compaction it tells again was. Fails as curl does when devcorner did not
-# answer that it took it: with OUT_OF_TIME when it may have.
+# compaction it tells again was. A folder with no remote is in no repo, never
+# in one of its own name, and that is said by an empty header; where git could
+# not read the repo, no header says so, and the conversation keeps the repo it
+# had. A launched session is of its checkout's repo alone, so with none
+# nothing is sent. Fails as curl does when devcorner did not answer that it
+# took it: with OUT_OF_TIME when it may have.
 forward() {
   dir="${CLAUDE_PROJECT_DIR:-$PWD}"
-  repo=$(remote "$dir")
-  [ -n "$repo" ] || repo=$(basename "$dir")
+  in_repo=
+  if repo=$(remote "$dir"); then
+    # curl sends a header with no value only when a semicolon ends its name.
+    in_repo="X-Devcorner-Repo;"
+    [ -z "$repo" ] || in_repo="X-Devcorner-Repo: $repo"
+  fi
+  [ -n "$repo" ] || [ -z "$launch" ] || return 1
   branch=$(git -C "$dir" branch --show-current 2>/dev/null)
   curl -sf --connect-timeout 1 -m "${limit:-3}" -X POST "$endpoint" \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
-    -H "X-Devcorner-Repo: $repo" \
+    ${in_repo:+-H "$in_repo"} \
     -H "X-Devcorner-Branch: $branch" \
     ${launch:+-H "X-Devcorner-Launch: $launch"} \
     ${launch:+-H "X-Devcorner-Idle-Wakes: $idle"} \

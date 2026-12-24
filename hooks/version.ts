@@ -1,4 +1,4 @@
 // Written by `pnpm build:plugins` from the version in
 // .claude-plugin/plugin.json: bump it there, never here.
 
-export const PLUGIN_VERSION = "0.115.0";
+export const PLUGIN_VERSION = "0.117.0";

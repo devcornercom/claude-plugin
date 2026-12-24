@@ -1,5 +1,9 @@
 export type Status = {
-  repo: string;
+  /** The repo it is of; null for a window in no repo, which devcorner answers with nothing a repo decides. */
+  repo: string | null;
+  /** What git said where it could not read the folder's repo, by this plugin alone: `repo` is then null, and not known to be none. */
+  unread?: string;
+  /** Whether devcorner holds anything of the repo; true with no repo, where there is nothing to set up. */
   known: boolean;
   workspace: { slug: string; name: string } | null;
   project: { slug: string; name: string } | null;
@@ -177,7 +181,7 @@ export type Status = {
  */
 export type StatusLight = {
   light: true;
-  repo: string;
+  repo: string | null;
   /** The session the conversation works as, as a full Status gives it. */
   session: StatusSession | null;
   /** The window chat whose page's words wait, and its mark's stamp, as a full Status names them. */

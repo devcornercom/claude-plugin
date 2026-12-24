@@ -15,15 +15,19 @@
 // dependency, run by its path with no shell, so it runs alike on macOS,
 // Linux and Windows. What it needs comes on standard input, so the token is
 // never in its arguments: { base, token, conversation, cursors, computer }
-// (this computer's id, which each Listen says as the held request does), and
-// `pingMs`, which only a test sets, to hear silence sooner.
+// (this computer's id, which each Listen says as the held request does),
+// `mirror`, the copy of the plugin that mirrors the window's chat while one
+// does ({ generation }), which each Listen says so the socket keeps that chat
+// online, and `pingMs`, which only a test sets, to hear silence sooner.
 //
 // Lines it prints:
 //   {"connected": 2}              its sockets are open
 //   {"frame": {"wake": ..., ...}} a frame a socket was sent
 //   {"down": "closed", "retry": ms}  it lost them, and tries again in ms
-//   {"end": "refused"}            it stops (refused, gone, unsupported):
-//                                 the module falls back to the held request
+//   {"end": "refused"}            it stops (refused, gone, unsupported, or
+//                                 no-mirror, the mirrored chat not kept online
+//                                 by its socket): the module falls back to the
+//                                 held request
 
 /** How often each socket says "ping", which the store answers without waking. */
 const PING_MS = 30_000;
@@ -91,6 +95,7 @@ async function main() {
       ? input.computer
       : null;
   if (!base || !token || !conversation) return end("no-input");
+  const mirror = input.mirror ?? null;
   const ping =
     Number.isFinite(input.pingMs) && input.pingMs > 0 ? input.pingMs : PING_MS;
   // The newest id woken for in each store, sent with each Listen so a
@@ -163,6 +168,7 @@ async function main() {
           hook_event_name: "Listen",
           session_id: conversation,
           ...(computer !== null ? { computer } : {}),
+          ...(mirror !== null ? { mirror } : {}),
           ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
         }),
         signal: AbortSignal.timeout(ASK_MS),
@@ -195,6 +201,7 @@ async function main() {
     if (!res.ok) return "failed";
     // devcorner knows no open conversation of this id: nothing to hold.
     if (body?.session === null) return end("gone");
+    if (mirror !== null && body?.mirror !== true) return end("no-mirror");
     const urls = Array.isArray(body?.sockets) ? body.sockets : [];
     if (urls.length === 0) return "failed";
     return hold(urls);
@@ -204,7 +211,8 @@ async function main() {
    * Holds a socket with each address until one that opened closes or falls
    * silent. One refused as it opens (a session that is not live) is left
    * out, as a held request leaves it, and the others hold; none opened is a
-   * failure.
+   * failure, and so is the first alone, the conversation's, while the window
+   * mirrors a chat: only that one keeps the chat online and hears its page.
    */
   function hold(urls) {
     return new Promise((done) => {
@@ -297,6 +305,7 @@ async function main() {
           if (over) return;
           if (state === "open") return finish("closed");
           if (state === "left") return;
+          if (mirror !== null && url === urls[0]) return finish("failed");
           state = "left";
           opened();
         };

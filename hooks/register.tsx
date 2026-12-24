@@ -360,6 +360,8 @@ export function setupStepsText(
 async function hideNudge($: Engine): Promise<string> {
   const s = await read($, status);
   if (!s) return NO_STATUS_LINE;
+  if (s.repo === null)
+    return `${s.unread === undefined ? "This folder is in no repo" : "git cannot read this folder's repo"}: there is nothing to hide.`;
   if (s.known)
     return `devcorner knows ${s.repo} already: there is nothing to hide.`;
   const list = [...new Set([...(await read($, dismissed)), s.repo])];
@@ -438,10 +440,37 @@ async function noteUpdating($: Engine, ms: number | null): Promise<void> {
 /** The repo last read from git, by folder: asked every 15 s, it rarely changes. */
 let lastRepo: { cwd: string; repo: string } | undefined;
 
+/** Git runs and cannot read the repo a folder is in; its message is git's own first line. */
+class GitUnread extends Error {}
+
+/**
+ * Whether a folder is in a repo git cannot read, as one git holds unsafe
+ * (safe.directory), one with a broken config or HEAD, or a worktree whose
+ * repo is gone: a `.git` is in the folder or above it, and git reads none.
+ * Told by the `.git`, not by git's words, which it translates and which are
+ * the same for a repo with no HEAD as for no repo at all. The hook script's
+ * `unread` is the same rule.
+ */
+async function gitUnread($: Engine, cwd: string): Promise<boolean> {
+  let at = cwd.replace(/[\\/]+$/, "");
+  while (!(await $.fs.exists(`${at}/.git`))) {
+    if (!/[\\/]/.test(at)) return false;
+    at = at.replace(/[\\/][^\\/]*$/, "");
+  }
+  const git = await $.process.run(["git", "rev-parse", "--git-dir"], {
+    cwd,
+    timeoutMs: 5000,
+  });
+  return git.exitCode !== 0;
+}
+
 /**
  * The remote of origin in a folder, followed through a remote that is a
  * folder to the remote that folder's repo came from (`folderOf`), up to
  * FOLDER_HOPS folders on. Undefined when no remote on a host is reached.
+ * Throws when git could not say, which is not to have none: `GitUnread` where
+ * it could not read the folder's repo, and as it failed where it could not be
+ * run or ran out of time.
  */
 async function repoIn($: Engine, cwd: string): Promise<string | undefined> {
   if (!directed && lastRepo?.cwd === cwd) return lastRepo.repo;
@@ -452,8 +481,15 @@ async function repoIn($: Engine, cwd: string): Promise<string | undefined> {
       ["git", ...at, "remote", "get-url", "origin"],
       { cwd, timeoutMs: 5000 },
     );
+    if (git.exitCode !== 0) {
+      if (hop === 0 && (await gitUnread($, cwd)))
+        throw new GitUnread(
+          git.stderr.trim().split("\n")[0] || `git ended with ${git.exitCode}`,
+        );
+      break;
+    }
     // A relative folder names no repo either, and is not followed (`folderOf`).
-    if (git.exitCode !== 0 || /^\.{1,2}[\\/]/.test(git.stdout.trim())) break;
+    if (/^\.{1,2}[\\/]/.test(git.stdout.trim())) break;
     const folder = folderOf(git.stdout);
     if (folder === undefined) {
       repo = remoteOf(git.stdout);
@@ -3175,8 +3211,19 @@ async function fetchStatus(
     }
     const token = held.token;
     const cwd: string = await $.session.cwd();
-    const repo = await repoIn($, cwd);
-    if (!repo) {
+    // None in a folder of no repo: devcorner answers for the conversation and
+    // its session, and leaves out what a repo decides. A window opened for one
+    // checkout is of that repo alone. Where git cannot read the folder's repo,
+    // devcorner is asked with none too, so the window hears its person, and
+    // the status says why it names none (`unread`).
+    let unread: string | undefined;
+    const repo =
+      (await repoIn($, cwd).catch((error: unknown) => {
+        if (!(error instanceof GitUnread)) throw error;
+        unread = error.message;
+        return undefined;
+      })) ?? null;
+    if (repo === null && directed) {
       return failed(
         "This folder has no git remote named origin on a host, nor does a folder its origin names, so devcorner cannot tell which repo it is.",
       );
@@ -3184,7 +3231,10 @@ async function fetchStatus(
     const sessionId = await $.session.id();
     // The branch git is on here, said when it moved since devcorner last
     // took it (dc-t334): the conversation's session moves with it.
-    const branch = (await branchIn($, cwd).catch(() => undefined)) ?? undefined;
+    const branch =
+      repo === null
+        ? undefined
+        : ((await branchIn($, cwd).catch(() => undefined)) ?? undefined);
     const key = `${sessionId} ${cwd}`;
     const moved =
       !branchSaying &&
@@ -3307,7 +3357,11 @@ async function fetchStatus(
       if (reloaded !== null) await reloadConfirmed($, sessionId, body);
     }
     return {
-      status: { ...body, repo: body.repo ?? repo },
+      status: {
+        ...body,
+        repo: body.repo === undefined ? repo : body.repo,
+        ...(unread !== undefined && { unread }),
+      },
       down: false,
       retryIn: null,
     };
@@ -3385,8 +3439,8 @@ const NO_STATUS_LINE = "devcorner has given no status yet.";
 // message that wakes its session waits (see nextStep), and when one does it
 // submits `wakePrompt`, naming what came, once for it, and no other wake
 // before the turn it starts begins. A turn pauses the asking and its end
-// starts it again; no session, no token, no git remote or a refused token
-// stops it until the next turn, and a failed ask waits longer each time.
+// starts it again; no session, no token or a refused token stops it until the
+// next turn, and a failed ask waits longer each time.
 let timer: Timer | undefined;
 let failures = 0;
 
@@ -3442,11 +3496,14 @@ let wakingFor: string | null = null;
 /** Counts the sessions this module has seen begin or end: a late answer belongs to the one it was asked in (`keepLate`). */
 let sessionNo = 0;
 
-// The window's own sockets. While no window chat is mirrored, an
-// idle window holds no request and asks nothing on a timer: one helper
-// (hooks/listen.mjs, run with `node` by `$.process.spawn`) holds a sleeping
+// The window's own sockets. The window holds no request and asks nothing on
+// a timer to be woken: one helper (hooks/listen.mjs, run with `node` by
+// `$.process.spawn`) holds a sleeping
 // socket to each store a held request would wait on, and prints each frame
-// it is sent, which `actOn` takes as it takes a held request's answer. The
+// it is sent, which `actOn` takes as it takes a held request's answer. While
+// the window mirrors a window chat its socket names this copy of the plugin,
+// which keeps the chat online, and what the chat's page asks (words, an
+// answer, a Stop) is heard on it in a turn as while idle (`heardPage`). The
 // helper reconnects by itself; the child is killed when this module's loop
 // ends or the module unloads, so a reload or a closed window leaves none.
 // With no node, no `$.process` or a helper that ended, the held request
@@ -3456,13 +3513,17 @@ let sessionNo = 0;
  * The helper, while it runs or starts: how to stop it, the session it was
  * started for, whether its sockets were lost since they last opened, and
  * whether its child was started (`running`), from when the asking leaves
- * the window to it (`listen` answered true).
+ * the window to it (`listen` answered true). `mirrors` is whether its sockets
+ * say this window mirrors a chat, and `open` is there while they are open:
+ * what waits on them (`deaf`) is told as they are lost or let go.
  */
 let listener: {
   stop: () => void;
   session: number;
+  mirrors: boolean;
   lost?: boolean;
   running?: boolean;
+  open?: { deaf: Promise<void>; close: () => void };
 } | null = null;
 /** The earliest time a helper may be started again after one ended. */
 let listenAfter = 0;
@@ -3739,7 +3800,18 @@ async function hold($: Engine): Promise<void> {
       if (await listen($, await $.clock.now())) return;
       const began = await $.clock.now();
       const held = await waitOnce($);
-      if (mine !== epoch) return;
+      if (mine !== epoch) {
+        // A turn began while the request was out, and no socket hears for it:
+        // what the page asked meanwhile, a Stop of the turn above all, came
+        // here alone.
+        if (
+          (held.kind === "chat" || held.kind === "stop") &&
+          typeof mirror?.key === "string" &&
+          listener?.open === undefined
+        )
+          await heardPage($);
+        return;
+      }
       launchListener(
         $,
         held.kind !== "failed" &&
@@ -3815,20 +3887,10 @@ async function hold($: Engine): Promise<void> {
         continue;
       }
       if (held.kind === "chat") {
-        // The person's words from devcorner's page wait for this window's
-        // window chat: fetched and typed in as theirs while the window is
-        // idle, the look's post ending devcorner's frames for them. The look
-        // goes even on the frame that hands the window to the poll below: a
-        // frame is never dropped, or its words wait for the hold to happen
-        // to reopen. While a page's shell line runs as the mirror's turn
-        // (the window holds, its own turn idle), the frame may be the page's
-        // Stop of it (`interruptLaptop`): a post of that turn, whose answer
-        // carries the stop, rather than a look, which names no turn.
-        const line = shellTurn;
-        await mirrorPost(
-          $,
-          line !== null && shellMirrored(line) ? {} : { look: true },
-        );
+        // The post goes even on the frame that hands the window to the poll
+        // below: a frame is never dropped, or its words wait for the hold to
+        // happen to reopen.
+        await heardPage($);
         if (mine !== epoch) return;
         if (quick < QUICK_MAX) continue;
       }
@@ -3922,6 +3984,19 @@ async function hold($: Engine): Promise<void> {
 }
 
 /**
+ * What the chat's page asks waits for this window's next post (a `{chat}`
+ * frame, or a `{stop}` in a turn), which goes now: its answer carries the
+ * person's words, their answer to an ask or their Stop, and ends devcorner's
+ * frames for them. While the mirror has a turn under way (the window's, a
+ * page's shell line's, one begun for asks) the post is that turn's, since
+ * only its answer carries a Stop of it; else a look.
+ */
+async function heardPage($: Engine): Promise<void> {
+  if (mirror === null) return;
+  await mirrorPost($, mirror.key === null ? { look: true } : { told: true });
+}
+
+/**
  * What an idle window does with a frame devcorner sent it, by its held
  * request or its own socket (`listen`):
  * - `wake`, a message that wakes it: the hooks' marker says one waits, and
@@ -3994,16 +4069,21 @@ async function listenNodeOf($: Engine): Promise<string | null> {
 }
 
 /**
- * Starts the window's helper (`listener`) where it may run: an idle window
- * that draws, signed in, mirroring no window chat, with the plugin's folder,
- * `$.process` and a node that runs it. True while one runs, its own or one
- * just started; false where the held request goes on, with why kept to say
- * once (`listenFellBack`).
+ * Starts the window's helper (`listener`) where it may run: a window
+ * that draws, signed in, with the plugin's folder, `$.process` and a node
+ * that runs it. True while one runs, its own or one just started; false where
+ * the held request goes on, with why kept to say once (`listenFellBack`).
+ * One whose sockets say another state of the mirror than the window's is
+ * started again, since a socket says it only as it opens.
  */
 async function listen($: Engine, now: number): Promise<boolean> {
-  // A mirrored window chat's held request says the chat's state, so it holds.
-  if (mirror !== null) return false;
-  if (listener !== null) return true;
+  const mirrors = mirror !== null;
+  // devcorner keeps the chat online by the held request alone.
+  if (mirror?.unheard === true) return false;
+  if (listener !== null) {
+    if (listener.mirrors === mirrors || listener.running !== true) return true;
+    stopListening();
+  }
   if (now < listenAfter) return false;
   // Taken before the first wait, so a second call meanwhile starts none.
   let run: ReturnType<Engine["process"]["spawn"]> | null = null;
@@ -4011,6 +4091,7 @@ async function listen($: Engine, now: number): Promise<boolean> {
   const mine: NonNullable<typeof listener> = {
     stop: () => void run?.return({ code: null, signal: null }),
     session: life,
+    mirrors,
   };
   listener = mine;
   const none = (why?: ListenFallback): false => {
@@ -4030,6 +4111,7 @@ async function listen($: Engine, now: number): Promise<boolean> {
     conversation,
     cursors: await read($, cursors),
     ...(computer !== null ? { computer } : {}),
+    ...(mirrors ? { mirror: { generation: GENERATION } } : {}),
   });
   // Stopped meanwhile (the session ended, a newer copy, a mirror).
   if (listener !== mine) return false;
@@ -4072,14 +4154,20 @@ async function listen($: Engine, now: number): Promise<boolean> {
     }
     if (listener !== mine) return;
     listener = null;
+    mine.open?.close();
     launchListener($, false);
+    // devcorner counts no chat by its sockets: the chat's held request keeps
+    // it online, or, with the chat let go since, sockets that say none hear.
+    const unheard = ended === "no-mirror";
+    if (unheard && mirror !== null) mirror.unheard = true;
     // A node with no WebSocket of its own is no node for it; any other end
     // (a refused token, a conversation devcorner does not know) is tried
     // again after a while.
     if (ended === "no-websocket") listenNode = null;
-    listenFellBack = ended === "no-websocket" ? "no-node" : "ended";
+    if (!unheard)
+      listenFellBack = ended === "no-websocket" ? "no-node" : "ended";
     try {
-      listenAfter = (await $.clock.now()) + WAIT_RETRY_MS;
+      listenAfter = unheard ? 0 : (await $.clock.now()) + WAIT_RETRY_MS;
       if (life !== sessionNo || (await superseded($))) return;
       askIn($, 0, true);
     } catch {
@@ -4099,7 +4187,35 @@ function fellBack(why: ListenFallback): false {
 function stopListening(): void {
   const was = listener;
   listener = null;
+  was?.open?.close();
   was?.stop();
+}
+
+/** The helper's sockets are open: what waits on the page may leave its waiting to them until they are lost or let go. */
+function socketsOpen(of: NonNullable<typeof listener>): void {
+  if (of.open !== undefined) return;
+  let close = () => {};
+  const deaf = new Promise<void>((done) => (close = done));
+  of.open = {
+    deaf,
+    close: () => {
+      of.open = undefined;
+      close();
+    },
+  };
+}
+
+/**
+ * Hands the window to the held request for a while, as a helper that ended
+ * does: a socket tells of what the page asks once, and a held request tells
+ * of it again each time it opens. In a turn the socket stays, since the
+ * turn's next beat asks again.
+ */
+async function leaveSockets($: Engine): Promise<void> {
+  if (listener === null || (mirror !== null && mirror.key !== null)) return;
+  stopListening();
+  listenAfter = (await $.clock.now()) + WAIT_RETRY_MS;
+  askIn($, 0, true);
 }
 
 /**
@@ -4131,11 +4247,12 @@ export function readListenLine(line: string): ListenLine | null {
 }
 
 /**
- * One line the helper printed, acted on while it is this module's helper,
- * the window mirroring nothing (a mirrored chat's held request hears for
- * it). A frame is taken as a held request's answer is (`actOn`) while the
- * window is idle, and the rest wait for the turn's end, whose Status reads
- * them. Back after
+ * One line the helper printed, acted on while it is this module's helper.
+ * What the mirrored chat's page asks is heard at once, in a turn too
+ * (`heardPage`): a `{stop}` heard in a turn is answered by that post, which
+ * devcorner refuses. Any other frame is taken as a held request's answer is
+ * (`actOn`) while the window is idle, and the rest wait for the turn's end,
+ * whose Status reads them. Back after
  * a gap (a deploy closes every socket), what came meanwhile that no frame
  * tells as a socket opens (a notice, a reload ask) is read in one light
  * Status, which wakes for mail as an ask does. Answers why, when the line
@@ -4152,19 +4269,27 @@ async function heardListen(
   try {
     if (said.kind === "down") {
       from.lost = true;
+      from.open?.close();
       launchListener($, false);
+      if (mirror !== null) await mirrorReached($, false);
       return null;
     }
     if (await superseded($)) return null;
     const idle = (await read($, turn)) === null;
     if (said.kind === "connected") {
+      socketsOpen(from);
       launchListener($, true);
+      if (mirror !== null) await mirrorReached($, true);
       if (from.lost && idle) void ask($, undefined, true);
       from.lost = false;
       return null;
     }
-    if (mirror !== null) return null;
-    if (idle) await actOn($, said.held);
+    const { held } = said;
+    if (held.kind === "chat" || (held.kind === "stop" && !idle)) {
+      trace.askedAt ??= await $.clock.now();
+      noteTrail($, "socket", heldSaid(held));
+      await heardPage($);
+    } else if (idle) await actOn($, held);
   } catch {
     /* stay silent */
   }
@@ -4348,14 +4473,26 @@ async function startAsking($: Engine, given?: Read): Promise<void> {
 
 async function ask($: Engine, given?: Read, light = false): Promise<void> {
   timer = undefined;
+  const life = sessionNo;
   try {
     // A running turn is handed its messages by the hooks; its end asks again.
     // (turn.start cancels the timer; this holds one already firing, or set by
-    // a reload mid-turn.)
-    if ((await read($, turn)) !== null) return;
+    // a reload mid-turn.) Its chat's page is heard in the turn all the same.
+    if ((await read($, turn)) !== null) {
+      if (mirror === null || (await superseded($))) return;
+      const now = await $.clock.now();
+      // A helper that ended in the turn is started again once it may be; until
+      // then the turn's beat hears for the page.
+      if (!(await listen($, now)) && now < listenAfter)
+        askIn($, listenAfter - now, true);
+      return;
+    }
     if (await superseded($)) return;
     // This ask goes by its own read, never by another that ran beside it.
     const got = given ?? (await refresh($, true, {}, light));
+    // Its session ended as it read (Claude Code stops a window's helper, whose
+    // end asks, just before its session): nothing hears for it any more.
+    if (life !== sessionNo) return;
     const s = got?.status ?? got?.light;
     if (!got || !s) {
       launchNotice(
@@ -4413,6 +4550,12 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
       holdAfter = 0;
       quick = 0;
       trace.askedAt ??= now;
+      // Its own sockets, open already, tell of it no more: it looks itself.
+      if (listener?.open !== undefined) {
+        noteTrail($, "poll", `words wait for ${s.waitingChat}: looks now`);
+        await heardPage($);
+        return;
+      }
       noteTrail($, "poll", `words wait for ${s.waitingChat}: holds now`);
       void hold($);
       return;
@@ -5243,18 +5386,29 @@ export interface AskQuestion {
   multi: boolean;
 }
 
-/** What this window waits on its person for: a tool by its name and label (never its input whole), the model's questions, or the main loop's plan waiting for approval (`ExitPlanMode`), by its words; and whether only the window can answer it (a subagent's permission in a window, since a background agent's dialog there waits on the hook, or any whose hook no longer waits for the page, `giveAskToWindow`). */
+/** Claude Code's own removal check behind a permission it refuses unanswered, or takes no answer from the page to (`removalCheck`): when it refuses the command, in ms, unless someone answers or presses a key in its dialog; null with no such limit, or where nothing says whether there is one (plan mode). */
+export interface RemovalCheck {
+  until: number | null;
+}
+
+/** What this window waits on its person for: a tool by its name and label (never its input whole), the model's questions, or the main loop's plan waiting for approval (`ExitPlanMode`), by its words; and whether only the window can answer it (a subagent's permission in a window, since a background agent's dialog there waits on the hook, one Claude Code takes no allow from a hook to, `ignoresAllow`, or any whose hook no longer waits for the page, `giveAskToWindow`). */
 export type Ask =
-  | { kind: "permission"; tool: string; label: string; windowOnly: boolean }
+  | {
+      kind: "permission";
+      tool: string;
+      label: string;
+      windowOnly: boolean;
+      check?: RemovalCheck;
+    }
   | { kind: "question"; questions: AskQuestion[]; windowOnly: boolean }
   | { kind: "plan"; plan: string; windowOnly: boolean };
 
-/** Where one of this window's asks stands, as devcorner's page is told (`data-ask`): `taken` once the page's answer reached its hook, before the call it settles ends. */
+/** Where one of this window's asks stands, as devcorner's page is told (`data-ask`): `taken` once the page's answer reached its hook, before the call it settles ends; `expired` with no answer, `refused` when Claude Code itself then refused the call. */
 export type AskState =
   | { id: string; state: "open"; ask: Ask }
   | { id: string; state: "taken" }
   | { id: string; state: "answered"; by: "page" | "window"; said: string }
-  | { id: string; state: "expired" };
+  | { id: string; state: "expired"; refused?: true };
 
 /** The person's answer from devcorner's page: a permission allowed or denied, a plan approved (`allow`) or sent back to planning, or each question's chosen labels. */
 export type PageAnswer = { allow: boolean } | { answers: string[][] };
@@ -5340,6 +5494,8 @@ interface Mirror {
   /** The next try of `unsent`, while one is due. */
   retry?: Timer;
   beat?: Timer;
+  /** Set once devcorner said the window's own sockets keep this chat online no more than no socket does: its held request does (`listen`). */
+  unheard?: true;
 }
 
 let mirror: Mirror | null = null;
@@ -7247,6 +7403,8 @@ async function mirrorPost(
     retry?: boolean;
     /** A look only to say the hold (`tellHolds`): none goes once a post before it said it. */
     holds?: boolean;
+    /** A post of the turn under way that the page asked for (`heardPage`): one that carries nothing and fails is asked again, as a look is. */
+    told?: boolean;
   },
 ): Promise<void> {
   const m = mirror;
@@ -7325,16 +7483,17 @@ async function mirrorPost(
       // A look that failed is asked again by itself: it is what fetches the
       // page's words a held request was told of, so a post that failed after
       // devcorner took it would otherwise leave them waiting until the
-      // window's next turn. Only a look a hold was told to make (a `{chat}`
-      // frame, `tellHolds`) or such a look's own retry: a beat or a batch
+      // window's next turn. Only a post the page asked for (`heardPage`), a
+      // look (`tellHolds`'s too) or such a post's own retry: a beat or a batch
       // that carries nothing is not sent again, as before, and never starts
       // the count over. Bounded like a post of a turn already over
       // (`MIRROR_TRIES`).
-      if (what.look && !what.retry) m.lookTries = 0;
+      const asked = what.look === true || what.told === true;
+      if (asked && !what.retry) m.lookTries = 0;
       if (await sendMirror($, m, payload)) m.lookTries = 0;
       else if (
         mirror === m &&
-        (what.look === true || what.retry === true) &&
+        (asked || what.retry === true) &&
         m.lookTries < MIRROR_TRIES
       ) {
         m.lookTries += 1;
@@ -7349,8 +7508,10 @@ async function mirrorPost(
           m.retry = undefined;
           if (mirror === m) void mirrorPost($, { retry: true });
         });
-      } else if (mirror === m && (what.look === true || what.retry === true))
+      } else if (mirror === m && (asked || what.retry === true)) {
         noteTrail($, "look", "given up: left to the next hold");
+        await leaveSockets($);
+      }
       return;
     }
     // Parts past one post's most go in the posts after it.
@@ -7396,6 +7557,9 @@ async function sendUnsent(
       m.begin !== null ||
       m.parts.length > 0 ||
       m.join.length > 0;
+    // A look the page asked for waited behind the post given up
+    // (`mirrorPost`), and nothing sends it now.
+    if (!waits && mirror === m) await leaveSockets($);
     if (waits && mirror === m && m.retry === undefined)
       noteTrail(
         $,
@@ -7833,6 +7997,19 @@ function mirrorChunk($: Engine, m: Mirror, chunk: TurnStepChunk): void {
 }
 
 /**
+ * Whether tool call `id`, about to run, running or done, is one the mirrored
+ * main loop's last step made. Claude Code runs a call once its block is
+ * whole, which may be well before its response ends, and only the response's
+ * next block or its end says the block is (`stepParts`): a call that runs has
+ * its arguments whole, so the page is told of it here.
+ */
+function isMainCall($: Engine, id: string): boolean {
+  if (mirror !== null && mirror.tool?.id === id)
+    mirrorChunk($, mirror, { kind: "stop", stopReason: null, usage: null });
+  return mainCalls.has(id);
+}
+
+/**
  * Begins a part of the window's turn under way in its window chat: devcorner
  * keeps it under `key` as a turn of its own, beginning with `begin`, and
  * what the turn gathers from here (its posts' numbers, tool lines, steps and
@@ -8194,6 +8371,24 @@ function endSession($: Engine): void {
 // (`giveAskToWindow`), never left with buttons nothing listens to.
 // Only a tool's name and its label go, never its input whole nor anything it
 // read or wrote.
+// Claude Code's own removal check (a command it cannot rule a dangerous
+// removal out of) takes a hook's answer by the permission mode. In auto mode
+// it ignores a hook's allow, draws its dialog only once the hook returned and
+// refuses the command two minutes after that; so the ask is the window's
+// alone, with that time, and the hook returns at once. In bypass mode the
+// hook's allow counts and the dialog, beside it, has the same two minutes; in
+// manual mode, and under an ask rule, the allow counts with no limit.
+// Plan mode takes a hook's allow only to a call Claude Code holds read-only
+// (a web fetch), and to the plan itself, so there every other permission is
+// the window's alone (`ignoresAllow`). Its removal check has the two minutes
+// only where auto mode reviews the plan's commands and bypass mode is not
+// available, which nothing tells a plugin, so no time is said there. Tried on
+// 2.1.357 but for a session with bypass mode, which is as its docs say.
+// Which asks these are is what Claude Code says of the call as it decides it
+// (`tool.check`), never read from the command. An allow Claude Code took no
+// notice of for another reason leaves the call waiting on its dialog, so one
+// no run follows in `ALLOW_RUNS_MS` turns the ask into the window's too
+// (`allowIgnored`).
 
 /** How long a wait for the page's answer pauses after a hold that failed or answered at once, before it holds again; each pause after in a row is half as long again, up to `ASK_LOOK_MAX_MS`. */
 export const ASK_LOOK_MS = 1_500;
@@ -8218,6 +8413,16 @@ const PLAN_KEPT = "Kept planning";
 /** What the model reads as its plan's approval is refused from the page: plan mode stays on, and the person's word comes next. */
 export const KEEP_PLANNING =
   "Your person chose Keep planning on devcorner's page: they do not approve this plan yet, so plan mode stays on and nothing of it starts. Say briefly that the plan stands as it is, ask what to change, and end your turn: anything they wrote on the page reaches you as their next message. Present the revised plan with ExitPlanMode once it is ready.";
+/** How long Claude Code's dialog for its removal check waits in auto and bypass mode before it refuses the command. */
+export const REMOVAL_LIMIT_MS = 2 * 60_000;
+/** What Claude Code's reason for an ask says when its removal check made it, in each of the check's own sentences: before any quote, colon or slash, since what a reason quotes of the command, or a path it names, comes after one. */
+const REMOVAL_REASON =
+  /^(?:[^:'"`/\\]|(?<=\w)'(?=\w))*?\b(?:dangerous (?:rm|rmdir|removals?)|catastrophic removals?|may remove files)\b/i;
+/** How the result of a call begins that Claude Code's own check refused, with no answer of the person's. */
+const REFUSED_BY_CHECK =
+  /^Permission for this \w+ was denied by a built-in Claude Code safety check/;
+/** How long after the page's allow its call may take to begin to run before Claude Code is asked whether its dialog still waits (`allowIgnored`): an allow it takes runs the call within a moment, as a rule. */
+export const ALLOW_RUNS_MS = 10_000;
 /** The tools whose permission the page is never asked for: AskUserQuestion is an ask of its own (`askQuestions`). */
 const WINDOW_ONLY_TOOLS: ReadonlySet<string> = new Set(["AskUserQuestion"]);
 
@@ -8250,15 +8455,21 @@ const pageAllowed = new Map<string, boolean>();
  * The tool calls of the mirrored turn under way, in the order they began,
  * each by its tool, its agent (null for the main loop) and its `tool.call`
  * input: a permission ask is told by the oldest still without one that
- * matches all three, as Claude Code's PermissionRequest names no call.
+ * matches all three, as Claude Code's PermissionRequest names no call. And
+ * what Claude Code said as it decided the call (`tool.check`): whether it is
+ * read-only, and whether its own removal check asks about it
+ * (`REMOVAL_REASON`).
  */
-const callsUnderWay: {
+interface CallUnderWay {
   id: string;
   tool: string;
   agent: string | null;
   input: object;
   asked: boolean;
-}[] = [];
+  readOnly: boolean;
+  removal: boolean;
+}
+const callsUnderWay: CallUnderWay[] = [];
 /** The keys of a `tool.call` input that are not the tool's own arguments. */
 const CALL_KEYS: ReadonlySet<string> = new Set([
   "tool",
@@ -8407,13 +8618,18 @@ function holdForPage($: Engine, id: string): Promise<void> {
  * every hold until a post is heard. A message that would wake an idle window
  * answers every hold at once, ahead of the page's answer, until a hold says
  * it is past it: these say so, and only these, so the message still wakes
- * the window once its turn is over.
+ * the window once its turn is over. While the window's own sockets are open
+ * they hear for it (`heardPage`), so no request is held until they are lost.
  */
 async function holdWhile($: Engine, waiting: () => boolean): Promise<void> {
   let quickly = 0;
   let pause = ASK_LOOK_MS;
   let past = await read($, cursors);
   while (waiting()) {
+    if (listener?.open !== undefined) {
+      await listener.open.deaf;
+      continue;
+    }
     const began = await $.clock.now();
     const held = await waitOnce($, past);
     if (!waiting()) return;
@@ -8447,27 +8663,33 @@ async function holdWhile($: Engine, waiting: () => boolean): Promise<void> {
  * `$` calls runs, a `$.clock` wait excepted (`HookBudget`), so what the wait
  * itself does, its pauses between failed holds above all, spends none of the
  * hook's own time, however long the person takes. Where no `sleep` runs
- * (Windows), the hook pays its pauses, and is ended once they come to its
+ * (Windows), the node of the window's helper sleeps in its place, and with
+ * none found the hook pays its pauses, and is ended once they come to its
  * budget.
  */
 async function coverWait<T>($: Engine, answer: Promise<T>): Promise<T> {
   let over = false;
   let child: ReturnType<Engine["process"]["spawn"]> | null = null;
-  void (async () => {
+  const sleeps = async (argv: string[]) => {
     try {
       while (!over) {
         const began = await $.clock.now();
         if (over) return;
-        child = $.process.spawn({ argv: ["sleep", String(COVER_S)] });
+        child = $.process.spawn({ argv });
         for await (const _ of child) if (over) return;
         // One that ends at once sleeps nowhere: never started in a loop.
         if ((await $.clock.now()) - began < QUICK_MS) return;
       }
     } catch (error) {
-      $.ui.log(`a hook's wait goes uncovered: ${errorText(error)}`, {
+      $.ui.log(`${argv[0]} does not cover a hook's wait: ${errorText(error)}`, {
         to: "debug",
       });
     }
+  };
+  void (async () => {
+    await sleeps(["sleep", String(COVER_S)]);
+    if (typeof listenNode === "string")
+      await sleeps([listenNode, "-e", `setTimeout(() => {}, ${COVER_S}e3)`]);
   })();
   try {
     return await answer;
@@ -8492,6 +8714,72 @@ function giveAskToWindow($: Engine, id: string): void {
   pending.ask = { ...pending.ask, windowOnly: true };
   sayAsk($, { id, state: "open", ask: pending.ask });
   pending.done(null);
+}
+
+/**
+ * The page's allow of ask `id` began no run yet. While Claude Code waits on a
+ * permission, it did not take the allow and its dialog still stands: the ask
+ * is the window's alone, so the page stops saying it was allowed. While it
+ * waits on none the allow counted, and its call is only slow to begin. Which
+ * call it waits on it does not say, so while something else waits too this
+ * looks again later.
+ */
+async function allowIgnored($: Engine, id: string): Promise<void> {
+  if (!asks.has(id) || !pageAllowed.has(id)) return;
+  const { state } = await $.session.info();
+  const another = [...asks].some(([other, one]) => other !== id && !one.taken);
+  if (
+    state !== undefined &&
+    (state.waitingFor !== "permission prompt" || another)
+  ) {
+    $.clock.after(ALLOW_RUNS_MS, () => allowIgnored($, id));
+    return;
+  }
+  const pending = asks.get(id);
+  if (pending === undefined || !pageAllowed.delete(id)) return;
+  pending.taken = false;
+  giveAskToWindow($, id);
+  // A subagent's, when the turn it was asked in ended meanwhile: a turn of its
+  // own says it.
+  await beginAskTurn($);
+}
+
+/**
+ * Whether Claude Code takes no allow from a hook to the permission of `call`
+ * in permission mode `mode`: in plan mode to any call it does not hold
+ * read-only, one not found included, and in auto mode to its removal check.
+ */
+const ignoresAllow = (
+  call: CallUnderWay | undefined,
+  mode: string | undefined,
+): boolean =>
+  mode === "plan"
+    ? call?.readOnly !== true
+    : mode === "auto" && call?.removal === true;
+
+/**
+ * What the page is told of Claude Code's removal check behind the permission
+ * asked for `call`, in permission mode `mode`, by a subagent or not; none for
+ * any other ask, and where the page's answer counts with no time limit. In
+ * plan mode it is told no time, since nothing says whether there is one. A
+ * subagent's in bypass mode is told no limit: one in the background has none,
+ * and nothing says which it is.
+ */
+async function removalCheck(
+  $: Engine,
+  call: CallUnderWay | undefined,
+  mode: string | undefined,
+  subagent: boolean,
+): Promise<RemovalCheck | undefined> {
+  if (call?.removal !== true) return undefined;
+  if (mode === "plan") return { until: null };
+  if (mode !== "auto" && (mode !== "bypassPermissions" || subagent))
+    return undefined;
+  // Claude Code's own switch, which turns the limit off.
+  const limited =
+    (await $.env.get("CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT")) !== "1";
+  if (!limited && mode !== "auto") return undefined;
+  return { until: limited ? (await $.clock.now()) + REMOVAL_LIMIT_MS : null };
 }
 
 /** The subagents' permission asks held for the page while nobody sees this window, each by its id with its tool; the row above the prompt names the first. */
@@ -8608,11 +8896,11 @@ function windowSeen($: Engine): void {
   for (const id of [...unseenAsks.keys()]) giveAskToWindow($, id);
 }
 
-/** Closes an ask still open, saying how to the page: answered (where, and in a few words), or with no answer. */
+/** Closes an ask still open, saying how to the page: answered (where, and in a few words), with no answer, or with none and the call refused by Claude Code itself. */
 function closeAsk(
   $: Engine,
   id: string,
-  how: { by: "page" | "window"; said: string } | "expired",
+  how: { by: "page" | "window"; said: string } | "expired" | "refused",
   post = true,
 ): void {
   const pending = asks.get(id);
@@ -8627,7 +8915,9 @@ function closeAsk(
     const closed =
       how === "expired"
         ? "closed with no answer"
-        : `${how.said || "answered"} ${how.by === "page" ? "from the page" : "in the window"}`;
+        : how === "refused"
+          ? "refused by Claude Code, as no answer reached it in time"
+          : `${how.said || "answered"} ${how.by === "page" ? "from the page" : "in the window"}`;
     askTurn!.said.push(`- ${askWhat(pending.ask)}: ${closed}`);
   }
   const last = asking && asks.size === 0 && !askTurn!.command;
@@ -8635,7 +8925,9 @@ function closeAsk(
     $,
     how === "expired"
       ? { id, state: "expired" }
-      : { id, state: "answered", ...how },
+      : how === "refused"
+        ? { id, state: "expired", refused: true }
+        : { id, state: "answered", ...how },
     post && !last,
   );
   if (last) endAskTurn($);
@@ -8678,7 +8970,7 @@ function callRuns(
   endHold($, id);
   // Its input names no agent on `classic.PreToolUse`; here it does, and the
   // main loop's calls are those its mirrored stream made (`mainCalls`).
-  if (e.agentId !== undefined || !mainCalls.has(id)) return;
+  if (e.agentId !== undefined || !isMainCall($, id)) return;
   const hold = holdOf(e.tool, callArguments(e));
   if (hold?.kind === "command") beginHold($, id, hold);
 }
@@ -9345,8 +9637,7 @@ function keepOutput(
 ): void {
   const m = mirror;
   const id = typeof e.tool_use_id === "string" ? e.tool_use_id : "";
-  if (m === null || e.agent_id !== undefined || id === "" || !mainCalls.has(id))
-    return;
+  if (m === null || e.agent_id !== undefined || !isMainCall($, id)) return;
   const name = typeof e.tool_name === "string" ? e.tool_name : "";
   // A failure with no words of why still says it failed.
   const output = failed
@@ -11758,8 +12049,8 @@ async function mirrorOpened(
   const began = mirror === null;
   // Nothing of a chat the window mirrored before goes into this one.
   leaveMirror();
-  // Its held request hears for the window now, with the chat's state: the
-  // helper's socket would take its wakes past it (`listen`), and a hold
+  // What hears for the window from here on names the chat, which is what
+  // keeps it online: a socket says so only as it opens, and a hold
   // already out names no chat, so devcorner tells it nothing of the chat's
   // words until it runs out. So the asking starts again below, once the chat
   // is mirrored, whatever had the window before: a running helper (stopped
@@ -11768,7 +12059,7 @@ async function mirrorOpened(
   // timer after a hold that failed or answered at once. Left to any of them,
   // the chat's first words wait up to a minute, or until the window's next
   // turn. Only a helper stopped before its child started is left alone: its
-  // caller holds, with the chat, as `listen` answers false.
+  // caller goes on to hold, as `listen` answers false, which starts the next.
   const starting = listener !== null && listener.running !== true;
   stopListening();
   mirror = {
@@ -13669,7 +13960,7 @@ export const register: Register = (on) => {
     // mirrored stream made (`mainCalls`).
     if (
       e.tool_use_id !== undefined &&
-      mainCalls.has(e.tool_use_id) &&
+      isMainCall($, e.tool_use_id) &&
       ran.deny === undefined
     ) {
       const args = callArguments(e);
@@ -13701,7 +13992,7 @@ export const register: Register = (on) => {
         e.agentId === undefined &&
         e.run_in_background !== true &&
         mirror.turn !== null &&
-        mainCalls.has(id);
+        isMainCall($, id);
       // A folder that cannot be found shows nothing while the command runs,
       // and the command runs as it would with no chat.
       const folder = follows ? await tasksFolderOf($).catch(() => null) : null;
@@ -14068,6 +14359,14 @@ export const register: Register = (on) => {
       /* stay silent */
     }
     void keepFresh($);
+    // A mirrored chat's page is heard in the turn too: a window whose
+    // sockets were not started yet starts them (`ask`).
+    if (
+      mirror !== null &&
+      listener === null &&
+      (await draws($).catch(() => false))
+    )
+      askIn($, 0, true);
     // This window's conversation, kept for an opening; and its window chat's
     // turn, begun there at once with its words. A wake's prompt is the
     // plugin's, never the person's words, so an opening's history leaves it
@@ -14424,6 +14723,8 @@ export const register: Register = (on) => {
       agent: e.agentId ?? null,
       input: e,
       asked: false,
+      readOnly: false,
+      removal: false,
     };
     callsUnderWay.push(call);
     try {
@@ -14435,13 +14736,19 @@ export const register: Register = (on) => {
       pageAllowed.delete(call.id);
       // A plan's call ends approved or not: whoever answered, it says which.
       const ask = asks.get(call.id)?.ask;
-      closeAsk($, call.id, {
-        by: page === allowed ? "page" : "window",
-        said:
-          ask?.kind === "plan" || allowed || page === false
-            ? allowWords(ask, allowed)
-            : "",
-      });
+      closeAsk(
+        $,
+        call.id,
+        !allowed && page !== false && REFUSED_BY_CHECK.test(ran.text ?? "")
+          ? "refused"
+          : {
+              by: page === allowed ? "page" : "window",
+              said:
+                ask?.kind === "plan" || allowed || page === false
+                  ? allowWords(ask, allowed)
+                  : "",
+            },
+      );
       return ran;
     } finally {
       const at = callsUnderWay.indexOf(call);
@@ -14450,6 +14757,23 @@ export const register: Register = (on) => {
       closeAsk($, call.id, "expired");
     }
   });
+
+  // What Claude Code itself decides of a call before its permission is asked,
+  // heard and handed up as it came: whether it holds the call read-only, and
+  // its removal check, which says so in the ask's reason (`removalCheck`). An
+  // ask a rule of the person's makes (`rule`) is none of that check's.
+  on("tool.check", async ($, e, next) => {
+    const said = await next(e);
+    const call = callsUnderWay.find((one) => one.id === e.tool_use_id);
+    if (call !== undefined) {
+      call.readOnly = e.isReadOnly === true;
+      call.removal =
+        said.decision === "ask" &&
+        said.rule === undefined &&
+        REMOVAL_REASON.test(said.reason ?? "");
+    }
+    return said;
+  }).catch(($, e, next) => next(e));
 
   // The dialog of a tool's permission, while the window mirrors a chat:
   // shown on the page as well, by the tool's name and label, after any
@@ -14470,7 +14794,10 @@ export const register: Register = (on) => {
   // names no mode, so Claude Code goes back to the mode from before the plan,
   // and Keep planning its deny, whose words tell the model the plan stands
   // and to ask what to change (`KEEP_PLANNING`). A subagent's plan, or one
-  // the page cannot show, stays the window's.
+  // the page cannot show, stays the window's. So does a permission Claude Code
+  // takes no allow from a hook to (`ignoresAllow`): its removal check in auto
+  // mode, whose dialog it draws once this returns, and in plan mode any call
+  // but a read-only one.
   on("classic.PermissionRequest", async ($, e, next) => {
     if (mirror === null || WINDOW_ONLY_TOOLS.has(e.tool_name)) return next(e);
     const plan =
@@ -14497,9 +14824,20 @@ export const register: Register = (on) => {
       (alike.length === 1 ? alike[0] : undefined);
     if (call !== undefined) call.asked = true;
     const id = call?.id ?? `ask-${++askCount}`;
+    // Where its call is not told from others like it, one of them the check
+    // asks about is taken for it.
+    const judged = call ?? alike.find((one) => one.removal);
+    const check = await removalCheck(
+      $,
+      judged,
+      e.permission_mode,
+      agent !== null,
+    );
+    const untaken =
+      plan === undefined && ignoresAllow(judged, e.permission_mode);
     const inWindow = agent !== null && background !== true;
-    const unseen = inWindow && (await windowUnseen($));
-    const windowOnly = inWindow && !unseen;
+    const unseen = !untaken && inWindow && (await windowUnseen($));
+    const windowOnly = untaken || (inWindow && !unseen);
     const ask: Ask =
       plan === undefined
         ? {
@@ -14507,6 +14845,7 @@ export const register: Register = (on) => {
             tool: e.tool_name,
             label: toolLabel(JSON.stringify(e.tool_input ?? null)),
             windowOnly,
+            ...(check === undefined ? {} : { check }),
           }
         : { kind: "plan", plan, windowOnly: false };
     const page = openAsk($, id, ask, agent);
@@ -14538,7 +14877,10 @@ export const register: Register = (on) => {
     // unless no call was found.
     if (call === undefined)
       closeAsk($, id, { by: "page", said: allowWords(ask, answer.allow) });
-    else pageAllowed.set(id, answer.allow);
+    else {
+      pageAllowed.set(id, answer.allow);
+      if (answer.allow) $.clock.after(ALLOW_RUNS_MS, () => allowIgnored($, id));
+    }
     return {
       ...settled,
       decision: answer.allow
@@ -15031,7 +15373,7 @@ export const register: Register = (on) => {
 
     // A repo devcorner does not know: /dc setup sets it up, and /dc hide
     // stops this, remembered for the repo.
-    if (!s.known) {
+    if (!s.known && s.repo !== null) {
       if ((await read($, dismissed)).includes(s.repo)) return next(e);
       return (
         <Box>

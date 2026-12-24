@@ -354,10 +354,18 @@ export function dcText(s: Status, time?: number): string {
   const more = s.expanded ?? null;
   const flight = inFlightIn(s);
   const lines = [
-    `repo: ${s.repo}${s.known ? "" : " (new to devcorner)"}`,
+    s.repo === null
+      ? s.unread === undefined
+        ? "repo: none, since this folder has no git remote devcorner can name"
+        : `repo: not known, since git cannot read this folder's: ${s.unread}`
+      : `repo: ${s.repo}${s.known ? "" : " (new to devcorner)"}`,
     [
       whoHead(s),
-      oneLine(s.workspace?.name ?? "personal"),
+      ...(s.workspace
+        ? [oneLine(s.workspace.name)]
+        : s.repo === null
+          ? []
+          : ["personal"]),
       ...(s.project ? [oneLine(s.project.name)] : []),
     ].join(" · "),
     [

@@ -40,15 +40,16 @@ type ChatWhere = {
 };
 
 /**
- * The window's picture of devcorner's Status: the repo, the conversation and
- * its folder, the branch when it moved, the session its start returned
- * (`claim`) and whether a call named it rather than the start, this plugin's
- * version until devcorner says it back and the reload ask its load answers,
- * the parts of the picture asked for, the window chat it mirrors waiting on
- * it, a light read, and why the window holds no socket of its own.
+ * The window's picture of devcorner's Status: the repo, left out in a folder
+ * of no repo (null), the conversation and its folder, the branch when it
+ * moved, the session its start returned (`claim`) and whether a call named it
+ * rather than the start, this plugin's version until devcorner says it back
+ * and the reload ask its load answers, the parts of the picture asked for,
+ * the window chat it mirrors waiting on it, a light read, and why the window
+ * holds no socket of its own.
  */
 export function statusEvent(e: {
-  repo: string;
+  repo: string | null;
   sessionId: string;
   cwd: string;
   branch: string | null;
@@ -78,7 +79,7 @@ export function statusEvent(e: {
 }) {
   return {
     hook_event_name: "Status",
-    repo: e.repo,
+    ...(e.repo !== null ? { repo: e.repo } : {}),
     session_id: e.sessionId,
     cwd: e.cwd,
     ...(e.branch !== null ? { branch: e.branch } : {}),

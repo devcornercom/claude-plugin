@@ -100,6 +100,8 @@ import {
   CARRIED_ON_LINE,
   LAPTOP_CHAT_INSTRUCTION,
   ASK_LOOK_MAX_MS,
+  ALLOW_RUNS_MS,
+  REMOVAL_LIMIT_MS,
   ASK_LOOK_MS,
   COMMAND_DIALOG_MS,
   SWITCH_NO,
@@ -234,9 +236,113 @@ describe("a remote that is a folder (dc-t565)", () => {
       seen.origins = { "": "/srv/mirror/shop.git", ...origins };
       await $.session.start(START);
       await clock.settle();
-      expect(seen.statusBodies).toEqual([]);
+      expect(seen.statusBodies.length).toBeGreaterThan(0);
+      for (const said of seen.statusBodies)
+        expect(said).not.toHaveProperty("repo");
     });
   }
+});
+
+for (const remote of [
+  "git@gitserver:group/sub/shop.git",
+  "git@git:notes.git",
+  "ssh://gitserver:29418/group/sub/shop.git",
+  "work:notes.git",
+  "libs/core/shop.git",
+])
+  test(`a Status says the remote as git prints it, whatever its shape: ${remote}`, async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.origins = { "": remote };
+    await $.session.start(START);
+    await clock.settle();
+    expect(seen.statusBodies.at(-1)).toMatchObject({ repo: remote });
+  });
+
+describe("a window in a folder of no repo", () => {
+  /** What devcorner answers a Status that names no repo. */
+  const NO_REPO: Status = {
+    ...base,
+    repo: null,
+    known: true,
+    conversation: {
+      id: "me-h3",
+      wakeMessages: 0,
+      wakeMessageId: null,
+      wakes: [],
+      pending: 0,
+      overBudget: { count: 0, newest: null },
+    },
+  };
+
+  for (const [which, chat] of [
+    ["mirrors a chat", "me-k3"],
+    ["mirrors none", null],
+  ] as const) {
+    test(`that ${which} asks Status with none and listens as it opens, saying no branch`, async ($, on) => {
+      const { clock, seen } = world(on, {
+        node: "v24.7.0",
+        hold: true,
+        ...(chat && { store: { "laptopChat:conversation-1": chat } }),
+      });
+      seen.origins = { "": null };
+      seen.answer = NO_REPO;
+      seen.listenLines = [{ connected: 1 }];
+      if (chat)
+        seen.chatAnswers.push({
+          status: 200,
+          body: { ok: true, chat: { thread: chat }, started: false, url: "x" },
+        });
+      await $.session.start(START);
+      await flush(clock);
+      expect(seen.statusBodies[0]).not.toHaveProperty("repo");
+      expect(seen.statusBodies[0]).not.toHaveProperty("branch");
+      expect(seen.listens.length).toBeGreaterThan(0);
+      expect("mirror" in JSON.parse(seen.listens.at(-1)!.input!)).toBe(
+        chat !== null,
+      );
+    });
+  }
+
+  test("one whose repo git cannot read asks and listens too, and /dc says what git said, never that it has none, until git reads it", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.files.set("/work/shop/.git", "");
+    seen.gitRefuses =
+      "fatal: detected dubious ownership in repository at '/work/shop'\nTo add an exception";
+    seen.answer = NO_REPO;
+    await $.session.start(START);
+    await clock.settle();
+    expect(seen.statusBodies[0]).not.toHaveProperty("repo");
+    expect(seen.waitBodies.length).toBeGreaterThan(0);
+    const said = async (args = "") =>
+      (await $.command.run({ command: "dc", args })).text;
+    expect(await said()).toContain(
+      "repo: not known, since git cannot read this folder's: fatal: detected dubious ownership in repository at '/work/shop'",
+    );
+    expect(await said("hide")).toBe(
+      "git cannot read this folder's repo: there is nothing to hide.",
+    );
+    seen.gitRefuses = null;
+    seen.answer = base;
+    expect(await said()).toContain("repo: a/b");
+    expect(seen.statusBodies.at(-1)).toMatchObject({
+      repo: "git@github.com:acme/shop.git",
+    });
+  });
+
+  test("its row offers no setup of a repo, /dc says it has none, and /dc hide hides nothing", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.origins = { "": null };
+    seen.answer = NO_REPO;
+    await $.session.start(START);
+    await clock.settle();
+    expect(await drawn($)).toMatchObject({ line: "devcorner" });
+    expect((await $.command.run({ command: "dc", args: "" })).text).toContain(
+      "repo: none, since this folder has no git remote",
+    );
+    expect(await $.command.run({ command: "dc", args: "hide" })).toEqual({
+      text: "This folder is in no repo: there is nothing to hide.",
+    });
+  });
 });
 
 /** The row above the prompt as it reads, links or not: whole, or laid out in `columns` cells (dc-t533). */
@@ -595,6 +701,8 @@ function world(
      * A folder not named prints the GitHub remote.
      */
     origins: {} as Record<string, string | null>,
+    /** What git refuses to read the conversation's folder with, as a repo another user owns; null while it reads it. */
+    gitRefuses: null as string | null,
     /** What `git rev-parse --show-toplevel` prints, by the folder it runs in; a folder not named prints the default answer. */
     roots: {} as Record<string, string>,
     /** Whether devcorner says back the branch a Status said, as it does once it took it. */
@@ -647,6 +755,10 @@ function world(
     onListen: null as (() => void) | null,
     /** Awaited after a helper's lines, so it runs on, its sockets open, until this settles; none ends it at once. */
     listenRuns: null as Promise<void> | null,
+    /** Set, a helper runs on after its lines with its sockets open, and prints each line this is given, one that ends it the last. */
+    listenSays: null as ((line: unknown) => void) | null,
+    /** Whether a `sleep` runs here, as it does not on Windows. */
+    sleeps: true,
     /** What the engine says of the terminal's focus (`focus`), which a test may change. */
     focus: "unknown" as "focused" | "blurred" | "unknown",
     /** What `screen -ls` or tmux's `display-message` prints of the session the window runs in, as the multiplexer named by STY or TMUX runs it; "fail" throws. */
@@ -665,6 +777,8 @@ function world(
     transcriptPath: null as string | null,
     /** The session's scratchpad folder `$.session.info()` names; none for none. */
     scratchpadDir: undefined as string | undefined,
+    /** What `$.session.info()` says the session is doing. */
+    state: { status: "busy" } as { status: string; waitingFor?: string },
     /** The token each Status read carried. */
     statusTokens: [] as string[],
     /** A tool the model calls answers with an error. */
@@ -1040,7 +1154,9 @@ function world(
   // one that lost its sockets for good does, unless `listenRuns` keeps it
   // running with its sockets open until the test settles it.
   on("process.spawn", async function* (_$, e, next) {
-    if (e.argv[0] === "sleep") {
+    if (e.argv[0] === "sleep" && !seen.sleeps)
+      throw new Error("no such file: sleep");
+    if (e.argv[0] === "sleep" || e.argv[1] === "-e") {
       const cover = { runs: true };
       seen.covers.push(cover);
       await new Promise<void>((resolve) =>
@@ -1102,6 +1218,25 @@ function world(
     seen.onListen?.();
     for (const line of seen.listenLines)
       yield { stream: "stdout" as const, text: `${JSON.stringify(line)}\n` };
+    if (seen.listenSays !== null) {
+      const said: unknown[] = [];
+      let wake = () => {};
+      seen.listenSays = (line) => {
+        said.push(line);
+        wake();
+      };
+      // Stopped, or the test over: it ends with nothing more printed.
+      next.signal.addEventListener("abort", () => wake());
+      while (!next.signal.aborted) {
+        const line = said.shift();
+        if (line === undefined) {
+          await new Promise<void>((resolve) => (wake = resolve));
+          continue;
+        }
+        yield { stream: "stdout" as const, text: `${JSON.stringify(line)}\n` };
+        if ((line as { end?: string }).end !== undefined) break;
+      }
+    }
     if (seen.listenRuns !== null) await seen.listenRuns;
     return { value: { code: 0, signal: null } } as never;
   });
@@ -1213,6 +1348,20 @@ function world(
           exitCode: 0,
           stdout: `${seen.roots[e.init.cwd]}\n`,
           stderr: "",
+          isStdoutTruncated: false,
+          isStderrTruncated: false,
+        },
+      };
+    if (
+      e.argv[0] === "git" &&
+      seen.gitRefuses !== null &&
+      (e.argv.at(-1) === "origin" || e.argv.at(-1) === "--git-dir")
+    )
+      return {
+        value: {
+          exitCode: 128,
+          stdout: "",
+          stderr: seen.gitRefuses,
           isStdoutTruncated: false,
           isStderrTruncated: false,
         },
@@ -1350,6 +1499,7 @@ function world(
     value: {
       transcriptPath: seen.transcriptPath,
       scratchpadDir: seen.scratchpadDir,
+      state: seen.state,
     } as never,
   }));
   on("turn.start", async (_$, e) => ({ turnId: e.turnId }));
@@ -7274,6 +7424,7 @@ describe("a window chat's mirror", () => {
     options: {
       hold?: boolean;
       home?: string;
+      node?: string;
       tools?: boolean;
       background?: boolean;
       terminal?: Record<string, string>;
@@ -13280,7 +13431,7 @@ describe("a window chat's mirror", () => {
     expect(seen.chats).toEqual([]);
   });
 
-  test("a rejoin taken while the window's helper runs stops it and holds with the chat at once, past a hold put off before the helper ran", async ($, on) => {
+  test("a rejoin taken while the window's helper runs starts it again with the chat at once, past a hold put off before the helper ran", async ($, on) => {
     const { clock, seen } = world(on, {
       node: "v24.7.0",
       hold: true,
@@ -13316,23 +13467,23 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(seen.listens).toHaveLength(2);
     expect(seen.waitBodies).toHaveLength(holds);
-    // The rejoin is taken: the window holds with the chat, its helper
-    // stopped and none started again.
+    // The rejoin is taken: the helper is started again, its sockets saying
+    // the chat, and nothing is held.
     seen.heldChats.shift()!(OPENED);
     await flush(clock);
     expect(seen.chats[0]).toMatchObject({
       hook_event_name: "ChatOpen",
       rejoin: true,
     });
-    expect(seen.waitBodies).toHaveLength(holds + 1);
-    expect(seen.waitBodies.at(-1)).toMatchObject({
-      mirror: { generation: seen.chats[0]!.generation, turn: null },
+    expect(seen.listens).toHaveLength(3);
+    expect(JSON.parse(seen.listens[2]!.input!)).toMatchObject({
+      mirror: { generation: seen.chats[0]!.generation },
     });
-    expect(seen.listens).toHaveLength(2);
+    expect(seen.waitBodies).toHaveLength(holds);
     ended();
   });
 
-  test("a rejoin taken while the window's helper is still starting holds once, the asking the stop left to it", async ($, on) => {
+  test("a rejoin taken while the window's helper is still starting starts one that says the chat, the asking the stop left to it", async ($, on) => {
     // The node's version read is what the helper waits on: until it answers
     // the helper is its own, with no child started.
     let release!: () => void;
@@ -13348,20 +13499,177 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(seen.listens).toHaveLength(0);
     // The rejoin is taken while that helper has no child: stopping it leaves
-    // its own asking to hold, so none is asked for beside it.
+    // its own asking to start the next, so none is asked for beside it.
     seen.heldChats.shift()!(OPENED);
     await flush(clock);
     expect(seen.chats[0]).toMatchObject({
       hook_event_name: "ChatOpen",
       rejoin: true,
     });
+    seen.listenLines = [{ connected: 1 }];
+    seen.listenSays = () => {};
     release();
     await flush(clock);
-    expect(seen.listens).toHaveLength(0);
+    expect(seen.waitBodies).toHaveLength(0);
+    expect(seen.listens).toHaveLength(1);
+    expect(JSON.parse(seen.listens[0]!.input!)).toMatchObject({
+      mirror: { generation: seen.chats[0]!.generation },
+    });
+  });
+
+  /** A window back in its chat, mirroring it on its own sockets, which stay open and print what `say` gives. */
+  const listening = async ($: Parameters<TestBody>[0], on: On) => {
+    const { clock, seen } = world(on, {
+      node: "v24.7.0",
+      hold: true,
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.listenLines = [{ connected: 1 }];
+    seen.listenSays = () => {};
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    return {
+      clock,
+      seen,
+      say: async (line: unknown) => {
+        seen.listenSays!(line);
+        await flush(clock);
+      },
+    };
+  };
+  const PAGE_ASKS = { frame: { chat: "me-k3" } };
+
+  test("a window that mirrors a chat holds no request, idle or in a turn, and the page's Stop on its socket ends the turn at once", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    await $.turn.start({ text: "run the build", turnId: "t1" });
+    await flush(clock);
+    const before = posts(seen).length;
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await say(PAGE_ASKS);
+    expect(posts(seen).slice(before)).toHaveLength(1);
+    expect(posts(seen).at(-1)).toMatchObject({ turn: "t1", parts: [] });
+    expect(seen.aborted).toEqual(["t1"]);
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    // Between turns the same frame is a look, which names no turn.
+    await say(PAGE_ASKS);
+    expect(posts(seen).at(-1)).toMatchObject({ turn: null });
+    expect(seen.waitBodies).toHaveLength(0);
+    expect(seen.listens).toHaveLength(1);
+  });
+
+  test("a Stop whose post fails is asked again, and once given up the held request, told of it as it opens, takes over", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    await $.turn.start({ text: "run the build", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push({ status: 500, body: {} });
+    await say(PAGE_ASKS);
+    expect(seen.aborted).toEqual([]);
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t1"]);
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    // The page's words, whose every look fails.
+    seen.chatAnswer = { status: 500, body: {} };
+    await say(PAGE_ASKS);
+    for (let i = 0; i < 3; i++) {
+      expect(seen.waitBodies).toHaveLength(0);
+      await clock.advance(MIRROR_RETRY_MS);
+      await flush(clock);
+    }
+    expect(seen.waitBodies).toHaveLength(1);
+    expect(seen.listens).toHaveLength(1);
+  });
+
+  test("the page's words that wait behind a turn's end given up reach the window by the held request", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    await $.turn.start({ text: "run the build", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswer = { status: 500, body: {} };
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    await say(PAGE_ASKS);
+    for (const wait of [5, 10, 20, 40]) {
+      await clock.advance(wait * 1_000);
+      await flush(clock);
+    }
+    expect(seen.waitBodies).toHaveLength(0);
+    await clock.advance(40_000);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(1);
+  });
+
+  test("a helper that ends in a turn is started again in it once it may be", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    await $.turn.start({ text: "run the build", turnId: "t1" });
+    await flush(clock);
+    await say({ end: "failed" });
+    expect(seen.listens).toHaveLength(1);
+    await clock.advance(WAIT_RETRY_MS);
+    await flush(clock);
+    expect(seen.listens).toHaveLength(2);
+    expect(seen.waitBodies).toHaveLength(0);
+  });
+
+  test("a helper that ends as its session does leaves nothing to hear for it, where one that ends in a live window opens the held request at once", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    // Claude Code ends a window's processes before its session: the ask the
+    // helper's end makes is still being read as the session ends.
+    seen.holdStatus = true;
+    await say({ end: "closed" });
+    await $.session.end({ sessionId: "conversation-1" } as never);
+    seen.holdStatus = false;
+    seen.heldStatus.shift()!(waiting(0, null));
+    await flush(clock);
+    expect(seen.listens).toHaveLength(1);
+    expect(seen.waitBodies).toHaveLength(0);
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    await say({ end: "closed" });
+    expect(seen.waitBodies).toHaveLength(1);
+  });
+
+  test("a devcorner that keeps no chat online by a window's socket is asked no more: the chat's held request is", async ($, on) => {
+    const { clock, seen } = world(on, {
+      node: "v24.7.0",
+      hold: true,
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.listenLines = [{ end: "no-mirror" }];
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.listens).toHaveLength(1);
     expect(seen.waitBodies).toHaveLength(1);
     expect(seen.waitBodies[0]).toMatchObject({
-      mirror: { generation: seen.chats[0]!.generation, turn: null },
+      mirror: { turn: null },
     });
+    await clock.advance(2 * WAIT_RETRY_MS);
+    seen.held.shift()!("{}");
+    await flush(clock);
+    expect(seen.listens).toHaveLength(1);
+    expect(seen.waitBodies).toHaveLength(2);
+    // It is no fault of the window's to say.
+    expect(seen.statusBodies.filter((b) => b.delivery !== undefined)).toEqual(
+      [],
+    );
+  });
+
+  test("with no node, a Stop told on the request held as the turn began ends the turn at once", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    await $.turn.start({ text: "run the build", turnId: "t1" });
+    await flush(clock);
+    const holds = seen.waitBodies.length;
+    seen.chatAnswers.push({ status: 200, body: { ok: true, stop: true } });
+    seen.held.at(-1)!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.aborted).toEqual(["t1"]);
+    // A working window holds no more requests for it than it did.
+    expect(seen.waitBodies).toHaveLength(holds);
   });
 
   test("a chat opened after a hold failed holds with the chat at once, not at the poll's next ask", async ($, on) => {
@@ -13826,6 +14134,339 @@ describe("a window chat's mirror", () => {
     expect(holdsTold(seen)).toMatchObject([{ id: "toolu_1", state: "held" }]);
   });
 
+  /** What Claude Code 2.1.357 says as its removal check asks about a command. */
+  const REMOVAL_ASK = {
+    decision: "ask",
+    reason:
+      "This command contains 160 command substitutions — too many to analyze for catastrophic removals. This requires explicit approval.",
+  } as const;
+
+  /**
+   * A Bash call Claude Code's check says `verdict` of, asked for in the
+   * permission mode `mode`, one it holds read-only or not: its hook's answer
+   * as it stands, and `ends`, which settles the call as Claude Code did.
+   */
+  const checked = async (
+    $: Parameters<TestBody>[0],
+    on: On,
+    verdict: { decision: "ask"; reason: string; rule?: string },
+    mode: string,
+    env: Record<string, string> = {},
+    isReadOnly?: true,
+  ) => {
+    let ends!: (result: object) => void;
+    // The kit asks for a call's permission itself, naming no mode, so the
+    // call passes and its check is said, and asked for, below.
+    let says: object = { decision: "allow" };
+    on("tool.check", async () => says as never);
+    on("tool.call", () => new Promise((resolve) => (ends = resolve)) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on, { env });
+    await $.turn.start({ text: "print it", turnId: "t1" });
+    await flush(clock);
+    $.tool
+      .call({
+        tool: "Bash",
+        command: "cat notes",
+        tool_use_id: "toolu_1",
+      } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    says = verdict;
+    await $.tool.check({
+      tool: "Bash",
+      input: { command: "cat notes" },
+      tool_use_id: "toolu_1",
+      isReadOnly,
+    } as never);
+    const answer: { of?: { decision?: unknown } } = {};
+    void $.classic
+      .PermissionRequest({
+        tool_name: "Bash",
+        tool_input: { command: "cat notes" },
+        permission_mode: mode,
+      } as never)
+      .then((of) => (answer.of = of as never));
+    await flush(clock);
+    return { clock, seen, answer, ends: (result: object) => ends(result) };
+  };
+  /** How a call Claude Code's check refused by itself ends. */
+  const REFUSED = {
+    isError: true,
+    text: "Permission for this command was denied by a built-in Claude Code safety check, not by the user.",
+    result: null,
+  };
+
+  for (const [mode, limit, time] of [
+    ["auto", REMOVAL_LIMIT_MS, "with the time left"],
+    ["plan", null, "with no time said"],
+  ] as const)
+    test(`Claude Code's removal check in ${mode} mode is the window's alone, ${time}: its hook returns at once, and refused with no answer it says so`, async ($, on) => {
+      const { clock, seen, answer, ends } = await checked(
+        $,
+        on,
+        REMOVAL_ASK,
+        mode,
+      );
+      expect(asksTold(seen)).toEqual([
+        {
+          id: "toolu_1",
+          state: "open",
+          ask: {
+            kind: "permission",
+            tool: "Bash",
+            label: "cat notes",
+            windowOnly: true,
+            check: {
+              until: limit === null ? null : (await clock.now()) + limit,
+            },
+          },
+        },
+      ]);
+      // Claude Code draws its dialog only once the hook returned.
+      expect(answer.of).toBeDefined();
+      expect(answer.of).not.toHaveProperty("decision");
+      ends(REFUSED);
+      await flush(clock);
+      expect(asksTold(seen).at(-1)).toEqual({
+        id: "toolu_1",
+        state: "expired",
+        refused: true,
+      });
+    });
+
+  test("Claude Code's removal check in bypass mode is the page's to answer, with the time left, and said again as the window's alone it is the same ask", async ($, on) => {
+    const { clock, seen, answer } = await checked(
+      $,
+      on,
+      REMOVAL_ASK,
+      "bypassPermissions",
+    );
+    expect(asksTold(seen)[0]).toMatchObject({
+      ask: {
+        windowOnly: false,
+        check: { until: (await clock.now()) + REMOVAL_LIMIT_MS },
+      },
+    });
+    expect(answer.of).toBeUndefined();
+    // Its time is as first said, so devcorner knows it for the ask it holds
+    // (`asksSame`, src/agent/laptop-asks.ts).
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id: "toolu_1", answer: { allow: true } }] },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    seen.chatAnswer = { status: 200, body: { ok: true } };
+    seen.state = { status: "waiting", waitingFor: "permission prompt" };
+    await clock.advance(ALLOW_RUNS_MS);
+    await flush(clock);
+    const told = asksTold(seen);
+    expect(told.map((one) => one.state)).toEqual(["open", "taken", "open"]);
+    expect(told[2]!.ask).toEqual({
+      ...(told[0]!.ask as object),
+      windowOnly: true,
+    });
+  });
+
+  test("in plan mode any other permission is the window's alone too, its hook returning at once", async ($, on) => {
+    const { seen, answer } = await checked(
+      $,
+      on,
+      { decision: "ask", reason: "This command requires approval" },
+      "plan",
+    );
+    expect(asksTold(seen)).toEqual([
+      {
+        id: "toolu_1",
+        state: "open",
+        ask: {
+          kind: "permission",
+          tool: "Bash",
+          label: "cat notes",
+          windowOnly: true,
+        },
+      },
+    ]);
+    expect(answer.of).toBeDefined();
+    expect(answer.of).not.toHaveProperty("decision");
+  });
+
+  for (const [what, verdict, mode, env, isReadOnly] of [
+    ["under an ask rule", { ...REMOVAL_ASK, rule: "Bash" }, "auto"],
+    ["in manual mode", REMOVAL_ASK, "default"],
+    [
+      "in bypass mode with Claude Code's own limit off",
+      REMOVAL_ASK,
+      "bypassPermissions",
+      { CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT: "1" },
+    ],
+    [
+      "whose reason names a file by the check's words",
+      {
+        decision: "ask",
+        reason: "Output redirection to '/tmp/dangerous rm.txt' needs approval.",
+      },
+      "auto",
+    ],
+    [
+      "for a read-only call in plan mode",
+      { decision: "ask", reason: "You haven't granted it yet." },
+      "plan",
+      {},
+      true,
+    ],
+  ] as const)
+    test(`an ask ${what} stays the page's to answer, with no time limit`, async ($, on) => {
+      const { seen, answer } = await checked(
+        $,
+        on,
+        verdict,
+        mode,
+        env,
+        isReadOnly,
+      );
+      expect(asksTold(seen)).toEqual([
+        {
+          id: "toolu_1",
+          state: "open",
+          ask: {
+            kind: "permission",
+            tool: "Bash",
+            label: "cat notes",
+            windowOnly: false,
+          },
+        },
+      ]);
+      expect(answer.of).toBeUndefined();
+    });
+
+  test("the page's allow no run follows is the window's ask again, never told as allowed", async ($, on) => {
+    const { clock, seen, answer, ends } = await checked(
+      $,
+      on,
+      { decision: "ask", reason: "a check devcorner does not know" },
+      "auto",
+    );
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id: "toolu_1", answer: { allow: true } }] },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect(answer.of).toMatchObject({ decision: { behavior: "allow" } });
+    expect(asksTold(seen).at(-1)).toEqual({ id: "toolu_1", state: "taken" });
+    seen.chatAnswer = { status: 200, body: { ok: true } };
+    // Another dialog in front of its own says nothing of it yet.
+    seen.state = { status: "waiting", waitingFor: "input needed" };
+    await clock.advance(ALLOW_RUNS_MS);
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({ id: "toolu_1", state: "taken" });
+    seen.state = { status: "waiting", waitingFor: "permission prompt" };
+    await clock.advance(ALLOW_RUNS_MS);
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toMatchObject({
+      id: "toolu_1",
+      state: "open",
+      ask: { windowOnly: true },
+    });
+    ends(REFUSED);
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({
+      id: "toolu_1",
+      state: "expired",
+      refused: true,
+    });
+  });
+
+  test("the page's allow whose call is slow to begin stays the page's, however late it runs", async ($, on) => {
+    let run!: (verdict: { decision: "allow" }) => void;
+    on("tool.check", () => new Promise((resolve) => (run = resolve)));
+    on("tool.run", () => new Promise(() => undefined) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "deploy it", turnId: "t1" });
+    await flush(clock);
+    const input = { command: "pnpm deploy" };
+    $.tool
+      .call({ tool: "Bash", ...input, tool_use_id: "toolu_1" } as never)
+      .catch(() => undefined);
+    await flush(clock);
+    void $.classic.PermissionRequest({
+      tool_name: "Bash",
+      tool_input: input,
+    } as never);
+    await flush(clock);
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id: "toolu_1", answer: { allow: true } }] },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    seen.chatAnswer = { status: 200, body: { ok: true } };
+    // Claude Code took the allow, so it waits on no permission, and then on
+    // another call's alone.
+    await clock.advance(ALLOW_RUNS_MS * 2);
+    await flush(clock);
+    void $.classic.PermissionRequest({
+      tool_name: "Write",
+      tool_input: { file_path: "/tmp/a", content: "a" },
+    } as never);
+    seen.state = { status: "waiting", waitingFor: "permission prompt" };
+    await clock.advance(ALLOW_RUNS_MS);
+    await flush(clock);
+    const states = asksTold(seen).filter((ask) => ask.id === "toolu_1");
+    expect(states.map((ask) => ask.state)).toEqual(["open", "taken"]);
+    run({ decision: "allow" });
+    await flush(clock);
+    expect(asksTold(seen).at(-1)).toEqual({
+      id: "toolu_1",
+      state: "answered",
+      by: "page",
+      said: "Allowed",
+    });
+  });
+
+  test("a subagent's ask whose allow came to nothing after its turn ended is said again in a turn of its own", async ($, on) => {
+    on("tool.call", () => new Promise(() => undefined) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen } = await mirrored($, on, { background: true });
+    await $.turn.start({ text: "build it", turnId: "t1" });
+    await flush(clock);
+    $.tool
+      .call({ tool: "Bash", command: "pnpm build", agentId: "a1" })
+      .catch(() => undefined);
+    await flush(clock);
+    void $.classic.PermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm build" },
+      agent_id: "a1",
+    } as never);
+    await flush(clock);
+    const { id } = asksTold(seen)[0]!;
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, answers: [{ id, answer: { allow: true } }] },
+    };
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    seen.chatAnswer = { status: 200, body: { ok: true } };
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    const turns = turnsTold(seen).length;
+    seen.state = { status: "waiting", waitingFor: "permission prompt" };
+    await clock.advance(ALLOW_RUNS_MS);
+    await flush(clock);
+    expect(turnsTold(seen).slice(turns)[0]!.begin).toMatchObject({
+      text: BACKGROUND_ASK_LINE,
+    });
+    expect(asksTold(seen).at(-1)).toMatchObject({
+      id,
+      state: "open",
+      ask: { windowOnly: true },
+    });
+  });
+
   test("a permission answered in the window closes on the page as its tool call ends, and the hook asks no more", async ($, on) => {
     let ran!: (result: { result: string }) => void;
     on("tool.call", () => new Promise((resolve) => (ran = resolve)) as never);
@@ -13893,6 +14534,60 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(await hook).toMatchObject({ decision: { behavior: "allow" } });
     expect(seen.waitBodies).toHaveLength(waits + 1);
+  });
+
+  test("a permission hook leaves its wait to the window's open sockets, and holds a request once they are lost", async ($, on) => {
+    let ran!: (result: { result: string }) => void;
+    on("tool.call", () => new Promise((resolve) => (ran = resolve)) as never);
+    on("classic.PermissionRequest", async () => ({}));
+    const { clock, seen, say } = await listening($, on);
+    await $.turn.start({ text: "deploy it", turnId: "t1" });
+    await flush(clock);
+    const asked = async (command: string) => {
+      const call = $.tool.call({ tool: "Bash", command });
+      await flush(clock);
+      const hook = $.classic.PermissionRequest({
+        tool_name: "Bash",
+        tool_input: { command },
+      } as never);
+      await flush(clock);
+      const { id } = asksTold(seen).at(-1)!;
+      const body = {
+        ok: true,
+        answers: [{ id, answer: { allow: true } }],
+      };
+      return {
+        hook,
+        runs: async () => {
+          ran({ result: "ok" });
+          await call;
+          await flush(clock);
+        },
+        allow: () => seen.chatAnswers.push({ status: 200, body }),
+      };
+    };
+    const first = await asked("pnpm deploy");
+    first.allow();
+    await say(PAGE_ASKS);
+    expect(await first.hook).toMatchObject({ decision: { behavior: "allow" } });
+    await first.runs();
+    expect(seen.waitBodies).toHaveLength(0);
+    // The hook's own clock stands still all along, by the helper's node
+    // where no `sleep` runs.
+    seen.sleeps = false;
+    const second = await asked("pnpm smoke");
+    expect(seen.covers.at(-1)).toEqual({ runs: true });
+    expect(seen.covers).toHaveLength(2);
+    await say({ down: "closed", retry: 1000 });
+    expect(seen.waitBodies).toHaveLength(1);
+    second.allow();
+    seen.held.at(-1)!('{"chat":"me-k3"}');
+    expect(await second.hook).toMatchObject({
+      decision: { behavior: "allow" },
+    });
+    await second.runs();
+    await $.turn.complete(done("t1"));
+    await flush(clock);
   });
 
   test("a plan answered on the page hours after it was asked reaches its hook, through lost requests, updates and a message waiting, and a child process covers the whole wait", async ($, on) => {
@@ -15076,6 +15771,59 @@ describe("a window chat's mirror", () => {
     });
     await flush(clock);
     expect(holdsTold(seen).at(-1)).toEqual({ id: "toolu_1", state: "over" });
+  });
+
+  test("a command Claude Code runs before its response ends is told to the page as it begins, held once it ran a while, and with what it printed", async ($, on) => {
+    on("tool.call", () => new Promise(() => undefined) as never);
+    on("classic.PostToolUse", async () => ({}));
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "start the server", turnId: "t1" });
+    await flush(clock);
+    let whole!: () => void;
+    let ends!: () => void;
+    const blocked = new Promise<void>((done) => (whole = done));
+    const response = new Promise<void>((done) => (ends = done));
+    seen.chunks = [
+      { kind: "tool", index: 0, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 0, json: '{"command":"pnpm dev"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    const reading = (async () => {
+      for await (const chunk of $.turn.step({ ...STEP, turnId: "t1" }))
+        if (chunk.kind === "input") {
+          whole();
+          await response;
+        }
+    })();
+    await blocked;
+    $.tool
+      .call({
+        tool: "Bash",
+        command: "pnpm dev",
+        tool_use_id: "toolu_1",
+      } as never)
+      .catch(() => undefined);
+    await clock.advance(HOLD_AFTER_MS);
+    await flush(clock);
+    const said = () =>
+      parts(seen).flatMap((p) => p.parts as { type: string }[]);
+    expect(holdsTold(seen)).toMatchObject([{ id: "toolu_1", state: "held" }]);
+    await $.classic.PostToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "pnpm dev" },
+      tool_response: { stdout: "ready", stderr: "" },
+      tool_use_id: "toolu_1",
+    });
+    ends();
+    await reading;
+    await clock.advance(MIRROR_BATCH_MS);
+    await flush(clock);
+    // Its call once, before what it printed.
+    expect(
+      said()
+        .map((part) => part.type)
+        .filter((type) => type.startsWith("tool-")),
+    ).toEqual(["tool-input-available", "tool-output-available"]);
   });
 
   test("Run in background from the page ends the turn, keeps the page's words and types them after a note of what moved", async ($, on) => {

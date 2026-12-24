@@ -2,6 +2,23 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.117.0 — 2026-12-23
+
+- Stop on the chat's page ends what the window runs within about a second. While Claude Code ran a command it could take up to 30 seconds, since the window heard of it only at its next post.
+- What you send, answer or press on the page reaches a working window at once, where it waited for the window's next post.
+- A window that mirrors a chat asks devcorner nothing on a timer to hear its page. It holds one sleeping connection, as every other window does, where it asked every 25 seconds. A machine with no Node 22 or later asks as before.
+- A command that begins before Claude's response has ended is shown on the page as it begins, with what it printed, and offers Run in background once it ran 10 seconds. The page could miss all three.
+- A window in a folder with no repo hears you and its messages at once, as one in a repo does. It never listened: a chat started in an empty folder took its first message minutes later, and other sessions' messages did not wake the window.
+- A folder with no git remote is no longer taken for a repo of its own name. A chat started in one could not open its devcorner session: devcorner said its project could no longer be reached.
+- A window whose repo git cannot read, such as one git holds unsafe, hears you too, and `/dc` says what git said.
+
+## 0.116.0 — 2026-12-23
+
+- When Claude Code cannot rule out that a command removes files, it asks you itself, and in auto and plan mode it takes your yes in the window alone. The chat's page used to offer Allow there, which did nothing, and the window showed no dialog while the page waited. Now the window shows its dialog at once, and the page says to answer it there. In auto mode it also says how long you have: Claude Code refuses the command after two minutes. In plan mode it says no time, since Claude Code has a limit in some plan-mode sessions only.
+- In bypass mode the page's Allow and Deny stay for such a command, with the time left.
+- In plan mode Claude Code takes no yes from the page to any other command or edit either, so the page no longer offers Allow there and says to answer in the window. A read-only call, such as a web fetch, and the plan itself are still yours to answer from the page.
+- A command Claude Code refused with no answer says so on the page, where it said it was answered in the window. A yes from the page that Claude Code took no notice of is no longer shown as allowed: after 10 seconds, with its dialog still waiting, the page says to answer in the window.
+
 ## 0.115.0 — 2026-12-22
 
 - A compaction is no longer missed when devcorner cannot be reached, as while it updates. The plugin tells devcorner of it at your next prompt or tool call, and always before the next call of a devcorner tool. Claude is then given its rules and memories to read again, where devcorner said it held them still. When devcorner's answer comes too late, the plugin waits a minute before it tells it again.
