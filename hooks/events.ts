@@ -413,6 +413,33 @@ export function chatFileEvent(
   };
 }
 
+/**
+ * A permission ask of a window chat's as it arrives, before the page is told
+ * of it: which kind it is, null for one that always asks. devcorner answers
+ * whether its person's choices let it through, and whether a rule could be
+ * taken back there (`arrivedOf`, ./lasting).
+ */
+export function chatAskEvent(
+  thread: string,
+  generation: string,
+  kind: string | null,
+) {
+  return { hook_event_name: "ChatAsk", thread, generation, kind };
+}
+
+/**
+ * What a window chat's tool says of the rules its person always allowed from
+ * the page, each by devcorner's id of it: those it has now, those it was not
+ * seen to keep, and those it no longer has.
+ */
+export function chatRulesEvent(
+  thread: string,
+  generation: string,
+  said: { kept: string[]; lost: string[]; gone: string[] },
+) {
+  return { hook_event_name: "ChatRules", thread, generation, ...said };
+}
+
 /** Restarts the window chat's session, as its page's /restart asks. */
 export function chatRestartEvent(thread: string) {
   return { hook_event_name: "ChatRestart", thread };

@@ -2,6 +2,14 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.122.0 — 2026-12-25
+
+- A permission asked in a window whose chat is on devcorner's page can now be allowed there for good, not only once. The page offers what Claude Code's own dialog offers to keep, such as every `git push` in this project, and Claude Code keeps it in its own settings. You take it back from devcorner. It is offered only while the devcorner program runs on that computer and is new enough to take it back. The page says all that the rule would let through, for a command that it holds in any folder and outside Claude Code's sandbox too, and a rule no words say whole, such as one for every command, is not offered. Nor is one Claude Code keeps only for the session, such as reading a folder outside the project, since it would hold in the next chat the window shows too.
+- A press of Always allow belongs to the chat it was made in: its rule goes along with that chat through a `/clear`, and a press still on its way as the window goes to another chat is not applied there.
+- When you say on devcorner that a kind of ask may not ask you, such as commands or web pages, the window allows it at once and the page says your settings did. Nothing is set so until you do. Claude Code's own safety checks, your own `ask` rules, and files that hold a tool's or git's settings, a project's `.agents` folder among them, still ask every time.
+- The page is told what an ask would do in words, such as "Run a command", with the command's own description. It is given every line of the command, and one longer than 300 characters ends with "…". It had the first line alone. A file reached through a link is shown by where it really is, and another server's tool by its whole name and whether the server is yours or the project's. A command that runs in another folder than the window's, or outside Claude Code's sandbox, says so, and one watched in the background (Monitor) is shown by the command, where the page had only the words Claude wrote about it. Any part of a call the page is not shown is said to be missing, and a change of a file that the text it writes is not shown.
+- On Claude Code 2.1.358 a window you are not looking at sends a subagent's ask to the page again. It took such a window for one you could see.
+
 ## 0.121.0 — 2026-12-25
 
 - After `/clear`, a window that mirrors a chat keeps it: what you do there next shows on the page, the page's messages and Stop reach it, and a message that waited is answered once.

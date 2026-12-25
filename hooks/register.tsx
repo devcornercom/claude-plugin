@@ -33,6 +33,7 @@ import type { TurnBy } from "./events";
 import {
   askEvent,
   capacityEvent,
+  chatAskEvent,
   chatCloseEvent,
   chatContinueEvent,
   chatFileEvent,
@@ -40,6 +41,7 @@ import {
   chatPartsEvent,
   chatRejoinEvent,
   chatRestartEvent,
+  chatRulesEvent,
   childBeginEvent,
   childEndEvent,
   childResumeEvent,
@@ -62,6 +64,28 @@ import {
   whoEvent,
 } from "./events";
 import { MESSAGE, PASTE_ID } from "./ids";
+import { projectFolders, withoutAllowed } from "./allowed-rules";
+import type { Arrived, AskKind, Placed } from "./lasting";
+import {
+  ASKS,
+  ASK_ARRIVES_MS,
+  RULE_SEEN_MS,
+  arrivedOf,
+  askLabel,
+  filesKind,
+  ownHomes,
+  placeSaid,
+} from "./lasting";
+import type { LastingAllow, ToolServer } from "./lasting-rules";
+import {
+  KEPT_SOURCE,
+  askKindOf,
+  askWords,
+  askedLines,
+  fileOf,
+  isOrdinary,
+  lastingOf,
+} from "./lasting-rules";
 import { midTurnWords } from "./mid-turn";
 import { keepStep, saidWords, type TurnStep } from "./turn-steps";
 import { agentsListed } from "../launcher/claude";
@@ -5419,6 +5443,16 @@ export type Ask =
       label: string;
       windowOnly: boolean;
       check?: RemovalCheck;
+      /** The lasting Allow the window's own dialog offers (`lastingOf`), as devcorner's `LaptopChoice`: none where it offers none, or where a rule could not be taken back. */
+      choices?: LastingChoice[];
+      /** What the call asks to do as a person would say it, and in a line what it would do (`askWords`); a call of devcorner's own tools by its short arguments, which devcorner puts in words. */
+      name?: string;
+      does?: string;
+      /** Set where its label or what it would do was cut, as neither says all of the call then. */
+      cut?: true;
+      /** Set where it writes a text its card leaves out. */
+      writes?: true;
+      own?: { tool: string; args: unknown };
     }
   | { kind: "question"; questions: AskQuestion[]; windowOnly: boolean }
   | { kind: "plan"; plan: string; windowOnly: boolean };
@@ -5427,11 +5461,25 @@ export type Ask =
 export type AskState =
   | { id: string; state: "open"; ask: Ask }
   | { id: string; state: "taken" }
-  | { id: string; state: "answered"; by: "page" | "window"; said: string }
+  | { id: string; state: "answered"; by: AnsweredBy; said: string }
   | { id: string; state: "expired"; refused?: true };
 
-/** The person's answer from devcorner's page: a permission allowed or denied, a plan approved (`allow`) or sent back to planning, or each question's chosen labels. */
-export type PageAnswer = { allow: boolean } | { answers: string[][] };
+/** Who answered an ask: the person on the page or in the window, or their settings, which asked nobody (`arrives`). */
+type AnsweredBy = "page" | "window" | "settings";
+
+/** A lasting Allow as the page is told it: this window's own id of it, by which alone the page names it back, what it covers, that it lasts for the project on this laptop, the project's main folder, and Claude Code's own rules it keeps. */
+export interface LastingChoice {
+  id: string;
+  covers: string;
+  lasts: "project";
+  place: string;
+  rules: string[];
+}
+
+/** The person's answer from devcorner's page: a permission allowed or denied, or allowed for longer by the choice pressed and devcorner's id of the rule it keeps (`choice`), a plan approved (`allow`) or sent back to planning, or each question's chosen labels. */
+export type PageAnswer =
+  | { allow: boolean; choice?: { id: string; rule: string } }
+  | { answers: string[][] };
 
 /** This window's window chat while it mirrors one, and its turn under way. */
 interface Mirror {
@@ -6912,17 +6960,34 @@ export function shortToolNames(text: string): string {
     : `select: ${list.split(",").map(shortToolName).join(", ")}`;
 }
 
-/** A tool call's label: the first line of its first string argument, a ToolSearch selection by short names, cut; "" when its arguments hold none or do not parse. */
-function toolLabel(json: string): string {
-  return argsLabel(toolArgs(json) ?? {});
-}
-
-/** `toolLabel` of arguments already read. */
+/** A tool call's label from its arguments: the first line of the first that is a string, a ToolSearch selection by short names, cut; "" when none is. */
 function argsLabel(args: Record<string, unknown>): string {
   const first = Object.values(args).find((v) => typeof v === "string");
   return typeof first === "string"
     ? shortToolNames(first.split("\n")[0]!).slice(0, MAX_LABEL)
     : "";
+}
+
+/**
+ * What a permission ask is answered on: what its call runs or is of
+ * (`askedLines`), every line of it, and the file or folder it names (`file`),
+ * with where a link takes it; cut only with a mark (`askLabel`).
+ */
+function askedOf(
+  tool: string,
+  input: unknown,
+  file: AskedFile | null,
+): ReturnType<typeof askLabel> {
+  return askLabel([
+    ...askedLines(tool, input),
+    ...(file === null
+      ? []
+      : [
+          file.place === null
+            ? file.named
+            : placeSaid(file.named, file.place, file.root),
+        ]),
+  ]);
 }
 
 /** The arguments of a tool call's JSON, or null when they do not parse to an object. */
@@ -6958,8 +7023,13 @@ export function toolCall(
       ...(detail === null ? {} : { detail }),
     };
   }
+  return { toolName, input: { args: shortArgs(toolArgs(json)) } };
+}
+
+/** The short arguments of a call of devcorner's own tools, from which devcorner names what it acts on. */
+function shortArgs(input: unknown): Record<string, string | number> {
   const args: Record<string, string | number> = {};
-  for (const [key, value] of Object.entries(toolArgs(json) ?? {}))
+  for (const [key, value] of Object.entries(input ?? {}))
     if (
       // A call's text names nothing it acts on, and may be what it hands
       // over (a message, a sign-in's code), so it stays here.
@@ -6968,7 +7038,7 @@ export function toolCall(
         typeof value === "number")
     )
       args[key] = value;
-  return { toolName, input: { args } };
+  return args;
 }
 
 /** The most a tool call's detail, and what it printed, holds as the page draws them: devcorner keeps no more (`MAX_CHAT_TOOL_DETAIL`). */
@@ -7903,6 +7973,7 @@ async function postMirror(
         asked: says.runsOn.askedModel,
       } satisfies ServedModel);
     if (payload.begin !== null && payload.of !== null) m.taken = payload.of;
+    if (Array.isArray(body.answers)) losePresses($, m, body.answers);
     // The window left the conversation while this post was on its way: what
     // the page asks and says is for the one that shows the chat now, whose
     // first look is answered with it (`mirrorOpened`).
@@ -8468,8 +8539,9 @@ function endSession($: Engine): void {
 // its hook returns, for `BACKGROUND_ASK_HOLD_MS`). A hook Claude Code ends
 // all the same leaves its dialog to the window, and the page is told so
 // (`giveAskToWindow`), never left with buttons nothing listens to.
-// Only a tool's name and its label go, never its input whole nor anything it
-// read or wrote.
+// Only a tool's name, its label and what it asks to do in a line go
+// (`askWords`), and the rules its dialog offers to keep, never its input whole
+// nor anything it read or wrote.
 // Claude Code's own removal check (a command it cannot rule a dangerous
 // removal out of) takes a hook's answer by the permission mode. In auto mode
 // it ignores a hook's allow, draws its dialog only once the hook returned and
@@ -8548,16 +8620,20 @@ let askTurn: { id: string; said: string[]; command: boolean } | null = null;
 let askTurns = 0;
 /** The permission asks no tool call of the turn was found for, which the turn's next step closes as answered in the window. */
 const looseAsks = new Set<string>();
-/** The page's answer to each permission ask under its tool call's id, until the call's run (`callRuns`) or its end says whose answer Claude Code took. */
-const pageAllowed = new Map<string, boolean>();
+/** The answer this copy gave Claude Code to each permission ask, under its tool call's id, the page's or the person's settings' (`by`), with how it is said, until the call's run (`callRuns`) or its end says whose answer Claude Code took. */
+const hookAnswers = new Map<
+  string,
+  { allow: boolean; by: "page" | "settings"; said: string }
+>();
 /**
  * The tool calls of the mirrored turn under way, in the order they began,
  * each by its tool, its agent (null for the main loop) and its `tool.call`
  * input: a permission ask is told by the oldest still without one that
  * matches all three, as Claude Code's PermissionRequest names no call. And
  * what Claude Code said as it decided the call (`tool.check`): whether it is
- * read-only, and whether its own removal check asks about it
- * (`REMOVAL_REASON`).
+ * read-only, whether its own removal check asks about it
+ * (`REMOVAL_REASON`), and whether it asks only because nothing allows it yet
+ * (`isOrdinary`).
  */
 interface CallUnderWay {
   id: string;
@@ -8567,6 +8643,9 @@ interface CallUnderWay {
   asked: boolean;
   readOnly: boolean;
   removal: boolean;
+  ordinary: boolean;
+  /** Whether it was allowed and runs. */
+  runs: boolean;
 }
 const callsUnderWay: CallUnderWay[] = [];
 /** The keys of a `tool.call` input that are not the tool's own arguments. */
@@ -8625,13 +8704,14 @@ async function beginAskTurn(
   $: Engine,
   command?: { key: string; line: string },
 ): Promise<boolean> {
-  if (mirror === null || mirror.turn !== null) return false;
+  const m = mirror;
+  if (m === null || m.turn !== null) return false;
   const id =
     command === undefined
       ? `asks-${await $.clock.now()}-${++askTurns}`
       : `page-command-${command.key}`;
-  const m = mirror;
-  if (m === null || m.turn !== null) return false;
+  // Another chat shown meanwhile is asked nothing of this one's.
+  if (mirror !== m || m.turn !== null) return false;
   askTurn = { id, said: [], command: command !== undefined };
   if (command !== undefined) commandTurnsBegun.add(command.key);
   m.turn = id;
@@ -8824,7 +8904,7 @@ function giveAskToWindow($: Engine, id: string): void {
  * looks again later.
  */
 async function allowIgnored($: Engine, id: string): Promise<void> {
-  if (!asks.has(id) || !pageAllowed.has(id)) return;
+  if (!asks.has(id) || !hookAnswers.has(id)) return;
   const { state } = await $.session.info();
   const another = [...asks].some(([other, one]) => other !== id && !one.taken);
   if (
@@ -8835,7 +8915,7 @@ async function allowIgnored($: Engine, id: string): Promise<void> {
     return;
   }
   const pending = asks.get(id);
-  if (pending === undefined || !pageAllowed.delete(id)) return;
+  if (pending === undefined || !hookAnswers.delete(id)) return;
   pending.taken = false;
   giveAskToWindow($, id);
   // A subagent's, when the turn it was asked in ended meanwhile: a turn of its
@@ -8885,6 +8965,15 @@ async function removalCheck(
 const unseenAsks = new Map<string, string>();
 let unseenLook: Timer | undefined;
 
+/** A value of the engine's own as `$.state.get` answers it: Claude Code 2.1.358 gives it with the version it stands at (`{ value, version }`), 2.1.346 by itself. */
+function engineValue<T>(read: T): T extends { value: infer V } ? V : T {
+  return (
+    read !== null && typeof read === "object" && "value" in read
+      ? read.value
+      : read
+  ) as T extends { value: infer V } ? V : T;
+}
+
 /**
  * Whether nobody can see this window: its terminal says it is not focused, or
  * it runs in a `screen` or `tmux` session no client is attached to, whatever
@@ -8896,7 +8985,7 @@ let unseenLook: Timer | undefined;
 async function windowUnseen($: Engine): Promise<boolean> {
   const focus = await $.state
     .get({ plugin: "engine", key: "focus" })
-    .catch((error: unknown) => {
+    .then(engineValue, (error: unknown) => {
       $.ui.log(`reading the terminal's focus failed: ${errorText(error)}`, {
         to: "debug",
       });
@@ -8999,7 +9088,7 @@ function windowSeen($: Engine): void {
 function closeAsk(
   $: Engine,
   id: string,
-  how: { by: "page" | "window"; said: string } | "expired" | "refused",
+  how: { by: AnsweredBy; said: string } | "expired" | "refused",
   post = true,
 ): void {
   const pending = asks.get(id);
@@ -9016,7 +9105,7 @@ function closeAsk(
         ? "closed with no answer"
         : how === "refused"
           ? "refused by Claude Code, as no answer reached it in time"
-          : `${how.said || "answered"} ${how.by === "page" ? "from the page" : "in the window"}`;
+          : `${how.said || "answered"} ${how.by === "page" ? "from the page" : how.by === "settings" ? "by your settings" : "in the window"}`;
     askTurn!.said.push(`- ${askWhat(pending.ask)}: ${closed}`);
   }
   const last = asking && asks.size === 0 && !askTurn!.command;
@@ -9060,12 +9149,19 @@ function callRuns(
 ): void {
   const id = e.tool_use_id;
   if (mirror === null || id === undefined) return;
+  const call = callsUnderWay.find((one) => one.id === id);
+  if (call !== undefined) call.runs = true;
   const ask = asks.get(id)?.ask;
-  if (ask !== undefined && ask.kind !== "question")
-    closeAsk($, id, {
-      by: pageAllowed.get(id) === true ? "page" : "window",
-      said: allowWords(ask, true),
-    });
+  if (ask !== undefined && ask.kind !== "question") {
+    const given = hookAnswers.get(id);
+    closeAsk(
+      $,
+      id,
+      given?.allow === true
+        ? { by: given.by, said: given.said }
+        : { by: "window", said: allowWords(ask, true) },
+    );
+  }
   endHold($, id);
   // Its input names no agent on `classic.PreToolUse`; here it does, and the
   // main loop's calls are those its mirrored stream made (`mainCalls`).
@@ -9086,7 +9182,7 @@ function dropAsks(): void {
   for (const pending of asks.values()) pending.done(null);
   asks.clear();
   looseAsks.clear();
-  pageAllowed.clear();
+  hookAnswers.clear();
   askTurn = null;
   callsUnderWay.length = 0;
 }
@@ -9119,8 +9215,17 @@ function takeAnswers($: Engine, answers: unknown[]): void {
 /** The page's answer as devcorner sends it, else null. */
 export function pageAnswer(value: unknown): PageAnswer | null {
   if (value === null || typeof value !== "object") return null;
-  const raw = value as { allow?: unknown; answers?: unknown };
-  if (typeof raw.allow === "boolean") return { allow: raw.allow };
+  const raw = value as {
+    allow?: unknown;
+    answers?: unknown;
+    choice?: { id?: unknown; rule?: unknown } | null;
+  };
+  if (typeof raw.allow === "boolean") {
+    const { id, rule } = raw.choice ?? {};
+    return raw.allow && typeof id === "string" && typeof rule === "string"
+      ? { allow: true, choice: { id, rule } }
+      : { allow: raw.allow };
+  }
   if (
     Array.isArray(raw.answers) &&
     raw.answers.every(
@@ -9129,6 +9234,589 @@ export function pageAnswer(value: unknown): PageAnswer | null {
   )
     return { answers: raw.answers as string[][] };
   return null;
+}
+
+// ---- What a window chat's person allows for longer ----
+//
+// A permission ask is devcorner's to decide first: its person may have said
+// that kind of ask may not ask (`arrives`), and then no one is asked and its
+// line on the page says so. One that asks offers the lasting Allow the
+// window's own dialog offers (`lastingOf`), under an id of this window's own
+// (`offerOf`): the page names that id back, and the rule Claude Code is given
+// is the one held here under it, so nothing devcorner sends can widen it.
+//
+// A rule pressed so is held here by devcorner's id of it (`ChatRules`), and in
+// the plugin's store before Claude Code is given it, until this window
+// said what came of it: kept, once Claude Code's own list of rules has it, or
+// lost, when it does not within `RULE_SEEN_MS`; and from then on until the list
+// has it no more, which it says as gone. A copy that loads again, or a window
+// that is restarted, reads those it held and says how each stands
+// (`rulesAgain`), so a rule kept as the window stopped is not left on no list.
+// One devcorner lists nowhere, as one taken back while its answer was on its
+// way, is taken out of Claude Code's settings again (`letGo`), since no page
+// can take it back.
+//
+// Each is its chat's own. A window that goes to a conversation with another
+// chat (`Stay`) gives Claude Code none pressed in the one it left, and says
+// nothing of them, whose rules in force are another conversation's by then,
+// until it shows that chat again; a chat that goes along to the next
+// conversation takes its rules with it.
+
+/** A rule its person always allowed from the page, as this window holds it: Claude Code's own rules it keeps, the project's main folder it keeps them in, and whether devcorner was told since its last press that Claude Code has it. */
+interface HeldRule {
+  rules: string[];
+  place: string;
+  kept: boolean;
+}
+
+/** What this window holds of the rules pressed in one chat, each by devcorner's id of it. */
+interface ChatRules {
+  /** The chat. */
+  thread: string;
+  /** The conversation that showed it last, under which the store keeps `held` and `lost`; null until one did. */
+  conversation: string | null;
+  held: Map<string, HeldRule>;
+  /** Those this copy said Claude Code has since it showed the chat: devcorner counts who uses a rule by the copy that said so, so a copy that loads again says it anew. */
+  said: Set<string>;
+  /** Those not seen in Claude Code's list by the time they had to be (`RULE_SEEN_MS`). */
+  unseen: Set<string>;
+  /** Counts the presses of each rule still within that time, so an ask answered after another of the same rule gives it the whole of its own. */
+  presses: Map<string, number>;
+  /** Those devcorner is to be told were not kept, with nothing held here of them. */
+  lost: Set<string>;
+}
+
+/** The rules of each chat this window showed, by the chat. */
+const chatRules = new Map<string, ChatRules>();
+/** `ChatRules` of the chat `m` mirrors, begun with none. */
+function rulesOf(m: Mirror): ChatRules {
+  let rules = chatRules.get(m.thread);
+  if (rules === undefined) {
+    rules = {
+      thread: m.thread,
+      conversation: m.conversation,
+      held: new Map(),
+      said: new Set(),
+      unseen: new Set(),
+      presses: new Map(),
+      lost: new Set(),
+    };
+    chatRules.set(m.thread, rules);
+  }
+  return rules;
+}
+/** The word to devcorner under way, and whether something moved since it began. */
+let rulesSaying: Promise<void> | null = null;
+let rulesMoved = false;
+/** How long before a word that did not reach devcorner is said again. */
+const RULES_AGAIN_MS = 15_000;
+/** How many times a rule devcorner lists nowhere is taken out of a file another save keeps bringing it back to. */
+const LET_GO_TRIES = 5;
+
+const heldRulesKey = (conversation: string, thread: string) =>
+  `heldRules:${conversation}:${thread}`;
+
+/** The file or folder a call of one of Claude Code's own tools names (`named`), where that is, and the project's folder: what an ask of it says, and its kind. */
+interface AskedFile {
+  named: string;
+  /** Null where the window's folders could not be read, or the name is none of a place. */
+  place: Placed | null;
+  root: Placed;
+}
+
+/**
+ * Where a call's window is (`at`: `cwd`, where Claude Code said it of the
+ * call; null where that was not read) and the project's folder, the one the
+ * window started in, wherever a command's `cd` took it since.
+ */
+async function askedFrom(
+  $: Engine,
+  cwd: string | undefined,
+): Promise<{ at: Placed | null; root: Placed }> {
+  const [at, project] = await Promise.all([
+    cwd ?? $.session.cwd().catch(() => null),
+    $.session.root().catch(() => null),
+  ]);
+  const placed = async (said: string): Promise<Placed> => ({
+    said,
+    real: await leadsTo($, said),
+  });
+  return project === null
+    ? { at: null, root: { said: "", real: null } }
+    : {
+        at: at === null ? null : await placed(at),
+        root: await placed(project),
+      };
+}
+
+/** `AskedFile` of a call made `from` a folder (`askedFrom`), read from the disk; null for one that names none. */
+async function askedFile(
+  $: Engine,
+  tool: string,
+  input: unknown,
+  { at, root }: Awaited<ReturnType<typeof askedFrom>>,
+): Promise<AskedFile | null> {
+  const named = fileOf(tool, input);
+  if (named === null) return null;
+  // Claude Code expands a `~` to the home folder, so it is no name in this one.
+  if (at === null || named.startsWith("~")) return { named, place: null, root };
+  const said = /^(?:[A-Za-z]:)?[\\/]/.test(named)
+    ? named
+    : `${at.said}/${named}`;
+  return { named, place: { said, real: await leadsTo($, said) }, root };
+}
+
+/** Which kind an ordinary ask is (`askKindOf`), where the place of the file it is of says it (`file`); null for one that always asks. */
+async function askKind(
+  $: Engine,
+  ask: {
+    tool: string;
+    tool_input: unknown;
+    permission_mode?: string;
+    server: ToolServer | undefined;
+  },
+  file: AskedFile | null,
+): Promise<AskKind | null> {
+  const kind = askKindOf({
+    tool: ask.tool,
+    input: ask.tool_input,
+    mode: ask.permission_mode,
+    server: ask.server,
+  });
+  if (kind === null || typeof kind === "string") return kind;
+  if (file === null || file.place === null || file.root.real === null)
+    return null;
+  return filesKind([file.place], file.root.real, await homesHere($));
+}
+
+/** Where `path` leads on the disk, through every link: for one not there yet, where the nearest folder of it that is there leads, and the rest of it. Null where that cannot be told. */
+async function leadsTo($: Engine, path: string): Promise<string | null> {
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path)) return null;
+  let there = path.replace(/[\\/]+$/, "") || "/";
+  let rest = "";
+  for (;;) {
+    const missing = await $.fs
+      .stat(there, { resolve: true })
+      .then((stat) => stat.realPath ?? null)
+      .catch((error: unknown) => (isMissing(error) ? undefined : null));
+    if (missing !== undefined)
+      return missing === null
+        ? null
+        : `${missing.replace(/[\\/]+$/, "")}${rest}`;
+    const cut = Math.max(there.lastIndexOf("/"), there.lastIndexOf("\\"));
+    if (cut <= 0) return null;
+    rest = `/${there.slice(cut + 1)}${rest}`;
+    there = there.slice(0, cut);
+  }
+}
+
+/** Where the agent tools, git and devcorner keep their own settings on this machine (`ownHomes`), and where each leads. */
+async function homesHere($: Engine): Promise<string[]> {
+  const [
+    HOME,
+    USERPROFILE,
+    claude,
+    codex,
+    openCode,
+    config,
+    data,
+    cache,
+    state,
+  ] = await Promise.all([
+    $.env.get("HOME"),
+    $.env.get("USERPROFILE"),
+    $.env.get("CLAUDE_CONFIG_DIR"),
+    $.env.get("CODEX_HOME"),
+    $.env.get("OPENCODE_CONFIG_DIR"),
+    $.env.get("XDG_CONFIG_HOME"),
+    $.env.get("XDG_DATA_HOME"),
+    $.env.get("XDG_CACHE_HOME"),
+    $.env.get("XDG_STATE_HOME"),
+  ]);
+  const homes = ownHomes({
+    HOME,
+    USERPROFILE,
+    CLAUDE_CONFIG_DIR: claude,
+    CODEX_HOME: codex,
+    OPENCODE_CONFIG_DIR: openCode,
+    XDG_CONFIG_HOME: config,
+    XDG_DATA_HOME: data,
+    XDG_CACHE_HOME: cache,
+    XDG_STATE_HOME: state,
+  });
+  const leads = await Promise.all(homes.map((home) => leadsTo($, home)));
+  return [...homes, ...leads.filter((lead) => lead !== null)];
+}
+
+/**
+ * What devcorner says of an ask of kind `kind` as it arrives (`ChatAsk`), in
+ * the chat this window mirrors: within `ASK_ARRIVES_MS`, past which, or with no
+ * answer, it asks as any and offers no lasting Allow.
+ */
+async function arrives($: Engine, kind: AskKind | null): Promise<Arrived> {
+  const m = mirror;
+  if (m === null) return ASKS;
+  const late = Promise.withResolvers<Arrived>();
+  const timer = $.clock.after(ASK_ARRIVES_MS, () => late.resolve(ASKS));
+  try {
+    return await Promise.race([
+      late.promise,
+      postOfChat($, m, chatAskEvent(m.thread, GENERATION, kind)).then(
+        (answer) => arrivedOf(answer),
+        () => ASKS,
+      ),
+    ]);
+  } finally {
+    timer.cancel();
+  }
+}
+
+/** Posts an event of the chat `m` mirrors, as the conversation that shows it: devcorner's answer, thrown for none, or for one that refuses it (its status `status`). */
+async function postOfChat(
+  $: Engine,
+  m: Mirror,
+  event: Record<string, unknown>,
+): Promise<unknown> {
+  const held = await tokenOf($);
+  if (!held) throw new Error("this machine is not signed in");
+  const res = await postEvent($, held.token, event, m.conversation);
+  if (res.status !== 200)
+    throw Object.assign(new Error(`status ${res.status}`), {
+      status: res.status,
+    });
+  return JSON.parse(res.text) as unknown;
+}
+
+/**
+ * The lasting Allow the page is offered with an ask, under an id no other of
+ * this window's ever had, so an answer on its way never meets another rule.
+ * None where Claude Code does not say its rules, since whether it kept one
+ * could then not be seen.
+ */
+async function offerOf(
+  $: Engine,
+  lasting: LastingAllow<unknown>,
+): Promise<LastingChoice | null> {
+  if ((await rulesNow($)) === null) return null;
+  const place = await projectFolder($);
+  if (place === null) return null;
+  return {
+    id: randomKey(),
+    covers: lasting.covers,
+    lasts: "project",
+    place,
+    rules: lasting.rules,
+  };
+}
+
+/** The folder Claude Code keeps this window's project rules in, by where the window started, which no command's `cd` moves (`projectFolders`); null where that cannot be told. */
+const projectFolder = ($: Engine): Promise<string | null> =>
+  $.session
+    .root()
+    .then((root) => projectFolders(root, (path) => lookAt($, path)))
+    .then(
+      (folders) => folders.keeps,
+      () => null,
+    );
+
+/** What stands at `path` (`Look`, ./allowed-rules.ts). */
+async function lookAt($: Engine, path: string): Promise<string | true | null> {
+  try {
+    const stat = await $.fs.stat(path, { resolve: true });
+    return stat.kind === "dir" ? true : String(await $.fs.read(path));
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
+/** Whether an error of `$.fs` says there is nothing at the path. */
+const isMissing = (error: unknown): boolean =>
+  / failed: ENOENT$/.test(errorText(error));
+
+/** The rules Claude Code has in force that allow, each with its source; null where it does not say them. */
+async function rulesNow(
+  $: Engine,
+): Promise<{ rule: string; source: string }[] | null> {
+  const now = await $.state
+    .get({ plugin: "engine", key: "rules" })
+    .then(engineValue, () => undefined);
+  return now?.rules.filter((one) => one.behavior === "allow") ?? null;
+}
+
+/** Holds a rule pressed in the chat `m` mirrors that Claude Code is about to be given, in the plugin's store first, and gives it `RULE_SEEN_MS` to be seen. */
+async function holdRule(
+  $: Engine,
+  m: Mirror,
+  id: string,
+  { rules, place }: LastingChoice,
+): Promise<void> {
+  const of = rulesOf(m);
+  of.held.set(id, { rules, place, kept: false });
+  of.said.delete(id);
+  await keepRules($, of);
+  awaitRule($, of, id);
+}
+
+/** Gives a held rule its time to be seen, counted from its newest press. */
+function awaitRule($: Engine, of: ChatRules, id: string): void {
+  of.unseen.delete(id);
+  const press = (of.presses.get(id) ?? 0) + 1;
+  of.presses.set(id, press);
+  $.clock.after(RULE_SEEN_MS, () => {
+    if (of.presses.get(id) !== press) return;
+    of.presses.delete(id);
+    if (!of.held.has(id) || of.said.has(id)) return;
+    of.unseen.add(id);
+    void sayRules($);
+  });
+}
+
+/** Says a rule pressed in the chat `m` mirrors was not kept, with nothing held here of it, once the chat shows here. */
+function loseRule($: Engine, m: Mirror, id: string): void {
+  const of = rulesOf(m);
+  if (of.held.has(id)) return;
+  of.lost.add(id);
+  void keepRules($, of);
+  void sayRules($);
+}
+
+/** Lets go of a rule held (`holdRule`) that Claude Code was not given after all, as the window left the chat `m` mirrored. */
+function dropRule($: Engine, m: Mirror, id: string): void {
+  rulesOf(m).held.delete(id);
+  loseRule($, m, id);
+}
+
+/**
+ * Says of each press of a lasting Allow among the page's `answers` to the chat
+ * `m` mirrors that its rule was not kept, where its ask waits here no more:
+ * the window left the chat, or was answered itself, as the press came.
+ */
+function losePresses($: Engine, m: Mirror, answers: unknown[]): void {
+  for (const raw of answers) {
+    const { id, answer } = (raw ?? {}) as { id?: unknown; answer?: unknown };
+    const pending =
+      mirror === m && typeof id === "string" ? asks.get(id) : undefined;
+    if (pending !== undefined && !byWindowAlone(pending.ask)) continue;
+    const read = pageAnswer(answer);
+    if (read !== null && "allow" in read && read.choice !== undefined)
+      loseRule($, m, read.choice.rule);
+  }
+}
+
+/** What the plugin's store keeps of a chat's rules (`ChatRules`), by the conversation that shows it. */
+interface StoredRules {
+  held: Record<string, HeldRule>;
+  lost: string[];
+}
+
+/** Keeps the rules held of a chat, and those to be said lost, in the plugin's store, where a copy that loads next finds them. Whether it did. */
+async function keepRules($: Engine, of: ChatRules): Promise<boolean> {
+  const kept: StoredRules = {
+    held: Object.fromEntries(of.held),
+    lost: [...of.lost],
+  };
+  try {
+    const key = heldRulesKey(
+      of.conversation ?? (await $.session.id()),
+      of.thread,
+    );
+    await (of.held.size + of.lost.size === 0
+      ? $.store.delete(key)
+      : $.store.set(key, kept));
+    return true;
+  } catch (error) {
+    $.ui.log(`the rules always allowed were not kept: ${errorText(error)}`, {
+      to: "debug",
+    });
+    return false;
+  }
+}
+
+/**
+ * As this window takes up the chat `m` mirrors: the rules it held there
+ * before it went to another, was restarted or had its plugin loaded again,
+ * each said as it stands. Those of a chat that went along from the
+ * conversation before are kept under this one from here on.
+ */
+async function rulesAgain($: Engine, m: Mirror): Promise<void> {
+  const conversation = m.conversation ?? (await $.session.id());
+  const kept = (await $.store
+    .get(heldRulesKey(conversation, m.thread))
+    .catch(() => undefined)) as StoredRules | undefined;
+  if (mirror !== m) return;
+  const of = rulesOf(m);
+  for (const [id, one] of Object.entries(kept?.held ?? {}))
+    if (!of.held.has(id)) of.held.set(id, one);
+  for (const id of kept?.lost ?? []) of.lost.add(id);
+  const before = of.conversation;
+  of.conversation = conversation;
+  for (const id of of.held.keys()) {
+    of.said.delete(id);
+    // Claude Code may still be reading the settings of the conversation it
+    // goes to, or of the one this copy loads in.
+    awaitRule($, of, id);
+  }
+  void sayRules($);
+  if (before === null || before === conversation) return;
+  if (!(await keepRules($, of))) return;
+  await $.store.delete(heldRulesKey(before, m.thread)).catch(() => undefined);
+}
+
+/**
+ * Tells devcorner how the rules pressed in the chat this window mirrors stand
+ * by Claude Code's own list (`ChatRules`), one word at a time, and lets go of
+ * those it lists nowhere. A word that did not reach it is said again.
+ */
+function sayRules($: Engine): Promise<void> {
+  rulesMoved = true;
+  rulesSaying ??= (async () => {
+    try {
+      while (rulesMoved) {
+        rulesMoved = false;
+        if (await sayRulesOnce($)) continue;
+        $.clock.after(RULES_AGAIN_MS, () => void sayRules($));
+      }
+    } finally {
+      rulesSaying = null;
+    }
+  })();
+  return rulesSaying;
+}
+
+/** Whether devcorner was told, or there was nothing to tell. */
+async function sayRulesOnce($: Engine): Promise<boolean> {
+  const m = mirror;
+  const of = m === null ? undefined : chatRules.get(m.thread);
+  if (m === null || of === undefined || of.held.size + of.lost.size === 0)
+    return true;
+  const [now, root] = await Promise.all([
+    rulesNow($),
+    $.session.root().catch(() => null),
+  ]);
+  // The window left the chat meanwhile: what was read may be of the
+  // conversation it went to. Said once it shows the chat again (`rulesAgain`).
+  if (mirror !== m) return true;
+  const has = (one: HeldRule) =>
+    now !== null &&
+    one.rules.every((rule) =>
+      now.some((held) => held.rule === rule && held.source === KEPT_SOURCE),
+    );
+  // One pressed again since, or told of again as this copy loaded, is held.
+  const lost = [...of.lost].filter((id) => !of.held.has(id));
+  const said = { kept: [], lost, gone: [] } as Record<
+    "kept" | "lost" | "gone",
+    string[]
+  >;
+  for (const [id, one] of of.held) {
+    if (has(one)) {
+      if (!of.said.has(id)) said.kept.push(id);
+    } else if (now !== null && (of.said.has(id) || of.unseen.has(id)))
+      said[one.kept ? "gone" : "lost"].push(id);
+  }
+  if (Object.values(said).every((ids) => ids.length === 0)) return true;
+  let unlisted: unknown;
+  try {
+    const answer = await postOfChat(
+      $,
+      m,
+      chatRulesEvent(m.thread, GENERATION, said),
+    );
+    unlisted = (answer as { unlisted?: unknown } | null)?.unlisted;
+  } catch (error) {
+    $.ui.log(`the rules always allowed were not said: ${errorText(error)}`, {
+      to: "debug",
+    });
+    // Refused, as from a window that lost the chat, it would be again.
+    const { status } = error as { status?: number };
+    return status !== undefined && status >= 400 && status < 500;
+  }
+  for (const id of said.kept) {
+    const one = of.held.get(id);
+    if (one === undefined) continue;
+    one.kept = true;
+    of.said.add(id);
+  }
+  for (const id of [...said.lost, ...said.gone]) {
+    of.lost.delete(id);
+    of.unseen.delete(id);
+    of.said.delete(id);
+    // Pressed again meanwhile, it waits to be seen anew.
+    if (!of.presses.has(id)) of.held.delete(id);
+  }
+  for (const id of Array.isArray(unlisted) ? unlisted : []) {
+    const one = of.held.get(id as string);
+    if (one === undefined) continue;
+    of.held.delete(id as string);
+    of.said.delete(id as string);
+    // Taken back, and allowed again in another chat since: that one's.
+    const another = [...chatRules.values()].some((chat) =>
+      [...chat.held.values()].some(
+        (other) =>
+          other.place === one.place &&
+          other.rules.some((rule) => one.rules.includes(rule)),
+      ),
+    );
+    if (!another) await letGo($, one, root);
+  }
+  await keepRules($, of);
+  return true;
+}
+
+/**
+ * Takes a rule devcorner lists nowhere out of the settings Claude Code may
+ * have kept it in, those of every folder it reads a rule of the project from:
+ * by where the window started in the rule's own conversation (`root`), since
+ * the one it runs by now may be of another project.
+ */
+async function letGo(
+  $: Engine,
+  one: HeldRule,
+  root: string | null,
+): Promise<void> {
+  const from = [one.place, root ?? one.place];
+  const folders = await Promise.all(
+    from.map((folder) =>
+      projectFolders(folder, (path) => lookAt($, path)).then(
+        ({ reads }) => reads,
+        () => [folder],
+      ),
+    ),
+  );
+  for (const folder of new Set(folders.flat()))
+    await letGoIn($, `${folder}/.claude/settings.local.json`, one.rules);
+}
+
+/** Takes `rules` out of the settings `file`, every other byte left as it was, until they stay out of it; one that is not there holds none. */
+async function letGoIn(
+  $: Engine,
+  file: string,
+  rules: string[],
+): Promise<void> {
+  let failed: unknown;
+  for (let tries = 0; tries < LET_GO_TRIES; tries++) {
+    failed = undefined;
+    try {
+      if (tries > 0) await $.clock.sleep(ASK_LOOK_MS);
+      const stat = await $.fs.stat(file, { resolve: true });
+      const at = stat.realPath ?? file;
+      const text = String(await $.fs.read(at));
+      const next = withoutAllowed(text, rules);
+      if (next === null) throw new Error("it is not in a form this edits");
+      // A save of Claude Code's own under way may bring it back.
+      if (next === text) {
+        if (tries > 0) return;
+      } else await $.fs.write(at, next, { ifVersion: stat.version });
+    } catch (error) {
+      if (isMissing(error) && tries > 0) return;
+      // One refused for a save made since it was read is read again.
+      failed = error;
+    }
+  }
+  if (failed !== undefined)
+    $.ui.log(
+      `devcorner took back a rule you allowed from its page, and it could not be removed from ${file}: ${errorText(failed)}. Remove it there: ${rules.join(", ")}`,
+    );
 }
 
 // ---- What holds a window chat's turn ----
@@ -12233,6 +12921,7 @@ async function mirrorOpened(
     unsent: [],
     lookTries: 0,
   };
+  const showing = mirror;
   // A hold put off before (one that failed or answered at once while no chat
   // was mirrored) would put off the chat's, which is what keeps it online.
   holdAfter = 0;
@@ -12252,6 +12941,7 @@ async function mirrorOpened(
   })).catch(() => undefined);
   if (began) await instructWindow($, id);
   void postKeptShells($, id).catch(() => undefined);
+  void rulesAgain($, showing).catch(() => undefined);
   // One look, whether or not the opening's answer named any words. devcorner
   // hands a chat's words in the answer of every post until a turn of the
   // window takes them, and a window's opening is often the first post after
@@ -15081,6 +15771,8 @@ export const register: Register = (on) => {
       asked: false,
       readOnly: false,
       removal: false,
+      ordinary: false,
+      runs: false,
     };
     callsUnderWay.push(call);
     try {
@@ -15088,36 +15780,41 @@ export const register: Register = (on) => {
       // The call ran or was refused as whoever answered first said: the
       // page, when its answer is what came of it, else the window.
       const allowed = ran.deny === undefined && ran.isError !== true;
-      const page = pageAllowed.get(call.id);
-      pageAllowed.delete(call.id);
+      const given = hookAnswers.get(call.id);
+      hookAnswers.delete(call.id);
       // A plan's call ends approved or not: whoever answered, it says which.
       const ask = asks.get(call.id)?.ask;
       closeAsk(
         $,
         call.id,
-        !allowed && page !== false && REFUSED_BY_CHECK.test(ran.text ?? "")
+        !allowed &&
+          given?.allow !== false &&
+          REFUSED_BY_CHECK.test(ran.text ?? "")
           ? "refused"
-          : {
-              by: page === allowed ? "page" : "window",
-              said:
-                ask?.kind === "plan" || allowed || page === false
-                  ? allowWords(ask, allowed)
-                  : "",
-            },
+          : given?.allow === allowed
+            ? { by: given.by, said: given.said }
+            : {
+                by: "window",
+                said:
+                  ask?.kind === "plan" || allowed || given?.allow === false
+                    ? allowWords(ask, allowed)
+                    : "",
+              },
       );
       return ran;
     } finally {
       const at = callsUnderWay.indexOf(call);
       if (at !== -1) callsUnderWay.splice(at, 1);
-      pageAllowed.delete(call.id);
+      hookAnswers.delete(call.id);
       closeAsk($, call.id, "expired");
     }
   });
 
   // What Claude Code itself decides of a call before its permission is asked,
   // heard and handed up as it came: whether it holds the call read-only, and
-  // its removal check, which says so in the ask's reason (`removalCheck`). An
-  // ask a rule of the person's makes (`rule`) is none of that check's.
+  // its removal check, which says so in the ask's reason (`removalCheck`), or
+  // asks only because nothing allows it yet (`isOrdinary`). An ask a rule of
+  // the person's makes (`rule`) is neither.
   on("tool.check", async ($, e, next) => {
     const said = await next(e);
     const call = callsUnderWay.find((one) => one.id === e.tool_use_id);
@@ -15127,6 +15824,7 @@ export const register: Register = (on) => {
         said.decision === "ask" &&
         said.rule === undefined &&
         REMOVAL_REASON.test(said.reason ?? "");
+      call.ordinary = !call.removal && isOrdinary(said);
     }
     return said;
   }).catch(($, e, next) => next(e));
@@ -15161,16 +15859,16 @@ export const register: Register = (on) => {
     if (plan === null || (plan !== undefined && e.agent_id !== undefined))
       return next(e);
     // The session this window runs, read before anything waits: an ask
-    // opened here belongs to it, whatever chat the mirror moves to.
+    // opened here belongs to it, whatever chat the mirror moves to. And the
+    // window's stay in its conversation (`Stay`): one it left meanwhile is
+    // asked, answered and kept in no other's chat.
     const background = mirror.background;
+    const of = stay;
     const settled = await next(e);
     if (settled.decision !== undefined) return settled;
     // Its call: of the same tool and agent, with the same input, or the one
     // such call when a hook beneath rewrote the input it asks for.
     const agent = e.agent_id ?? null;
-    // The main loop asks only in a turn of its own, which a window that
-    // began mirroring mid-turn does not mirror: such an ask stays here.
-    if (agent !== null) await beginAskTurn($);
     const input = inputKey(e.tool_input);
     const alike = callsUnderWay.filter(
       (one) => !one.asked && one.tool === e.tool_name && one.agent === agent,
@@ -15191,19 +15889,76 @@ export const register: Register = (on) => {
     );
     const untaken =
       plan === undefined && ignoresAllow(judged, e.permission_mode);
+    // What the ask comes to by its person's own settings, before anyone is
+    // asked: devcorner reads them as it arrives, so none is kept here.
+    const asked = { ...e, tool: e.tool_name, server: e.mcp_server };
+    const ran = call?.runs;
+    const from = await askedFrom($, e.cwd);
+    const file = await askedFile($, e.tool_name, e.tool_input, from);
+    const kind =
+      plan !== undefined || untaken || call?.ordinary !== true
+        ? null
+        : await askKind($, asked, file);
+    const lasting =
+      plan !== undefined || untaken || call?.ordinary !== true
+        ? null
+        : lastingOf(e.permission_suggestions, e.mcp_server);
+    const arrived =
+      kind === null && lasting === null ? ASKS : await arrives($, kind);
+    // Answered in the window meanwhile, it is asked nowhere else.
+    if (
+      of !== stay ||
+      (call !== undefined &&
+        (call.runs !== ran ||
+          !callsUnderWay.includes(call) ||
+          next.signal.aborted))
+    )
+      return settled;
+    const words = {
+      ...askedOf(e.tool_name, e.tool_input, file),
+      ...askWords(
+        {
+          ...asked,
+          input: e.tool_input,
+          folder: from.at === null ? null : { at: from.at, root: from.root },
+        },
+        shortArgs(e.tool_input),
+      ),
+    };
+    if (arrived.allow) {
+      // Said for its line on the page alone, which no answer reaches.
+      void openAsk(
+        $,
+        id,
+        { kind: "permission", tool: e.tool_name, ...words, windowOnly: true },
+        agent,
+      );
+      hookAnswers.set(id, { allow: true, by: "settings", said: "Allowed" });
+      return { ...settled, decision: { behavior: "allow" as const } };
+    }
+    // The main loop asks only in a turn of its own, which a window that
+    // began mirroring mid-turn does not mirror: such an ask stays here.
+    if (agent !== null) await beginAskTurn($);
     const inWindow = agent !== null && background !== true;
     const unseen = !untaken && inWindow && (await windowUnseen($));
     const windowOnly = untaken || (inWindow && !unseen);
+    const choice =
+      windowOnly || lasting === null || !arrived.keeps
+        ? null
+        : await offerOf($, lasting);
+    if (of !== stay) return settled;
     const ask: Ask =
       plan === undefined
         ? {
             kind: "permission",
             tool: e.tool_name,
-            label: toolLabel(JSON.stringify(e.tool_input ?? null)),
+            ...words,
             windowOnly,
             ...(check === undefined ? {} : { check }),
+            ...(choice === null ? {} : { choices: [choice] }),
           }
         : { kind: "plan", plan, windowOnly: false };
+    const chat = mirror;
     const page = openAsk($, id, ask, agent);
     if (call === undefined && asks.has(id)) looseAsks.add(id);
     // Its dialog shows once this returns; its call's run or end, or its agent's
@@ -15223,25 +15978,44 @@ export const register: Register = (on) => {
     const answer = await coverWait($, page);
     cap?.cancel();
     await letGoUnseen($, id);
-    if (answer === null) return settled;
+    if (answer === null || chat === null) return settled;
     if (!("allow" in answer)) {
       closeAsk($, id, "expired");
       return settled;
     }
+    // The rule is the one held here under the choice's id, never one the
+    // answer brings: an id this ask did not offer allows the call alone.
+    const pressed = answer.choice;
+    const keeps =
+      pressed !== undefined && pressed.id === choice?.id ? lasting : null;
+    if (pressed !== undefined) {
+      if (keeps === null) loseRule($, chat, pressed.rule);
+      else await holdRule($, chat, pressed.rule, choice!);
+    }
+    // The window left the chat as its answer came: Claude Code is given none
+    // of it.
+    if (mirror !== chat) {
+      if (keeps !== null) dropRule($, chat, pressed!.rule);
+      return settled;
+    }
+    const said =
+      keeps === null ? allowWords(ask, answer.allow) : "Always allowed";
     // Claude Code takes the first answer, the dialog's or this one, and
     // says not which: the call's run tells, or its end for one denied,
     // unless no call was found.
-    if (call === undefined)
-      closeAsk($, id, { by: "page", said: allowWords(ask, answer.allow) });
+    if (call === undefined) closeAsk($, id, { by: "page", said });
     else {
-      pageAllowed.set(id, answer.allow);
+      hookAnswers.set(id, { allow: answer.allow, by: "page", said });
       if (answer.allow) $.clock.after(ALLOW_RUNS_MS, () => allowIgnored($, id));
     }
     return {
       ...settled,
       decision: answer.allow
         ? plan === undefined
-          ? { behavior: "allow" as const }
+          ? {
+              behavior: "allow" as const,
+              ...(keeps === null ? {} : { updatedPermissions: keeps.updates }),
+            }
           : {
               behavior: "allow" as const,
               // A plan is its person's own to approve, so Claude Code
@@ -15257,6 +16031,14 @@ export const register: Register = (on) => {
                 : KEEP_PLANNING,
           },
     };
+  });
+
+  // The rules in force, which the engine says as they change, whoever changed
+  // them: one kept from the page is seen there, and one taken back is gone.
+  on("state.set", { plugin: "engine", key: "rules" }, async ($, e, next) => {
+    const ran = await next(e);
+    void sayRules($);
+    return ran;
   });
 
   // The terminal's focus, which the engine says as it changes: a window that
