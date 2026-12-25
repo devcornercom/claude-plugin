@@ -10,7 +10,14 @@ import type {
   TurnStepChunk,
 } from "claude-code";
 
-import type { SignIn, Status, StatusLight, StatusPaste } from "../types";
+import type {
+  Owed,
+  SignIn,
+  Status,
+  StatusLight,
+  StatusPaste,
+  TypedPageWords,
+} from "../types";
 import { DEVCORNER_TOOL, SESSION_TOOL } from "./session-tools";
 import {
   PAGE_FILE_SCRIPT,
@@ -178,6 +185,8 @@ const rejoining = atom(
   null,
 );
 const arrival = atom({ plugin: "devcorner", key: "arrival" } as const, null);
+const openedAt = atom({ plugin: "devcorner", key: "openedAt" } as const, null);
+const owed = atom({ plugin: "devcorner", key: "owed" } as const, null);
 const unseenAsk = atom(
   { plugin: "devcorner", key: "unseenAsk" } as const,
   null,
@@ -4413,6 +4422,9 @@ async function superseded($: Engine): Promise<boolean> {
     leaveMirror();
     mirror = null;
   }
+  // That copy sends what they owed (`takeOwed`).
+  for (const left of leftOwing.values()) left.retry?.cancel();
+  leftOwing.clear();
   return true;
 }
 
@@ -4433,16 +4445,46 @@ async function windowKeyOf($: Engine): Promise<string> {
 }
 
 /**
+ * When the window came to the conversation of its stay `of` (`Stay.openedAt`),
+ * taken as it is first asked for, or `asked`, when devcorner opened a chat
+ * here that its person asked for. Its atom hands it to the copy a reload
+ * loads, which came to it no later.
+ */
+async function openedAtOf(
+  $: Engine,
+  of: Stay,
+  asked?: number,
+): Promise<number> {
+  const now = await $.clock.now();
+  const at = (of.openedAt = asked ?? of.openedAt ?? now);
+  if (of === stay) await update($, openedAt, () => at).catch(() => {});
+  return at;
+}
+
+/**
  * What a window chat's opening or rejoin binds the chat to: this copy of the
  * plugin and this window's own key, so devcorner counts no other copy for
  * it and takes the chat back when this window comes back under a new
- * conversation.
+ * conversation; and when the window came to its conversation, by which
+ * devcorner says which of two windows on one has the chat (src/hub/
+ * laptop-chats.ts `laterWindow`).
  */
 async function boundTo(
   $: Engine,
-): Promise<{ generation: string; windowKey: string }> {
-  return { generation: GENERATION, windowKey: await windowKeyOf($) };
+  of: Stay,
+): Promise<{ generation: string; windowKey: string; openedAt: number }> {
+  return {
+    generation: GENERATION,
+    windowKey: await windowKeyOf($),
+    openedAt: await openedAtOf($, of),
+  };
 }
+
+/** `boundTo` of a chat its person asks for in this window now, as if they came to its conversation now: kept once devcorner opened it (`openedAtOf`). */
+const boundNow = async ($: Engine, of: Stay) => ({
+  ...(await boundTo($, of)),
+  openedAt: await $.clock.now(),
+});
 
 /**
  * What a held request says of the window chat this window mirrors: this
@@ -5485,6 +5527,8 @@ export type PageAnswer =
 interface Mirror {
   /** The conversation that shows the chat (`Stay.conversation`), which each of its posts names. */
   conversation: string | null;
+  /** The copy of the plugin devcorner has the chat bound to (`GENERATION`), which each of its posts names: this one, but for posts a copy before it left (`takeOwed`). */
+  generation: string;
   /** The chat, as the person is shown it (me-k3). */
   thread: string;
   /**
@@ -5569,6 +5613,163 @@ interface Mirror {
 }
 
 let mirror: Mirror | null = null;
+
+/** A mirror of chat `thread` as `conversation` shows it, bound to the copy `generation`, with no turn yet. */
+const newMirror = (
+  conversation: string | null,
+  thread: string,
+  generation: string,
+): Mirror => ({
+  conversation,
+  generation,
+  thread,
+  background: null,
+  turn: null,
+  key: null,
+  part: 0,
+  next: null,
+  begin: null,
+  parts: [],
+  join: [],
+  tools: [],
+  steps: [],
+  said: [],
+  open: null,
+  blocks: 0,
+  tool: null,
+  posted: 0,
+  tasksSent: "[]",
+  commandsSent: null,
+  runningSent: null,
+  taken: null,
+  holdsSent: null,
+  modelTaken: null,
+  servedSaid: null,
+  sending: Promise.resolve(),
+  unsent: [],
+  lookTries: 0,
+});
+
+/**
+ * What the window still owes its chats' pages.
+ *
+ * A message of the page typed in waits in Claude Code's hands until its turn
+ * begins, and a turn's posts wait in this copy's until devcorner answered
+ * them. A switch (`Stay`) or a reload may come first. Then the message is
+ * still asked once, in a conversation with its chat, and each post still
+ * reaches the chat it is of:
+ *
+ * - The words typed in stay known (`typedFromPage`) through both.
+ * - The posts of a chat the window left (`leftOwing`) go on as they were, under
+ *   the conversation and the copy devcorner has that chat bound to, saying
+ *   nothing of the window, which shows another conversation now. Once the
+ *   window shows the chat again, its mirror sends them first
+ *   (`mirrorOpened`).
+ * - Both are kept in `$.state` (`keepOwed`), all that a reload leaves of this
+ *   copy, where the next one takes them over (`takeOwed`).
+ */
+const leftOwing = new Map<string, Mirror>();
+
+/** Whether a mirror's posts still go: the window shows its chat, or left it with some to send. */
+const owes = (m: Mirror): boolean =>
+  mirror === m || leftOwing.get(m.thread) === m;
+
+/** Whether this copy's `owed` holds anything, so a copy that owes nothing writes nothing. */
+let owedKept = false;
+
+/** What this copy owes now, as `owed` keeps it: a turn's beginning not posted yet too, since the page's words it took are handed again until devcorner has it; and what is said of a page's command that runs, should a reload end this copy first (`cutOff`). */
+function owing(): Owed {
+  const command = commandFromPage;
+  const cutOff =
+    command === null ||
+    command.typed.prompt !== "" ||
+    commandTurnsBegun.has(command.typed.keys[0]!)
+      ? null
+      : command.cutOff;
+  const mirrors = [...leftOwing.values(), ...(mirror === null ? [] : [mirror])];
+  return {
+    by: GENERATION,
+    typed: typedFromPage,
+    posts: mirrors
+      .map((m) => ({
+        thread: m.thread,
+        conversation: m.conversation,
+        generation: m.generation,
+        unsent: [
+          ...m.unsent,
+          ...(m.begin === null || m.key === null
+            ? []
+            : [{ ...payloadOf(m, m.key), begin: m.begin }]),
+          ...(mirror === m && cutOff?.thread === m.thread ? [cutOff] : []),
+        ],
+      }))
+      .filter((one) => one.unsent.length > 0),
+  };
+}
+
+const owesNothing = (one: Owed): boolean =>
+  one.typed === null && one.posts.length === 0;
+
+/**
+ * Keeps what this copy owes in `$.state`. Whether this copy is still the one
+ * to act on it: false once a newer one took it over, which then types the
+ * page's words and sends the posts itself. Both go through one value, so
+ * exactly one of the two copies does.
+ */
+async function keepOwed($: Engine): Promise<boolean> {
+  if (!owedKept && owesNothing(owing())) return true;
+  try {
+    const kept = await update($, owed, (was) =>
+      was !== null && was.by !== GENERATION ? was : owing(),
+    );
+    if (kept?.by !== GENERATION) return false;
+    owedKept = !owesNothing(kept);
+  } catch (error) {
+    $.ui.log(
+      `devcorner could not keep what this window owes its chats: ${errorText(error)}`,
+      { to: "debug" },
+    );
+  }
+  return true;
+}
+
+/**
+ * Takes over, as this copy loads, what the one before owed: its words typed
+ * in are waited for as this copy's own, and its posts go at once, each a
+ * copy of one that may be on its way still, which devcorner takes once.
+ */
+async function takeOwed($: Engine): Promise<void> {
+  let left = null as Owed | null;
+  await update($, owed, (was) => {
+    left = was;
+    return { typed: null, posts: [], ...was, by: GENERATION };
+  }).catch((error: unknown) =>
+    $.ui.log(
+      `devcorner could not read what this window owes its chats: ${errorText(error)}`,
+      { to: "debug" },
+    ),
+  );
+  if (left === null || left.by === GENERATION) return;
+  owedKept = true;
+  if (left.typed !== null && typedFromPage === null) {
+    typedFromPage = { ...left.typed };
+    wokeAt = typedFromPage.since;
+  }
+  for (const { conversation, thread, generation, unsent } of left.posts) {
+    if (leftOwing.has(thread)) continue;
+    const m = newMirror(conversation, thread, generation);
+    m.unsent = (unsent as MirrorPayload[]).map((payload) => ({ ...payload }));
+    leftOwing.set(thread, m);
+    void mirrorPost($, { retry: true, of: m }).catch(() => undefined);
+  }
+}
+
+/** The one read of what a copy before this one owed, which every hook that needs it waits for: a reload does not hold the next prompt until `session.start` returned. */
+let owedTaken: Promise<void> | null = null;
+
+/** Whether this copy loaded in the place of another (`session.start`), whose last requests may still reach devcorner after this one's: its mirror looks once more (`mirrorOpened`). */
+let replacedOne = false;
+
 /**
  * The window's stay in one conversation: all that a switch to another
  * (`/clear`, `/resume`, `/branch`), a load of the plugin or a reload owns, in
@@ -5606,6 +5807,14 @@ interface Stay {
   beginning: Promise<void> | null;
   /** Whether a turn of it tried to take its chat back (`rejoinForTurn`). */
   tried: boolean;
+  /** How many times it took its chat back from an earlier request of this window's (`takeChatBack`). */
+  tookBack: number;
+  /**
+   * When the window came to it, or its person asked for its chat here (ms); 0
+   * where the copy a reload replaced did not keep it. Null until it is asked
+   * for (`openedAtOf`).
+   */
+  openedAt: number | null;
 }
 
 /** A stay just named or ended into, with nothing done yet. */
@@ -5620,6 +5829,8 @@ const newStay = (
   settled: false,
   beginning: null,
   tried: false,
+  tookBack: 0,
+  openedAt: null,
 });
 
 /** The window's stay now. */
@@ -5646,18 +5857,6 @@ const exchanges: { from: "person" | "window"; text: string }[] = [];
  * rather than hold them for the window's life.
  */
 let typedFromPage: TypedPageWords | null = null;
-interface TypedPageWords {
-  keys: string[];
-  /** The chat whose page they were said on: a conversation with another is never asked them (`forAnotherChat`). */
-  thread: string | null;
-  text: string;
-  /** The words as submitted, the prompt its turn begins with; "" for a command until its prompt is handed over. */
-  prompt: string;
-  /** The page's command, by the name the window lists it by, once its prompt is handed over (`runInWindow`); null before that and for words typed in. */
-  command: string | null;
-  /** When the words were typed in (`WAKE_SETTLE_MS` bounds their hold). */
-  since: number;
-}
 
 /**
  * Whether the turn a prompt began is the one the page's words were submitted
@@ -7523,7 +7722,26 @@ interface MirrorPayload {
   reply: string;
   /** How many of its retries failed once its turn was over. */
   tries: number;
+  /** Set once devcorner took it, or refused it for good. */
+  taken?: true;
+  /** The store's key of what is kept until then, a page's shell line (`shellKeptKey`); never sent. */
+  kept?: string;
 }
+
+/** A post of `m`'s that carries nothing, for the turn devcorner keeps under `turn`, or for none. */
+const payloadOf = (m: Mirror, turn: string | null): MirrorPayload => ({
+  thread: m.thread,
+  turn,
+  of: turn === null ? null : m.turn,
+  begin: null,
+  parts: [],
+  join: [],
+  held: {},
+  post: turn === null ? 0 : m.posted,
+  end: null,
+  reply: "",
+  tries: 0,
+});
 
 /** A turn Claude Code ended signed out, as its end tells devcorner (src/hub/laptop-sign-ins.ts `TurnFailure`): `said`, what it had answered before. */
 interface MirrorFailure {
@@ -7552,7 +7770,8 @@ const carries = (payload: MirrorPayload) =>
  * and goes before anything after it, with the next post that has something
  * new or at its retry (`retry`): so a turn's posts reach devcorner in their
  * order, each once by its number. With `whole`, it sends that post, a turn
- * begun and ended in one (`commandTurn`), in the same order.
+ * begun and ended in one (`commandTurn`), in the same order. With `of`, it is
+ * a post of that mirror's, which the window may have left (`leftOwing`).
  */
 async function mirrorPost(
   $: Engine,
@@ -7573,9 +7792,10 @@ async function mirrorPost(
     holds?: boolean;
     /** A post of the turn under way that the page asked for (`heardPage`): one that carries nothing and fails is asked again, as a look is. */
     told?: boolean;
+    of?: Mirror;
   },
 ): Promise<void> {
-  const m = mirror;
+  const m = what.of ?? mirror;
   if (m === null) return;
   // A look carries no parts, so the batch under way still goes.
   if (!what.look) {
@@ -7589,14 +7809,11 @@ async function mirrorPost(
     const begin = turn === null ? null : m.begin;
     const join = turn === null ? [] : m.join.splice(0);
     const payload: MirrorPayload = {
-      thread: m.thread,
-      turn,
-      of: turn === null ? null : m.turn,
+      ...payloadOf(m, turn),
       begin,
       parts,
       join,
       held: heldFor([...(begin?.took ?? []), ...join]),
-      post: turn === null ? 0 : m.posted,
       // An end goes with the turn's last parts.
       end:
         what.end && turn !== null && m.parts.length === 0
@@ -7610,7 +7827,6 @@ async function mirrorPost(
             }
           : null,
       reply: what.reply ?? what.end?.text ?? "",
-      tries: 0,
     };
     if (turn !== null) m.begin = null;
     return payload;
@@ -7626,6 +7842,13 @@ async function mirrorPost(
     if (payload.end !== null || payload.turn === null) break;
   }
   m.unsent.push(...ending);
+  // Kept before devcorner has it: a switch or a reload may come next.
+  if (ending.length > 0) void keepOwed($);
+  // The window shows the chat again meanwhile: its mirror there sends these.
+  if (!owes(m)) {
+    if (mirror?.unsent === m.unsent) await mirrorPost($, { retry: true });
+    return;
+  }
   const sent = m.sending.then(async () => {
     // Behind posts that failed, a post with nothing new (a look, a beat)
     // waits for their retry.
@@ -7644,7 +7867,8 @@ async function mirrorPost(
       return;
     }
     if (!(await sendUnsent($, m, what.retry === true))) return;
-    if (ending.length > 0) return;
+    // Of a chat the window left, only what it owes goes.
+    if (ending.length > 0 || mirror !== m) return;
     if (what.holds && m.holdsSent === (pageHeld !== null)) return;
     let payload = build();
     if (!carries(payload)) {
@@ -7707,19 +7931,24 @@ async function sendUnsent(
   m: Mirror,
   retry: boolean,
 ): Promise<boolean> {
+  let went = true;
   while (m.unsent.length > 0) {
-    if (mirror !== m) return false;
+    if (!owes(m)) return false;
     const payload = m.unsent[0]!;
     if (await sendMirror($, m, payload)) {
       m.unsent.shift();
       continue;
     }
+    // The window shows the chat again: its mirror there has these posts.
+    if (!owes(m)) return false;
     if (
       retry &&
       (payload.of === null || payload.of !== m.turn) &&
       ++payload.tries >= MIRROR_END_TRIES
-    )
+    ) {
       m.unsent.shift();
+      went = false;
+    }
     const waits =
       m.unsent.length > 0 ||
       m.begin !== null ||
@@ -7728,20 +7957,23 @@ async function sendUnsent(
     // A look the page asked for waited behind the post given up
     // (`mirrorPost`), and nothing sends it now.
     if (!waits && mirror === m) await leaveSockets($);
-    if (waits && mirror === m && m.retry === undefined)
+    if (!waits) break;
+    if (m.retry === undefined)
       noteTrail(
         $,
         "post",
         `again in ${mirrorRetryMs(m.unsent[0])} ms, ${m.unsent.length} not sent`,
       );
-    if (waits && mirror === m)
-      m.retry ??= $.clock.after(mirrorRetryMs(m.unsent[0]), () => {
-        m.retry = undefined;
-        if (mirror === m) void mirrorPost($, { retry: true });
-      });
+    m.retry ??= $.clock.after(mirrorRetryMs(m.unsent[0]), () => {
+      m.retry = undefined;
+      if (owes(m)) void mirrorPost($, { retry: true, of: m });
+    });
     return false;
   }
-  return true;
+  if (leftOwing.get(m.thread) === m && m.turn === null)
+    leftOwing.delete(m.thread);
+  void keepOwed($);
+  return went;
 }
 
 /** Sends one post and acts on its answer, the row saying whether it went. Whether devcorner answered it: taken, or refused for a chat this window no longer holds. */
@@ -7870,20 +8102,27 @@ async function postMirror(
           .then((now) => ` in ${now - began} ms`)
           .catch(() => "");
   try {
-    const says = await saysOfWindow($, m, payload);
+    // The window says nothing of itself for a chat it left: what it runs, and
+    // on what, is another conversation's.
+    const says = mirror === m ? await saysOfWindow($, m, payload) : {};
     // Read after what the post says of the window, whose read of its asks
     // may count one.
     const asksSent = speedAsks;
-    const holds = pageHeld !== null;
+    const holds = mirror === m && pageHeld !== null;
     const traced = traceSaid(began);
     const res = await postEvent(
       $,
       held.token,
-      chatPartsEvent(payload, holds, GENERATION, { ...says, ...traced }),
+      chatPartsEvent(payload, holds, m.generation, { ...says, ...traced }),
       m.conversation,
     );
     if (res.status !== 200)
       noteTrail($, kind, `status ${res.status}${await took()}`);
+    if ([200, 400, 413].includes(res.status)) {
+      payload.taken = true;
+      if (payload.kept !== undefined)
+        void $.store.delete(payload.kept).catch(() => undefined);
+    }
     // devcorner refused the post itself (its shape, its size): it would
     // refuse it again, so it is not tried again and held ahead of the posts
     // after it. A turn's end lost so is said on the page (`mirrorSaid`).
@@ -7909,13 +8148,27 @@ async function postMirror(
       // end's retry, refused once the newer copy took the chat back, would
       // otherwise clear that row and say the window no longer mirrors.
       if (await superseded($)) return true;
+      const elsewhere =
+        body.code === "laptop-detached" || body.code === "laptop-superseded";
+      // Bound to another conversation, or to another copy: this window's
+      // own, where a request it sent before is why. Then the chat is taken
+      // back, and the post goes again; one of a chat the window left is tried
+      // again meanwhile, for the rejoin that names its conversation
+      // (`mirrorOpened`).
+      if (elsewhere && mirror === m) {
+        const back = await takeChatBack($, m);
+        if (back === "taken") return await postMirror($, m, payload);
+        if (back === "unanswered") return false;
+        if (back.refused !== null) body.error = back.refused;
+      }
+      if (elsewhere && mirror !== m) return false;
       if (mirror === m) {
         const under = m.turn;
         const why = typeof body.error === "string" ? body.error : null;
-        // This copy is the window's newest, yet another copy holds the
+        // This copy is the window's newest, yet another window has the
         // chat: said, and kept for a restart's rejoin.
         if (body.code === "laptop-superseded") {
-          stopMirror($, why);
+          stopMirror($, why, true);
           return true;
         }
         // Its person moved this chat to devcorner and told the window to stop
@@ -7923,7 +8176,7 @@ async function postMirror(
         // the mirror.
         if (body.code === "laptop-stopped") stopForMove($, why, undefined);
         else {
-          stopMirror($, why);
+          stopMirror($, why, elsewhere);
           // The conversation has none now, unless another window took its
           // chat, which is its own still (`rejoinMirror`).
           if (body.code !== "laptop-detached")
@@ -8055,6 +8308,44 @@ async function postMirror(
     noteTrail($, kind, `failed: ${why}${await took()}`);
     return false;
   }
+}
+
+/**
+ * Takes the chat back that this window shows, once a post of it was refused
+ * as bound to another conversation or another copy of the plugin. devcorner
+ * takes a window's requests in the order they reach it, so a rejoin sent
+ * before the window's last (by the copy a reload replaced, or for a
+ * conversation it left) and heard after it takes the chat from the
+ * conversation that shows it. "taken" once devcorner has it bound here again;
+ * "unanswered" when it could not be asked, or the window left the chat
+ * meanwhile; `refused` when it is not this window's to take, with why:
+ * devcorner knows by what a rejoin says of the window (`boundTo`) that another
+ * has the chat, or it was taken back `MIRROR_TRIES` times already.
+ */
+async function takeChatBack(
+  $: Engine,
+  m: Mirror,
+): Promise<"taken" | "unanswered" | { refused: string | null }> {
+  const of = stay;
+  if (of.tookBack >= MIRROR_TRIES) return { refused: null };
+  const { event } = await rejoinAsk($, of, m.thread, false);
+  if (mirror !== m || of !== stay) return "unanswered";
+  const posted = await askRejoin($, of, m.thread, event, m.conversation);
+  if (mirror !== m || typeof posted === "string") return "unanswered";
+  if (posted.status === 409) {
+    const { error } = (posted.body ?? {}) as { error?: unknown };
+    return { refused: typeof error === "string" ? error : null };
+  }
+  if (posted.status !== 200) return "unanswered";
+  of.tookBack += 1;
+  // What hears for the window was told to the copy or the conversation the
+  // chat was bound to: it begins again, as at the chat's opening.
+  const starting = listener !== null && listener.running !== true;
+  stopListening();
+  if (!starting && (await draws($).catch(() => false))) askIn($, 0, true);
+  // A word of the chat's rules refused meanwhile counts as said.
+  void sayRules($);
+  return "taken";
 }
 
 /**
@@ -8418,11 +8709,18 @@ function leaveMirror(): void {
   failedTurn = null;
 }
 
-/** Stops mirroring this window, saying why when devcorner did. */
-function stopMirror($: Engine, why: string | null): void {
+/**
+ * Stops mirroring this window, saying why when devcorner did. With
+ * `chatGoesOn`, where the chat goes on without this window (another has it, or
+ * the window goes to another conversation), the page's words typed in stay
+ * known: their turn finds that the window does not show their chat, and asks
+ * no model (`placed`), since they wait with the chat.
+ */
+function stopMirror($: Engine, why: string | null, chatGoesOn = false): void {
   leaveMirror();
   mirror = null;
-  typedFromPage = null;
+  if (!chatGoesOn) typedFromPage = null;
+  void keepOwed($);
   void update($, laptop, () => null).catch(() => undefined);
   if (why)
     $.ui.toast(`dc: this window no longer mirrors its window chat. ${why}`);
@@ -9284,6 +9582,8 @@ interface ChatRules {
   presses: Map<string, number>;
   /** Those devcorner is to be told were not kept, with nothing held here of them. */
   lost: Set<string>;
+  /** What the store kept of them, on its way into the rest (`takeRules`); null until it is asked for. */
+  taken: Promise<void> | null;
 }
 
 /** The rules of each chat this window showed, by the chat. */
@@ -9300,6 +9600,7 @@ function rulesOf(m: Mirror): ChatRules {
       unseen: new Set(),
       presses: new Map(),
       lost: new Set(),
+      taken: null,
     };
     chatRules.set(m.thread, rules);
   }
@@ -9572,9 +9873,11 @@ function awaitRule($: Engine, of: ChatRules, id: string): void {
   });
 }
 
-/** Says a rule pressed in the chat `m` mirrors was not kept, with nothing held here of it, once the chat shows here. */
-function loseRule($: Engine, m: Mirror, id: string): void {
+/** Says a rule pressed in the chat `m` mirrors was not kept, with nothing held of it, once the chat shows here. */
+async function loseRule($: Engine, m: Mirror, id: string): Promise<void> {
   const of = rulesOf(m);
+  // One the store holds is held: this copy may not have read it yet.
+  await takeRules($, of).catch(() => undefined);
   if (of.held.has(id)) return;
   of.lost.add(id);
   void keepRules($, of);
@@ -9584,7 +9887,7 @@ function loseRule($: Engine, m: Mirror, id: string): void {
 /** Lets go of a rule held (`holdRule`) that Claude Code was not given after all, as the window left the chat `m` mirrored. */
 function dropRule($: Engine, m: Mirror, id: string): void {
   rulesOf(m).held.delete(id);
-  loseRule($, m, id);
+  void loseRule($, m, id);
 }
 
 /**
@@ -9600,7 +9903,7 @@ function losePresses($: Engine, m: Mirror, answers: unknown[]): void {
     if (pending !== undefined && !byWindowAlone(pending.ask)) continue;
     const read = pageAnswer(answer);
     if (read !== null && "allow" in read && read.choice !== undefined)
-      loseRule($, m, read.choice.rule);
+      void loseRule($, m, read.choice.rule);
   }
 }
 
@@ -9610,17 +9913,43 @@ interface StoredRules {
   lost: string[];
 }
 
+/** The conversation a chat's rules are kept under in the store. */
+const rulesUnder = async ($: Engine, of: ChatRules): Promise<string> =>
+  of.conversation ?? (await $.session.id());
+
+/**
+ * Takes what the plugin's store keeps of a chat's rules into `of`, once; what
+ * this copy holds already is newer. It comes before anything is written there
+ * (`keepRules`): a copy a reload loads may hear of a press in a chat it does
+ * not show yet, by a post the copy before it left (`takeOwed`), and would
+ * write that press over the rules it does not know of. Thrown where the store
+ * could not be read, which the next call asks again.
+ */
+function takeRules($: Engine, of: ChatRules): Promise<void> {
+  const taken = (of.taken ??= rulesUnder($, of)
+    .then((id) => $.store.get(heldRulesKey(id, of.thread)))
+    .then((found) => {
+      const kept = found as StoredRules | null | undefined;
+      for (const [id, one] of Object.entries(kept?.held ?? {}))
+        if (!of.held.has(id)) of.held.set(id, one);
+      for (const id of kept?.lost ?? []) of.lost.add(id);
+    })
+    .catch((error: unknown) => {
+      if (of.taken === taken) of.taken = null;
+      throw error;
+    }));
+  return taken;
+}
+
 /** Keeps the rules held of a chat, and those to be said lost, in the plugin's store, where a copy that loads next finds them. Whether it did. */
 async function keepRules($: Engine, of: ChatRules): Promise<boolean> {
-  const kept: StoredRules = {
-    held: Object.fromEntries(of.held),
-    lost: [...of.lost],
-  };
   try {
-    const key = heldRulesKey(
-      of.conversation ?? (await $.session.id()),
-      of.thread,
-    );
+    await takeRules($, of);
+    const key = heldRulesKey(await rulesUnder($, of), of.thread);
+    const kept: StoredRules = {
+      held: Object.fromEntries(of.held),
+      lost: [...of.lost],
+    };
     await (of.held.size + of.lost.size === 0
       ? $.store.delete(key)
       : $.store.set(key, kept));
@@ -9641,16 +9970,16 @@ async function keepRules($: Engine, of: ChatRules): Promise<boolean> {
  */
 async function rulesAgain($: Engine, m: Mirror): Promise<void> {
   const conversation = m.conversation ?? (await $.session.id());
-  const kept = (await $.store
-    .get(heldRulesKey(conversation, m.thread))
-    .catch(() => undefined)) as StoredRules | undefined;
-  if (mirror !== m) return;
   const of = rulesOf(m);
-  for (const [id, one] of Object.entries(kept?.held ?? {}))
-    if (!of.held.has(id)) of.held.set(id, one);
-  for (const id of kept?.lost ?? []) of.lost.add(id);
   const before = of.conversation;
+  const goesAlong = before !== null && before !== conversation;
+  if (goesAlong) await takeRules($, of).catch(() => undefined);
+  if (mirror !== m) return;
+  // Read again: another window may have shown the chat meanwhile.
   of.conversation = conversation;
+  of.taken = null;
+  await takeRules($, of).catch(() => undefined);
+  if (mirror !== m) return;
   for (const id of of.held.keys()) {
     of.said.delete(id);
     // Claude Code may still be reading the settings of the conversation it
@@ -9658,8 +9987,7 @@ async function rulesAgain($: Engine, m: Mirror): Promise<void> {
     awaitRule($, of, id);
   }
   void sayRules($);
-  if (before === null || before === conversation) return;
-  if (!(await keepRules($, of))) return;
+  if (!goesAlong || !(await keepRules($, of))) return;
   await $.store.delete(heldRulesKey(before, m.thread)).catch(() => undefined);
 }
 
@@ -11001,7 +11329,7 @@ async function typePageWords($: Engine): Promise<void> {
   }
   typedWait?.cancel();
   typedWait = undefined;
-  if ((await read($, turn)) !== null) return;
+  if ((await read($, turn)) !== null || (await superseded($))) return;
   const draft = await $.prompt.read().catch(() => ({ text: "x" }));
   if (draft.text.trim() !== "") {
     noteTrail($, "words", `${pageWords.length} wait for a draft in the prompt`);
@@ -11123,6 +11451,12 @@ async function typePageWords($: Engine): Promise<void> {
   for (const key of typed.keys) handedFromPage.add(key);
   wokeAt = typed.since;
   wakingFor = null;
+  // Kept before Claude Code has them: the turn they begin may begin in a copy
+  // a reload loads next. One that loaded already types them itself.
+  if (!(await keepOwed($))) {
+    await superseded($);
+    return;
+  }
   noteTrail($, "words", `typed one in, ${pageWords.length} more wait`);
   await submitFromPage($, { text: typed.prompt, asUser: true }, () => {
     pageWords = [message, ...pageWords.filter((w) => w.key !== message.key)];
@@ -11133,6 +11467,14 @@ async function typePageWords($: Engine): Promise<void> {
     movedFromPage ??= moved;
     wokeAt = null;
   });
+}
+
+/** Lets go of the page's words typed in, dropped as another chat's (`forAnotherChat`): they wait with their chat, and those of the chat shown now go in. */
+function letGoTyped($: Engine): void {
+  typedFromPage = null;
+  wokeAt = null;
+  void keepOwed($);
+  void typePageWords($);
 }
 
 /**
@@ -11157,12 +11499,12 @@ async function submitFromPage(
   // The window left the conversation they were for (`forAnotherChat`): they
   // wait with their chat, which hands them to the one that shows it.
   if (mirror !== from || entered?.drop === OTHER_CHAT) {
-    typedFromPage = null;
-    wokeAt = null;
-    void typePageWords($);
+    if (typedFromPage === null || typedFromPage.prompt === prompt.text)
+      letGoTyped($);
     return;
   }
   putBack();
+  void keepOwed($);
   if (entered === null) return;
   pageHeld = new Set(pageWords.map((w) => w.key));
   $.ui.toast(
@@ -11732,7 +12074,9 @@ const takenAlone = new Set<string>();
  * whether its run is under way (`runs`), so its PreModelSwitch hook takes
  * that switch alone and never one the person makes in the window meanwhile,
  * the switch the hook held back to ask the page first (`switching`), and
- * whether the person said yes there (`confirmed`).
+ * whether the person said yes there (`confirmed`). `cutOff` is the post the
+ * copy a reload loads sends of it, set as its run begins: what it came to
+ * goes with this copy, and devcorner would hand it to be run again (`owing`).
  */
 let commandFromPage: {
   name: string;
@@ -11740,7 +12084,14 @@ let commandFromPage: {
   runs: boolean;
   switching: ModelSwitch | null;
   confirmed: boolean;
+  cutOff: MirrorPayload | null;
 } | null = null;
+
+/** What a page's command that ran as the window's plugin was loaded again came to. */
+const COMMAND_CUT_OFF: CommandEnd = {
+  text: "The window reloaded its plugin while this ran, so what it came to was not heard. It was not run again.",
+  outcome: "failed",
+};
 
 /** The keys of the page's commands whose turn began before they ended, as they waited on their person (`beginAskTurn`): each ends as that turn, never posted whole. */
 const commandTurnsBegun = new Set<string>();
@@ -12187,16 +12538,14 @@ function endShellTurn(
   const last = m.unsent.findLast(
     (payload) => payload.turn === s.id && payload.end !== null,
   );
-  const thread = m.thread;
+  const keptAs = shellKeptKey(m.thread, s.key);
   void Promise.all([posting, noted])
-    .then(() =>
-      mirror !== m ||
-      last === undefined ||
-      m.unsent.includes(last) ||
-      last.tries >= MIRROR_END_TRIES
-        ? undefined
-        : $.store.delete(shellKeptKey(thread, s.key)),
-    )
+    .then(() => {
+      if (last === undefined) return;
+      if (last.taken) return $.store.delete(keptAs);
+      // Let go once a later try of it, or the next copy's, is taken.
+      last.kept = keptAs;
+    })
     .catch(() => undefined);
   if (shellFromPage === s.key) shellFromPage = null;
   // A background agent's ask that came while the line ran is asked again in
@@ -12393,18 +12742,8 @@ function postShellTurn(
   }
   if (m !== null && m.thread === thread) {
     const whole = commandTurn(m, key, line, end, left);
-    // Taken when it left the queue short of its last try with the chat
-    // still mirrored: one dropped there (`sendUnsent`), or refused for a
-    // chat this window no longer holds, stays kept.
-    void mirrorPost($, { whole })
-      .then(() =>
-        mirror !== m ||
-        m.unsent.includes(whole) ||
-        whole.tries >= MIRROR_END_TRIES
-          ? undefined
-          : $.store.delete(shellKeptKey(thread, key)),
-      )
-      .catch(() => undefined);
+    whole.kept = shellKeptKey(thread, key);
+    void mirrorPost($, { whole }).catch(() => undefined);
   }
   if (shellFromPage === key) shellFromPage = null;
   void typePageWords($);
@@ -12597,6 +12936,7 @@ async function runInWindow(
     runs: false,
     switching: null,
     confirmed: false,
+    cutOff: null,
   };
   commandFromPage = running;
   try {
@@ -12621,7 +12961,10 @@ async function runInWindow(
       };
     running.name = found.name;
     const now = await $.clock.now();
-    if (switching > 0 || mirror !== from) return "left";
+    if (switching > 0 || mirror !== from || from === null) return "left";
+    running.cutOff = commandTurn(from, key, line, COMMAND_CUT_OFF);
+    // One a newer copy took over from leaves it to that one.
+    if (!(await keepOwed($)) || mirror !== from) return "left";
     wokeAt = now;
     wakingFor = null;
     // Claude Code may ask its person to confirm a switch in the window, where
@@ -12679,6 +13022,7 @@ async function runOnce(
     if (typedFromPage === running.typed) {
       typedFromPage = null;
       running.typed.prompt = "";
+      void keepOwed($);
     }
     return {
       text: `Not run in the window: ${commandRefused(error)}.`,
@@ -12873,11 +13217,23 @@ async function mirrorOpened(
   // Said of the conversation that asked, whatever the window runs by now: it
   // is where devcorner has the chat, and where the page says to resume it.
   void nameChat($, of.conversation, id);
+  const left = leftOwing.get(id);
+  if (of !== stay && left !== undefined) {
+    // devcorner has it bound to that conversation now: what the window owes
+    // the chat goes under it.
+    left.conversation = of.conversation;
+    left.generation = GENERATION;
+    void mirrorPost($, { retry: true, of: left }).catch(() => undefined);
+  }
   if (of !== stay)
     return `dc: window chat ${id} stays with the conversation this window left. /resume it to go on there.`;
   of.settled = true;
   const began = mirror === null;
-  // Nothing of a chat the window mirrored before goes into this one.
+  // What the window owes this chat goes first (`leftOwing`); nothing of
+  // another it mirrored before goes into this one.
+  const before = mirror?.thread === id ? mirror : left;
+  leftOwing.delete(id);
+  before?.retry?.cancel();
   leaveMirror();
   // What hears for the window from here on names the chat, which is what
   // keeps it online: a socket says so only as it opens, and a hold
@@ -12893,35 +13249,16 @@ async function mirrorOpened(
   const starting = listener !== null && listener.running !== true;
   stopListening();
   mirror = {
-    conversation: of.conversation,
-    thread: id,
+    ...newMirror(of.conversation, id, GENERATION),
     background,
-    turn: null,
-    key: null,
-    part: 0,
-    next: null,
-    begin: null,
-    parts: [],
-    join: [],
-    tools: [],
-    steps: [],
-    said: [],
-    open: null,
-    blocks: 0,
-    tool: null,
-    posted: 0,
-    tasksSent: "[]",
     commandsSent: commands === undefined ? null : JSON.stringify(commands),
-    runningSent: null,
-    taken: null,
-    holdsSent: null,
-    modelTaken: null,
-    servedSaid: null,
-    sending: Promise.resolve(),
-    unsent: [],
-    lookTries: 0,
+    ...(before && { sending: before.sending, unsent: before.unsent }),
   };
   const showing = mirror;
+  // The page's words those posts take are never typed again before they went.
+  for (const { begin, join } of mirror.unsent)
+    for (const key of [...(begin?.took ?? []), ...join])
+      handedFromPage.add(key);
   // A hold put off before (one that failed or answered at once while no chat
   // was mirrored) would put off the chat's, which is what keeps it online.
   holdAfter = 0;
@@ -12948,7 +13285,17 @@ async function mirrorOpened(
   // the words were handed to a copy that is gone (a reload, a restart, a chat
   // moved from another window): that post's answer cleared their mark, so
   // nothing else tells the copy that mirrors now of them.
-  void mirrorPost($, { look: true }).catch(() => undefined);
+  void mirrorPost(
+    $,
+    mirror.unsent.length > 0 ? { retry: true } : { look: true },
+  ).catch(() => undefined);
+  // The copy this one replaced may have a rejoin on its way still, heard
+  // after this one's: a post finds out, and takes the chat back
+  // (`takeChatBack`), where an idle window would post none.
+  if (replacedOne && began)
+    $.clock.after(MIRROR_BEAT_MS, () => {
+      if (mirror === showing) void mirrorPost($, { look: true });
+    });
   return [
     `dc: ${body.started === true ? "This window is now" : "This window mirrors"} window chat ${id}${typeof body.url === "string" ? `: ${body.url}` : "."}`,
     typeof body.movedFrom === "string"
@@ -13054,12 +13401,13 @@ async function chatHere($: Engine, words: string): Promise<string> {
   const background = backgroundHere($);
   const cwd = await $.session.cwd().catch(() => undefined);
   const commands = await windowCommands($);
+  const bound = await boundNow($, of);
   const posted = await postAsYou(
     $,
     chatOpenEvent({
       title: arg,
       launch,
-      bound: await boundTo($),
+      bound,
       history: exchanges,
       runsOn: await windowModel($),
       commands,
@@ -13073,6 +13421,7 @@ async function chatHere($: Engine, words: string): Promise<string> {
     of.conversation,
   );
   if (typeof posted === "string") return posted;
+  if (posted.status === 200) await openedAtOf($, of, bound.openedAt);
   const said = await mirrorOpened(
     $,
     posted,
@@ -13130,13 +13479,14 @@ async function continueHere($: Engine, words: string): Promise<string> {
   const background = backgroundHere($);
   const cwd = await $.session.cwd().catch(() => undefined);
   const commands = await windowCommands($);
+  const bound = await boundNow($, of);
   const posted = await postAsYou(
     $,
     chatContinueEvent({
       thread,
       takeover,
       launch,
-      bound: await boundTo($),
+      bound,
       runsOn: await windowModel($),
       commands,
       where: await windowWhere($),
@@ -13149,6 +13499,7 @@ async function continueHere($: Engine, words: string): Promise<string> {
     of.conversation,
   );
   if (typeof posted === "string") return posted;
+  if (posted.status === 200) await openedAtOf($, of, bound.openedAt);
   const said = await mirrorOpened(
     $,
     posted,
@@ -13271,6 +13622,57 @@ async function passedOn(
 }
 
 /**
+ * What a rejoin of chat `thread` says, with what its opening then keeps:
+ * what the window runs on and where it works now, which a resume may have
+ * changed (`--model`, a worktree), so the chat's head says them from the
+ * rejoin rather than its next turn, and the commands it has now. A revived
+ * background session says it is one again, so it can be revived once more
+ * when Claude Code parks it next.
+ */
+async function rejoinAsk(
+  $: Engine,
+  of: Stay,
+  thread: string,
+  windowKept: boolean,
+) {
+  const reading = backgroundHere($);
+  const commands = await windowCommands($);
+  const says = {
+    thread,
+    bound: await boundTo($, of),
+    windowKept,
+    runsOn: await windowModel($),
+    commands,
+    where: await windowWhere($),
+  };
+  const background = await reading;
+  return {
+    event: chatRejoinEvent({ ...says, background }),
+    commands,
+    background,
+  };
+}
+
+/** Asks a rejoin of chat `thread` for the stay `of`, in the conversation `id`: on its way (`rejoinsOut`) until devcorner answered, or could not be reached. */
+async function askRejoin(
+  $: Engine,
+  of: Stay,
+  thread: string,
+  event: ReturnType<typeof chatRejoinEvent>,
+  id: string | null,
+): Promise<{ status: number; body: unknown } | string> {
+  const answered = postAsYou(
+    $,
+    event,
+    { command: "the window chat's rejoin", nothing: "it was not rejoined" },
+    id,
+  );
+  const out = { of, thread, answered: answered.catch(() => null) };
+  rejoinsOut.add(out);
+  return answered.finally(() => rejoinsOut.delete(out));
+}
+
+/**
  * Which chat a conversation has, for every way one begins in a window: the
  * plugin's load, a reload, `claude --resume`, a `/clear`, a `/resume` and a
  * `/branch`. It has the chat it last showed, which the plugin's store names
@@ -13308,22 +13710,12 @@ async function rejoinMirror(
     return;
   }
   const byWindow = typeof saved !== "string";
-  // What it runs on and where it works now, which a resume may have changed
-  // (`--model`, a worktree), so the chat's head says them from the rejoin
-  // rather than its next turn, and the commands it has now. A revived
-  // background session says it is one again, so it can be revived once more
-  // when Claude Code parks it next.
-  const background = backgroundHere($);
-  const commands = await windowCommands($);
-  const event = chatRejoinEvent({
+  const { event, commands, background } = await rejoinAsk(
+    $,
+    of,
     thread,
-    bound: await boundTo($),
-    windowKept: byWindow,
-    runsOn: await windowModel($),
-    commands,
-    where: await windowWhere($),
-    background: await background,
-  });
+    byWindow,
+  );
   const before = [...rejoinsOut].filter(
     (one) => one.of !== of && one.thread === thread,
   );
@@ -13334,15 +13726,7 @@ async function rejoinMirror(
       REJOIN_ORDER_WAIT_MS,
     );
   if (mirror !== null || of !== stay) return;
-  const answered = postAsYou(
-    $,
-    event,
-    { command: "the window chat's rejoin", nothing: "it was not rejoined" },
-    id,
-  );
-  const out = { of, thread, answered: answered.catch(() => null) };
-  rejoinsOut.add(out);
-  const posted = await answered.finally(() => rejoinsOut.delete(out));
+  const posted = await askRejoin($, of, thread, event, id);
   if (typeof posted !== "string" && posted.status === 200) {
     // A copy a reload replaced meanwhile leaves the chat to the newer copy,
     // and one the turn's own try took back stays as that left it.
@@ -13353,7 +13737,7 @@ async function rejoinMirror(
         posted,
         "it was not rejoined",
         commands,
-        await background,
+        background,
         of,
       );
     return;
@@ -13379,6 +13763,13 @@ async function rejoinMirror(
 
 /** How long a turn's beginning waits for its session to take its chat back (`rejoinForTurn`). */
 export const REJOIN_TURN_WAIT_MS = 3_000;
+/**
+ * How long the page's words typed in may wait for their turn (behind a
+ * command, a turn or a reload) before that turn asks devcorner whether the
+ * chat is still this window's: one its person opened on the conversation
+ * meanwhile has it, is handed the words too, and asks them.
+ */
+const WORDS_WAITED_MS = 1_000;
 /**
  * A turn begins in a conversation whose chat is not known yet: a
  * background session devcorner restarted (`claude respawn`), whose start's
@@ -13468,16 +13859,22 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   const kept =
     mirror === null ? ((await of.along) ?? (await remembered($))) : null;
   if (of !== stay) return;
-  // This copy is the window's newest: a copy a reload replaced finds it
-  // named here and stops its timers (`superseded`).
-  await update($, generation, () => GENERATION).catch(() => {});
+  // Named here, this copy is the window's newest, and one a reload replaced
+  // stops its timers (`superseded`). One that finds a newer copy named, which
+  // loaded while this one's start waited, leaves the conversation to it.
+  await update($, generation, (was) => was ?? GENERATION).catch(() => {});
+  if (await superseded($)) return;
   if (mirror === null) {
     await update($, laptop, () => null).catch(() => {});
     // Kept apart until the rejoin settles: devcorner down around a reload or
     // a /clear leaves it for the next copy's or conversation's start.
     await update($, rejoining, () => kept).catch(() => {});
   }
+  // Kept before `arrival` goes: a copy a reload loads next reads one of them.
+  await openedAtOf($, of);
   await update($, arrival, () => null).catch(() => {});
+  // Its `$.state` holds nothing of the one before.
+  await keepOwed($);
   // A held ask the row names outlives a reload whose copy held it: this
   // copy holds none it has not said.
   if (unseenAsks.size === 0) await sayUnseen($);
@@ -13491,9 +13888,21 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   });
 }
 
+/**
+ * Whether the main loop's turn under way began with the page's words said to
+ * another chat (`forAnotherChat`), once its `turn.start` knows. Claude Code
+ * may raise that turn's `prompt.submit` as the words are typed in, or not to
+ * the plugin that typed them at all, and begin the turn after a switch it had
+ * queued: nothing can drop them then. So the turn asks no model: its step
+ * waits for this and answers `OTHER_CHAT` itself, and no page is told of it.
+ */
+let placed: { turn: string; elsewhere: Promise<boolean> } | null = null;
+/** That turn, once it is known to be one. */
+let unasked: string | null = null;
+
 /** Why the window drops the page's words said to another chat (`forAnotherChat`). */
 const OTHER_CHAT =
-  "These words from devcorner's page are for the chat this window left. They wait there.";
+  "These words from devcorner's page are for a chat this window does not show now. They wait there.";
 
 /** The commands that give the window another conversation, by the names Claude Code resolves their aliases to (`/new`, `/continue`). */
 const SWITCHES = ["clear", "resume", "branch"] as const;
@@ -13533,10 +13942,11 @@ function begins($: Engine, of: Stay, hooks: Promise<unknown>): Promise<void> {
 }
 
 /**
- * Leaves the conversation the window goes to, what goes along to it and the
- * window's key where a copy a reload loads before it began finds them
- * (`arrival`): that copy hears neither the end of the one before nor this
- * one's start, and may load while the window still runs the one before.
+ * Leaves the conversation the window goes to, with what goes along to it
+ * (`arrival`), the window's key and what it still owes its chats (`owed`)
+ * where a copy a reload loads before it began finds them: that copy hears
+ * neither the end of the one before nor this one's start, and may load while
+ * the window still runs the one before.
  */
 async function leaveArrival($: Engine, of: Stay): Promise<void> {
   const along = await of.along;
@@ -13544,6 +13954,7 @@ async function leaveArrival($: Engine, of: Stay): Promise<void> {
   if (of !== stay || of.arrived) return;
   await update($, arrival, () => ({ conversation: of.conversation!, along }));
   if (key !== null) await update($, windowKey, () => key);
+  await keepOwed($);
 }
 
 /**
@@ -15222,13 +15633,21 @@ export const register: Register = (on) => {
     const of = arriving(null, true);
     // This copy is the window's newest from here on: one a reload replaced
     // finds it named, and begins no conversation the window still goes to.
-    await update($, generation, () => GENERATION).catch(() => {});
+    let before: string | null = null;
+    await update($, generation, (was) => {
+      before = was;
+      return GENERATION;
+    }).catch(() => {});
+    await (owedTaken ??= takeOwed($));
     const coming = await read($, arrival).catch(() => null);
+    replacedOne ||=
+      coming !== null || (before !== null && before !== GENERATION);
     of.conversation = coming?.conversation ?? (await $.session.id());
     if (coming !== null) {
       of.along = Promise.resolve(coming.along);
       of.arrived = false;
-    }
+    } else if (before !== null)
+      of.openedAt = (await read($, openedAt).catch(() => null)) ?? 0;
     const header = await $.env.get("DEVCORNER_LAUNCH");
     directed = header
       ? {
@@ -15281,11 +15700,19 @@ export const register: Register = (on) => {
     // (`beginSession`).
     const along = passedOn($, stay, mirror?.thread ?? null, e.sessionId);
     stay = newStay(null, along, false);
-    // The page's words typed in already stay known: queued behind a /clear,
-    // their turn begins after it, and devcorner hands them until one does.
-    const typed = typedFromPage;
-    stopMirror($, null);
-    typedFromPage = typed;
+    const left = mirror;
+    // Queued behind a /clear, the turn of the page's words typed in begins
+    // after it, and devcorner hands them until one does.
+    stopMirror($, null, true);
+    // A turn whose posts have not all gone still reaches its page.
+    if (left !== null && (left.unsent.length > 0 || left.turn !== null)) {
+      leftOwing.set(left.thread, left);
+      endingTurn = null;
+      if (left.retry !== undefined) {
+        left.retry = undefined;
+        void mirrorPost($, { retry: true, of: left }).catch(() => undefined);
+      }
+    }
     // Its store keeps them for its return.
     keptJoins.clear();
     exchanges.length = 0;
@@ -15303,13 +15730,17 @@ export const register: Register = (on) => {
   // harness made as a short line, never as the person's words. Only seen,
   // never changed, but for the page's words said to another chat, dropped.
   on("prompt.submit", async ($, e, next) => {
+    if (e.origin?.kind === "plugin") await (owedTaken ??= takeOwed($));
     if (
       e.origin?.kind === "plugin" &&
       typedFromPage !== null &&
       typedFromPage.prompt === e.text &&
       (await forAnotherChat($, typedFromPage))
-    )
+    ) {
+      // The copy that typed them may be gone, and let go of its own.
+      letGoTyped($);
       return { drop: OTHER_CHAT };
+    }
     // The images pasted with it are read now, since the engine gives their
     // bytes only while the prompt is submitted, with the image files dragged
     // into the window, which come as their paths in the words; only for the
@@ -15346,6 +15777,7 @@ export const register: Register = (on) => {
       commandFromPage.typed.command = commandFromPage.name;
       commandFromPage.typed.since = await $.clock.now();
       typedFromPage = commandFromPage.typed;
+      await keepOwed($);
     }
     // A background command's notification says it runs no more, whether it
     // joins a turn under way or begins one; the window's next post tells
@@ -15377,13 +15809,37 @@ export const register: Register = (on) => {
     // call's, and its run is a part of the turn under way.
     if (e.agentId !== undefined) return next(e);
     stopAsking();
+    let place = (_elsewhere: boolean) => {};
+    placed = {
+      turn: e.turnId,
+      elsewhere: new Promise((resolve) => (place = resolve)),
+    };
+    await (owedTaken ??= takeOwed($));
+    const ours = takesTyped(typedFromPage, e.text) ? typedFromPage : null;
+    if (ours === null) place(false);
     const of = stay;
-    if (mirror === null) {
-      await rejoinForTurn($);
-      // A rejoin taken meanwhile set a timer to ask again (`mirrorOpened`);
-      // cancel it if it has not fired, as the call above did the one before.
-      // An ask already running reads `turn` first and returns.
-      stopAsking();
+    try {
+      if (mirror === null) {
+        await rejoinForTurn($);
+        // A rejoin taken meanwhile set a timer to ask again (`mirrorOpened`);
+        // cancel it if it has not fired, as the call above did the one before.
+        // An ask already running reads `turn` first and returns.
+        stopAsking();
+      } else if (
+        ours !== null &&
+        (await $.clock.now()) - ours.since > WORDS_WAITED_MS
+      )
+        await answerOf(
+          $,
+          mirrorPost($, { look: true }).then(
+            () => null,
+            () => null,
+          ),
+          REJOIN_TURN_WAIT_MS,
+        );
+    } finally {
+      if (ours !== null && mirror?.thread !== ours.thread) unasked = e.turnId;
+      place(unasked === e.turnId);
     }
     // A turn begins the holds again: its session may be tied to a live one,
     // and its start is a fresh attempt after a window chat's hold failed or
@@ -15404,6 +15860,10 @@ export const register: Register = (on) => {
       /* stay silent */
     }
     void keepFresh($);
+    if (unasked === e.turnId) {
+      letGoTyped($);
+      return next(e);
+    }
     // A mirrored chat's page is heard in the turn too: a window whose
     // sockets were not started yet starts them (`ask`).
     if (
@@ -15423,8 +15883,14 @@ export const register: Register = (on) => {
     // their own, since a page's bubble under another turn's reply, and the
     // same words typed again later, is what this window must never draw.
     const page = takesTyped(typedFromPage, e.text) ? typedFromPage : null;
-    if (page !== null) typedFromPage = null;
-    if (page !== null) heldUntil(page.keys, await $.clock.now());
+    if (page !== null) {
+      typedFromPage = null;
+      // devcorner names them waiting until it has this turn's beginning.
+      const { keys } = page;
+      for (const key of keys) handedFromPage.add(key);
+      pageWords = pageWords.filter((w) => !keys.includes(w.key));
+      heldUntil(keys, await $.clock.now());
+    }
     // A background command's end begins a turn with its notification: it
     // runs no more, which this turn's beginning tells the page.
     const ended = endedTasks(e.text);
@@ -15489,6 +15955,7 @@ export const register: Register = (on) => {
       drawReplies($, ended);
       mirrorBeat($);
     }
+    if (page !== null) void keepOwed($);
     return next(e);
   });
 
@@ -15496,6 +15963,22 @@ export const register: Register = (on) => {
   // chunk passes on as it came, and its parts are posted in batches. A
   // subagent's steps are not the chat's.
   on("turn.step", async function* ($, e, next) {
+    if (
+      e.agentId === undefined &&
+      placed?.turn === e.turnId &&
+      (await placed.elsewhere)
+    ) {
+      yield { kind: "text", index: 0, text: OTHER_CHAT };
+      yield { kind: "stop", stopReason: "end_turn", usage: null };
+      return {
+        turnId: e.turnId,
+        index: e.index,
+        answer: OTHER_CHAT,
+        toolUses: [],
+        stopReason: "end_turn",
+        usage: null,
+      };
+    }
     const mirrored = () =>
       mirror?.turn === e.turnId && e.agentId === undefined ? mirror : null;
     // A subagent may run at an effort of its own; the window's is the main loop's.
@@ -15600,7 +16083,10 @@ export const register: Register = (on) => {
     endAgentCalls();
     // Until its end is posted, this event alone types the page's words
     // (`endingTurn`).
-    if (mirror?.turn === e.turnId) endingTurn = e.turnId;
+    // The window may leave its conversation at any wait below: the end goes to
+    // the chat the turn is of (`leftOwing`).
+    const m = mirror?.turn === e.turnId ? mirror : null;
+    if (m !== null) endingTurn = e.turnId;
     try {
       await update($, turn, () => null);
     } catch {
@@ -15613,8 +16099,8 @@ export const register: Register = (on) => {
         // post after it. The turn itself is over at once: one that begins
         // meanwhile takes nothing of this one's end.
         const over = endRunning($);
-        if (mirror === null) await over;
-        else mirror.sending = mirror.sending.then(() => over);
+        if (m === null) await over;
+        else m.sending = m.sending.then(() => over);
       }
       // The reply, kept for an opening and, for this window's window chat,
       // posted as the turn's end; then the oldest of the page's messages that
@@ -15625,50 +16111,55 @@ export const register: Register = (on) => {
       // from the page holds none either: it ended the turn so they could go
       // in, after its note.
       const answer = e.answer;
-      keepExchange(exchanges, "window", answer);
+      if (unasked !== e.turnId) keepExchange(exchanges, "window", answer);
       // A turn an API failure ended is told as failed, with its line after
       // what it had said; one the person stopped stays stopped.
       const failed = e.reason === "error" && e.isAborted !== true;
       const failure =
-        failed && mirror?.turn === e.turnId
-          ? await failureOf($, e.turnId)
-          : null;
-      if (mirror !== null && mirror.turn === e.turnId) {
+        failed && m !== null ? await failureOf($, e.turnId) : null;
+      if (m !== null && (owes(m) || mirror?.unsent === m.unsent)) {
         // The part under way ends with the turn.
-        const ended = mirror.key;
+        const ended = m.key;
+        const shown = mirror === m;
         const moved =
           backgroundedFromPage === e.turnId && e.isAborted === true
             ? movedFromPage
             : null;
-        if (
-          e.isAborted === true &&
-          stoppedFromPage !== e.turnId &&
-          backgroundedFromPage !== e.turnId
-        ) {
-          pageHeld = new Set(pageWords.map((w) => w.key));
-          stoppedInWindow = ended;
+        // What waits and what is held are of the chat shown now.
+        if (shown) {
+          if (
+            e.isAborted === true &&
+            stoppedFromPage !== e.turnId &&
+            backgroundedFromPage !== e.turnId
+          ) {
+            pageHeld = new Set(pageWords.map((w) => w.key));
+            stoppedInWindow = ended;
+          }
+          stoppedFromPage = null;
+          backgroundedFromPage = null;
+          if (moved === null) movedFromPage = null;
+          endHolds($);
+          // What it asked and nobody answered closes with it, on the page too.
+          expireAsks($, e.isAborted === true);
         }
-        stoppedFromPage = null;
-        backgroundedFromPage = null;
-        if (moved === null) movedFromPage = null;
-        endHolds($);
-        // What it asked and nobody answered closes with it, on the page too.
-        expireAsks($, e.isAborted === true);
         // What a response cut short left open is closed.
-        mirrorChunk($, mirror, { kind: "stop", stopReason: null, usage: null });
-        mirror.beat?.cancel();
-        // The page's words that wait as this reply ends, and those its end
-        // post's answer names, were sent before it: they are typed in marked
-        // so (`sentBefore`).
-        markDuring(
-          pageWords.map((w) => w.key),
-          answer,
-        );
-        // Words it was handed and never read wait for a turn of their own.
-        leaveUnread($);
+        mirrorChunk($, m, { kind: "stop", stopReason: null, usage: null });
+        m.beat?.cancel();
+        if (shown) {
+          // The page's words that wait as this reply ends, and those its end
+          // post's answer names, were sent before it: they are typed in marked
+          // so (`sentBefore`).
+          markDuring(
+            pageWords.map((w) => w.key),
+            answer,
+          );
+          // Words it was handed and never read wait for a turn of their own.
+          leaveUnread($);
+        }
         // The turn is over here before its end is posted: a turn that begins
         // while the post waits is the next one's, never this one's.
         const posting = mirrorPost($, {
+          of: m,
           turn: ended,
           reply: answer,
           end:
@@ -15700,14 +16191,18 @@ export const register: Register = (on) => {
                       modelAnswered === e.turnId && { answered: true }),
                   },
         });
-        mirror.turn = null;
-        mirror.key = null;
-        mirror.next = null;
+        m.turn = null;
+        m.key = null;
+        m.next = null;
         // A page's shell line this turn left still runs: its turn begins
         // again, so the page marks it running and can stop it. A subagent's
         // ask still waiting in the window (a background agent's) is asked
         // again in it, else in a turn begun for it.
-        if (!resumeShellTurn($) && [...asks.values()].some((one) => !one.taken))
+        if (
+          shown &&
+          !resumeShellTurn($) &&
+          [...asks.values()].some((one) => !one.taken)
+        )
           await beginAskTurn($);
         await posting;
         // Its end and every join before it posted, devcorner names no word
@@ -15715,7 +16210,7 @@ export const register: Register = (on) => {
         // begun is still that turn's to take, so it stays left out; past its
         // hold's bound (`typedHolding`) it is as any word whose turn never
         // began, and goes with the later words.
-        if (mirror?.unsent.length === 0) {
+        if (mirror === m && m.unsent.length === 0) {
           const pending = new Set(
             typedHolding(await $.clock.now()) ? typedFromPage!.keys : [],
           );
@@ -15725,8 +16220,8 @@ export const register: Register = (on) => {
       }
     } finally {
       // A later turn's end, begun while this one's post waited, holds on.
-      if (endingTurn === e.turnId) {
-        endingTurn = null;
+      if (endingTurn === e.turnId || unasked === e.turnId) {
+        if (endingTurn === e.turnId) endingTurn = null;
         void typePageWords($);
       }
     }
@@ -15989,7 +16484,7 @@ export const register: Register = (on) => {
     const keeps =
       pressed !== undefined && pressed.id === choice?.id ? lasting : null;
     if (pressed !== undefined) {
-      if (keeps === null) loseRule($, chat, pressed.rule);
+      if (keeps === null) void loseRule($, chat, pressed.rule);
       else await holdRule($, chat, pressed.rule, choice!);
     }
     // The window left the chat as its answer came: Claude Code is given none

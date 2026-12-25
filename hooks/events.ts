@@ -29,8 +29,8 @@ type LaunchSaid = {
   bg: string | null;
 };
 
-/** The copy of the plugin and the window a window chat is bound to. */
-type ChatBound = { generation: string; windowKey: string };
+/** The copy of the plugin and the window a window chat is bound to, and when that window came to its conversation (ms). */
+type ChatBound = { generation: string; windowKey: string; openedAt: number };
 
 /** Where a window works, as a window chat's head says it: its folder, its branch and its git state, each left out when not read. */
 type ChatWhere = {

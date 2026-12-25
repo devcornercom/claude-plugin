@@ -545,6 +545,11 @@ declare module "claude-code" {
        */
       windowKey: string | null;
       /**
+       * When this window came to its conversation (ms), which a reload keeps
+       * (`openedAtOf`): of two windows on one, the later has the chat.
+       */
+      openedAt: number | null;
+      /**
        * The chat this window's own memory named for a rejoin that has not
        * settled yet (devcorner down around a reload or a /clear), which a
        * turn that begins first and the
@@ -559,6 +564,12 @@ declare module "claude-code" {
        */
       arrival: { conversation: string; along: string | null } | null;
       /**
+       * What the window still owes its chats' pages (`keepOwed`): what a copy
+       * a reload loads takes over, and what the next conversation is handed.
+       * Null until a copy that keeps it began here.
+       */
+      owed: Owed | null;
+      /**
        * The tool a subagent asks to use while its ask waits for devcorner's
        * page because nobody can see this window, which the row says in place
        * of devcorner's line; null while no ask waits so.
@@ -566,6 +577,37 @@ declare module "claude-code" {
       unseenAsk: string | null;
     };
   }
+}
+
+/** What a window still owes its chats' pages, kept for the next copy of the plugin and the next conversation. */
+export interface Owed {
+  /** The copy of the plugin that acts on it (its `GENERATION`), the window's newest: no other changes it. */
+  by: string;
+  /** The page's words typed in whose turn has not begun; null for none. */
+  typed: TypedPageWords | null;
+  /** The posts not gone yet of each chat, in order. */
+  posts: {
+    thread: string;
+    /** The conversation, and the copy of the plugin, devcorner has the chat bound to. */
+    conversation: string | null;
+    generation: string;
+    /** `MirrorPayload`s, as hooks/register.tsx sends them. */
+    unsent: unknown[];
+  }[];
+}
+
+/** The page's words the plugin typed in, until the turn they begin. */
+export interface TypedPageWords {
+  keys: string[];
+  /** The chat whose page they were said on: a conversation with another is never asked them (`forAnotherChat`). */
+  thread: string | null;
+  text: string;
+  /** The words as submitted, the prompt its turn begins with; "" for a command until its prompt is handed over. */
+  prompt: string;
+  /** The page's command, by the name the window lists it by, once its prompt is handed over (`runInWindow`); null before that and for words typed in. */
+  command: string | null;
+  /** When the words were typed in (`WAKE_SETTLE_MS` bounds their hold). */
+  since: number;
 }
 
 /** The window chat a window mirrors, as the row says it. */

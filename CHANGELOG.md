@@ -2,6 +2,13 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.123.0 — 2026-12-25
+
+- A message sent from a chat's page is asked once, in its own chat, when the window reloads its plugin or goes to another conversation just then. It could be asked twice, or in the other conversation.
+- A reply that ends as you switch conversation, or as the window reloads its plugin, reaches its own chat's page however slow devcorner is. One gap is left: a reload that lands just as the turn of a page's message begins can still lose that reply on the page, while the window has it.
+- With two windows open on one conversation, the one you came to last has its chat, also after both reload. `/dc continue <chat>` in the other brings the chat there, and a window that loses its chat says so.
+- It needs the devcorner that comes with it. An older devcorner lets two such windows take the chat from each other.
+
 ## 0.122.0 — 2026-12-25
 
 - A permission asked in a window whose chat is on devcorner's page can now be allowed there for good, not only once. The page offers what Claude Code's own dialog offers to keep, such as every `git push` in this project, and Claude Code keeps it in its own settings. You take it back from devcorner. It is offered only while the devcorner program runs on that computer and is new enough to take it back. The page says all that the rule would let through, for a command that it holds in any folder and outside Claude Code's sandbox too, and a rule no words say whole, such as one for every command, is not offered. Nor is one Claude Code keeps only for the session, such as reading a folder outside the project, since it would hold in the next chat the window shows too.
