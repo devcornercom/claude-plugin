@@ -9,7 +9,10 @@
 // line of JSON on standard output, ids only, for the module to act on. It
 // alone reconnects, after a deploy, a lost connection or a change of the
 // session the window works as (`{claim}`), waiting longer after each
-// failure.
+// failure. It ends with the window's process, and, where that mirrored a
+// chat, first tells devcorner it is gone (`WindowGone`): a process that was
+// killed says no end of its own, and its sockets' closing looks the same as
+// a lost network. Only a process the helper finds gone here is said so.
 //
 // Plain JavaScript with Node's own fetch and WebSocket (Node 22 or later), no
 // dependency, run by its path with no shell, so it runs alike on macOS,
@@ -45,6 +48,10 @@ const MAX_RETRY_MS = 60_000;
 const STEADY_MS = 30_000;
 /** How long devcorner may take to answer `Listen` or open a socket. */
 const ASK_MS = 20_000;
+/** How often the window's process is looked for. */
+const GONE_MS = 2_000;
+/** How long devcorner is told that the window's process is gone while it cannot be reached: past this its silence ended the turn there. */
+const TELL_GONE_MS = 120_000;
 
 const print = (line) => {
   try {
@@ -53,8 +60,10 @@ const print = (line) => {
     process.exit(0);
   }
 };
+/** What standard output's end does: it stops the helper at once, until `main` knows the window's process to look for. */
+let unread = () => process.exit(0);
 // The module reads standard output: once it is gone, so is the window.
-process.stdout.on("error", () => process.exit(0));
+process.stdout.on("error", () => unread());
 
 /** Says why it stops, then stops once the line is written: a pipe may write later. */
 const end = (why) => {
@@ -79,6 +88,9 @@ async function readInput() {
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** A wait of up to `top` ms, at least half of it, so windows that lost devcorner together do not all come back at once. */
+const spread = (top) => Math.round(top / 2 + Math.random() * (top / 2));
 
 async function main() {
   if (typeof WebSocket !== "function" || typeof fetch !== "function")
@@ -119,15 +131,37 @@ async function main() {
       return error?.code === "ESRCH";
     }
   };
+  // A terminal that closes signals the helper with its window, which may end
+  // without a word of its own then: the helper stays until it sees it gone.
+  if (mirror !== null) process.on("SIGHUP", () => {});
+  let leaving = false;
+  /** Lets go of the sockets held now. */
+  let letGo = () => {};
+  /** Whether the window's process is gone, and the helper with it: once it told devcorner so, where the window mirrored a chat. */
+  const over = () => {
+    if (leaving) return true;
+    if (!orphaned()) return false;
+    leaving = true;
+    letGo();
+    const told = mirror === null ? Promise.resolve() : tellGone();
+    void told.finally(() => process.exit(0));
+    return true;
+  };
+  setInterval(over, GONE_MS);
+  // A process that is killed closes its pipes just before it is gone.
+  unread = () =>
+    setTimeout(() => {
+      if (!over()) process.exit(0);
+    }, 100);
   let failures = 0;
 
   for (;;) {
     // Before each Listen too: one posted for a window that is gone would
     // mark its conversation heard.
-    if (orphaned()) process.exit(0);
+    if (over()) return;
     const began = Date.now();
     const why = await connectOnce();
-    if (orphaned()) process.exit(0);
+    if (over()) return;
     if (Date.now() - began >= STEADY_MS) failures = 0;
     let wait;
     if (typeof why === "number") {
@@ -138,11 +172,51 @@ async function main() {
       wait = 0;
     } else {
       failures += 1;
-      const top = Math.min(FIRST_RETRY_MS * 2 ** (failures - 1), MAX_RETRY_MS);
-      wait = Math.round(top / 2 + Math.random() * (top / 2));
+      wait = spread(
+        Math.min(FIRST_RETRY_MS * 2 ** (failures - 1), MAX_RETRY_MS),
+      );
     }
     print({ down: typeof why === "number" ? "updating" : why, retry: wait });
     await sleep(wait);
+  }
+
+  /** Posts a hook event of the window's conversation. */
+  function post(event) {
+    return fetch(`${base}/mcp/hooks/claude-code`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...(process.env.DEVCORNER_LAUNCH && {
+          "X-Devcorner-Launch": process.env.DEVCORNER_LAUNCH,
+        }),
+      },
+      body: JSON.stringify({ ...event, session_id: conversation }),
+      signal: AbortSignal.timeout(ASK_MS),
+    });
+  }
+
+  /**
+   * Tells devcorner that the window's process is gone, again while it cannot
+   * be reached. It names the copy of the plugin that mirrored the chat, so a
+   * word that comes once the session runs again ends nothing.
+   */
+  async function tellGone() {
+    const until = Date.now() + TELL_GONE_MS;
+    for (let top = FIRST_RETRY_MS; ; top = Math.min(top * 2, 10_000)) {
+      try {
+        const res = await post({ hook_event_name: "WindowGone", mirror });
+        // Told, or refused for good: asking again changes nothing.
+        if (res.status < 500 && res.status !== 408 && res.status !== 429)
+          return;
+      } catch {
+        // Out of reach: tried again below.
+      }
+      const wait = spread(top);
+      if (Date.now() + wait > until) return;
+      await sleep(wait);
+    }
   }
 
   /**
@@ -154,24 +228,11 @@ async function main() {
   async function connectOnce() {
     let res;
     try {
-      res = await fetch(`${base}/mcp/hooks/claude-code`, {
-        method: "POST",
-        redirect: "error",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          ...(process.env.DEVCORNER_LAUNCH && {
-            "X-Devcorner-Launch": process.env.DEVCORNER_LAUNCH,
-          }),
-        },
-        body: JSON.stringify({
-          hook_event_name: "Listen",
-          session_id: conversation,
-          ...(computer !== null ? { computer } : {}),
-          ...(mirror !== null ? { mirror } : {}),
-          ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
-        }),
-        signal: AbortSignal.timeout(ASK_MS),
+      res = await post({
+        hook_event_name: "Listen",
+        ...(computer !== null ? { computer } : {}),
+        ...(mirror !== null ? { mirror } : {}),
+        ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
       });
     } catch {
       return "failed";
@@ -238,6 +299,7 @@ async function main() {
         }
         done(why);
       };
+      letGo = () => finish("closed");
       // Each address is settled once: open, or refused before it opened.
       const opened = () => {
         if (++settled < urls.length) return;
@@ -247,7 +309,6 @@ async function main() {
       };
       const opening = setTimeout(() => finish("failed"), ASK_MS);
       const ticker = setInterval(() => {
-        if (orphaned()) process.exit(0);
         const now = Date.now();
         for (const [ws, heard] of sockets) {
           if (now - heard > ping * SILENT_PINGS) return finish("silent");

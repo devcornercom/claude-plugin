@@ -2,6 +2,11 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.119.0 — 2026-12-24
+
+- A Claude Code that is killed while it works leaves its chat within about two seconds: the page says the window left, and shows the unfinished reply as ended. It went on saying online and answering for two minutes. A window that only lost its network, reloaded its plugin or slept is not taken for one that left, and goes on with its reply.
+- It needs the devcorner that comes with it. With that one, `claude stop`, or a terminal you close in the middle of a reply, shows at once with an older plugin too.
+
 ## 0.117.0 — 2026-12-23
 
 - Stop on the chat's page ends what the window runs within about a second. While Claude Code ran a command it could take up to 30 seconds, since the window heard of it only at its next post.
