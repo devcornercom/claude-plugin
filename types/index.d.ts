@@ -539,17 +539,25 @@ declare module "claude-code" {
       generation: string | null;
       /**
        * This window's own key, made once by the first copy that needs it and
-       * kept across reloads and new conversations in it, by which a chat it
-       * mirrored is rejoined under a new conversation.
+       * kept across reloads, by which a chat it mirrored is rejoined under a
+       * new conversation: that one begins with none, and the copy puts it
+       * back (`windowKeyOf`).
        */
       windowKey: string | null;
       /**
        * The chat this window's own memory named for a rejoin that has not
-       * settled yet (devcorner down around a reload or a /clear), which the
+       * settled yet (devcorner down around a reload or a /clear), which a
+       * turn that begins first and the
        * next copy's or conversation's start rejoins; null once a rejoin
        * took it or was refused with a code, and once another chat opened.
        */
       rejoining: string | null;
+      /**
+       * The conversation this window goes to, from its SessionStart hook until
+       * it began, with the chat that goes along: what a copy a reload loads
+       * meanwhile takes over (`leaveArrival`). Null at any other time.
+       */
+      arrival: { conversation: string; along: string | null } | null;
       /**
        * The tool a subagent asks to use while its ask waits for devcorner's
        * page because nobody can see this window, which the row says in place

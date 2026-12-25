@@ -2,6 +2,13 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.121.0 — 2026-12-25
+
+- After `/clear`, a window that mirrors a chat keeps it: what you do there next shows on the page, the page's messages and Stop reach it, and a message that waited is answered once.
+- A `/resume` in the window shows the chat of the conversation you go to and leaves the other with its own, there and back, however quickly one switch follows another. A conversation with no chat takes the window's along, and so does a `/branch`. A `/clear` or `/branch` typed before the chat of a conversation you just resumed is back may show no chat; that chat stays with its own conversation.
+- An offer you hid with `/dc hide` stays hidden after a `/clear`.
+- It needs the devcorner that comes with it.
+
 ## 0.119.0 — 2026-12-24
 
 - A Claude Code that is killed while it works leaves its chat within about two seconds: the page says the window left, and shows the unfinished reply as ended. It went on saying online and answering for two minutes. A window that only lost its network, reloaded its plugin or slept is not taken for one that left, and goes on with its reply.
