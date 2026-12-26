@@ -2,6 +2,15 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.124.0 — 2026-12-26
+
+- A window that is open on a conversation has its chat again by itself. When two windows are open on one conversation and the one with the chat closes, is killed or leaves by `/resume`, the other takes it within seconds. The window it was taken from has it back as soon as it can reach devcorner again.
+- A `/clear` or a `/resume` while devcorner cannot be reached no longer loses the chat: it is back seconds after devcorner answers, and Claude gets the start of the conversation it missed. On a computer with no Node this can take up to 5 minutes.
+- A reply that begins just as the window reloads its plugin reaches its page.
+- A chat's page names the `claude attach` line that opens the session it is in, also after another chat's conversation was resumed in that session with `/resume`.
+- A session devcorner started ends when its chat refuses it, and so does the background session of a chat you move elsewhere, unless a terminal is attached to it: then it stays open with what you typed, and answers none of the words of the chat that moved.
+- It needs the devcorner that comes with it.
+
 ## 0.123.0 — 2026-12-25
 
 - A message sent from a chat's page is asked once, in its own chat, when the window reloads its plugin or goes to another conversation just then. It could be asked twice, or in the other conversation.

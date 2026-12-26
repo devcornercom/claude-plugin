@@ -55,7 +55,7 @@ import {
   pendingOf,
   readListenLine,
   launchArg,
-  backgroundOf,
+  listedWindow,
   renameLine,
   stepParts,
   toolCall,
@@ -171,6 +171,7 @@ import {
   launchOutcome,
   launchesAfter,
   listedLife,
+  sessionNamed,
   respawnArgv,
   respawnOutcome,
   resumeOutcome,
@@ -897,6 +898,8 @@ function world(
     /** What each ChatRules carried, the chat and conversation each was said of, and the rules devcorner answers it lists nowhere. */
     rulesSaid: [] as { kept: string[]; lost: string[]; gone: string[] }[],
     rulesSaidOf: [] as unknown[][],
+    /** Each start of a conversation the plugin told again (`tellStart`). */
+    startsTold: [] as { session: string; source: string; repo?: string }[],
     /** Lets each answer to a ChatRules come, while held; null for at once. */
     rulesHeld: null as (() => void)[] | null,
     unlisted: [] as string[],
@@ -1137,6 +1140,16 @@ function world(
           : next;
       if (answer === "down") return { deny: "unreachable" };
       return reply(answer.status, answer.body);
+    }
+    if (sent.hook_event_name === "SessionStart") {
+      seen.startsTold.push({
+        session: sent.session_id,
+        source: sent.source,
+        repo: headers?.["X-Devcorner-Repo"],
+      });
+      return reply(200, {
+        hookSpecificOutput: { additionalContext: "The briefing." },
+      });
     }
     if (sent.hook_event_name === "ChatAsk") {
       seen.arrived.push(sent.kind);
@@ -2679,6 +2692,7 @@ describe("the held request", () => {
         session_id: "conversation-1",
         timeout: HOLD_MS,
         readsNotLive: true,
+        readsUnopened: true,
       },
     ]);
     const atStart = seen.asks;
@@ -13369,7 +13383,7 @@ describe("a window chat's mirror", () => {
     await flush(w.clock);
     expect(ran).toEqual(["exit"]);
     expect(w.seen.toasts.at(-1)).toBe(
-      "dc: devcorner refused this session's join to me-k3, so it ends",
+      "dc: devcorner refused this session's join to me-k3, so this window's session ends",
     );
     // The same without a launch runs nothing: no launch started this session.
     w.seen.chatAnswers.push({
@@ -13391,6 +13405,150 @@ describe("a window chat's mirror", () => {
     await $.command.run({ command: "dc", args: "continue me-k3 --launch 10" });
     await flush(w.clock);
     expect(ran).toEqual(["exit"]);
+  });
+
+  /** The window as a background session of Claude Code's, in process 4242, with a terminal attached to it or none (`terminal`), by a Claude Code that says so or not. */
+  const inBackground = (
+    seen: ReturnType<typeof world>["seen"],
+    terminal: boolean,
+    version = "2.1.358",
+  ) => {
+    seen.claudeRun = {
+      exitCode: 0,
+      stdout: JSON.stringify([
+        {
+          id: "0a1b2c3d",
+          kind: "background",
+          sessionId: "conversation-1",
+          pid: 4242,
+        },
+      ]),
+      stderr: "",
+    };
+    seen.files.set(
+      "/home/me/.claude/sessions/4242.json",
+      JSON.stringify({ version, ...(terminal ? {} : { unwatched: true }) }),
+    );
+  };
+  const stops = (seen: ReturnType<typeof world>["seen"]) =>
+    seen.runs.map((one) => one.argv).filter((argv) => argv[1] === "stop");
+  const STOPPED = [["claude", "stop", "0a1b2c3d"]];
+
+  test("a background session a launch started ends by claude stop when devcorner refuses its join, since /exit leaves it running, but never in a turn", async ($, on) => {
+    const w = world(on, { home: "/home/me" });
+    const ran = ending(on);
+    inBackground(w.seen, false);
+    await $.session.start(START);
+    const refused = {
+      status: 409,
+      body: { error: "me-k3 is held by a window.", code: "laptop-held" },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    w.seen.chatAnswers.push(refused);
+    await $.command.run({ command: "dc", args: "continue me-k3 --launch 7" });
+    await flush(w.clock);
+    expect(stops(w.seen)).toEqual([]);
+    await $.turn.complete({ ...done("t1"), answer: "done" });
+    w.seen.chatAnswers.push(refused);
+    await $.command.run({ command: "dc", args: "continue me-k3 --launch 7" });
+    await flush(w.clock);
+    expect(stops(w.seen)).toEqual(STOPPED);
+    expect(ran).toEqual([]);
+  });
+
+  test("a session brought back before its first turn, whose first prompt runs again and is refused, keeps the chat it takes back", async ($, on) => {
+    const OVER = {
+      status: 409,
+      body: { error: "Launch 7 is over.", code: "launch-over" },
+    };
+    const { clock, seen } = world(on, {
+      home: "/home/me",
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    const ran = ending(on);
+    inBackground(seen, false);
+    // The start's rejoin is still on its way as devcorner refuses the prompt:
+    // the chat is asked for again, and that one is answered.
+    seen.chatAnswers.push("held", OVER, OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    await $.command.run({ command: "dc", args: "chat --launch 7" });
+    await flush(clock);
+    expect(seen.chats.filter((c) => c.rejoin === true)).toHaveLength(2);
+    // And so once the window has its chat.
+    seen.chatAnswers.push(OVER);
+    await $.command.run({ command: "dc", args: "continue me-k3 --launch 7" });
+    await flush(clock);
+    expect([stops(seen), ran]).toEqual([[], []]);
+    await $.turn.start({ text: "words", turnId: "t1" });
+    await flush(clock);
+    expect(parts(seen).filter((c) => c.turn === "t1")).toHaveLength(1);
+  });
+
+  test("a chat's move ends its background session, but leaves one with a terminal attached open, saying where the chat went", async ($, on) => {
+    const ran = ending(on);
+    const { clock, seen } = await mirrored($, on, {
+      hold: true,
+      home: "/home/me",
+    });
+    const move = async (to: string) => {
+      seen.held.pop()!(JSON.stringify({ stop: "me-k3", to }));
+      await flush(clock);
+    };
+    const again = async () => {
+      seen.chatAnswers.push(OPENED);
+      await $.command.run({ command: "dc", args: "continue me-k3" });
+      await flush(clock);
+    };
+    inBackground(seen, true);
+    await move("Studio");
+    expect(seen.logs.at(-1)).toBe(
+      "dc: this chat moved to Studio. This session stays open: claude stop 0a1b2c3d ends it.",
+    );
+    // Nor where Claude Code is too old to say whether one is attached; and a
+    // chat taken again here is moved again.
+    await again();
+    inBackground(seen, true, "2.1.335");
+    await move("Den");
+    expect(seen.logs.at(-1)).toMatch(/moved to Den\. This session stays open/);
+    expect(stops(seen)).toEqual([]);
+    await again();
+    inBackground(seen, false);
+    await move("Studio");
+    expect(seen.toasts.at(-1)).toBe(
+      "dc: this chat moved to Studio, so this window's session ends",
+    );
+    expect(stops(seen)).toEqual(STOPPED);
+    expect(ran).toEqual([]);
+  });
+
+  test("a session left open as its chat moves asks no model for the page's words that waited in it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, {
+      hold: true,
+      home: "/home/me",
+    });
+    inBackground(seen, true);
+    // Typed in behind a command the window runs, so their turn has not begun
+    // as the chat moves, with them, to where they are answered.
+    seen.chatAnswers.push(OPENED, {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "and the docs" }] },
+    });
+    await $.command.run({ command: "dc", args: "chat" });
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the docs"]);
+    seen.held.pop()!(JSON.stringify({ stop: "me-k3", to: null }));
+    await flush(clock);
+    expect(stops(seen)).toEqual([]);
+    seen.chunks = [{ kind: "text", index: 0, text: "Written." }];
+    await $.turn.start({ text: "and the docs", turnId: "t1" });
+    const chunks: TurnStepChunk[] = [];
+    for await (const chunk of $.turn.step({ ...STEP, turnId: "t1" }))
+      chunks.push(chunk);
+    expect(chunks).not.toContainEqual(seen.chunks[0]);
+    expect(chunks[0]).toMatchObject({
+      text: expect.stringContaining("a chat this window does not show"),
+    });
   });
 
   test("a chat terminated from the page stops the turn it mirrored and the mirror, and the window posts nothing more", async ($, on) => {
@@ -13460,13 +13618,13 @@ describe("a window chat's mirror", () => {
     const { clock, seen, stored } = world(on, {
       store: { "laptopChat:conversation-1": "me-k3" },
     });
-    // Its start not heard yet: a refusal with no code.
-    seen.chatAnswers.push(
-      { status: 409, body: { error: "This window is not open in devcorner." } },
-      OPENED,
-    );
+    // devcorner's Status answers, and its opening fails.
+    seen.chatAnswers.push({ status: 500, body: {} }, { status: 500, body: {} });
     await $.session.start(START);
     await flush(clock);
+    expect(seen.chats).toHaveLength(2);
+    seen.chats.length = 1;
+    seen.chatAnswers.push(OPENED);
     expect(seen.chats).toEqual([
       expect.objectContaining({
         hook_event_name: "ChatOpen",
@@ -13508,7 +13666,8 @@ describe("a window chat's mirror", () => {
 
     // A rejoin due again after its session ended is dropped.
     stored.set("laptopChat:conversation-1", "me-k3");
-    seen.chatAnswers.push({ status: 503, body: {} });
+    seen.answer = "down";
+    seen.chatAnswers.push("down");
     await $.session.start(START);
     await flush(clock);
     await $.session.end({ sessionId: "conversation-1" } as never);
@@ -13609,7 +13768,7 @@ describe("a window chat's mirror", () => {
     };
   }
 
-  test("a /clear, which raises no session.start, takes the chat along to the next conversation by the window's own key", async ($, on) => {
+  test("a /clear, which raises no session.start, takes the chat along to the next conversation by the window's own key, and says the session it stays in", async ($, on) => {
     const { clock, seen, stored } = world(on);
     const { clear } = clearing(on, seen);
     await $.session.start(START);
@@ -13619,6 +13778,13 @@ describe("a window chat's mirror", () => {
     const opened = seen.chats.find((c) => c.hook_event_name === "ChatOpen")!;
     for (const next of ["conversation-2", "conversation-3"]) {
       seen.chatAnswers.push(OPENED);
+      seen.claudeRun = {
+        exitCode: 0,
+        stdout: JSON.stringify([
+          { id: "78b29eb4", kind: "background", sessionId: next },
+        ]),
+        stderr: "",
+      };
       const asked = seen.statusBodies.length;
       await clear($, next);
       await flush(clock);
@@ -13628,6 +13794,8 @@ describe("a window chat's mirror", () => {
         thread: "me-k3",
         windowKept: true,
         windowKey: opened.windowKey,
+        background: true,
+        agent: "78b29eb4",
       });
       // It listens again.
       expect(seen.statusBodies.length).toBeGreaterThan(asked);
@@ -13852,6 +14020,10 @@ describe("a window chat's mirror", () => {
     status: 200,
     body: { ok: true, words: [{ key: "w1", text: "and the docs" }] },
   };
+  const WORDS2 = {
+    status: 200,
+    body: { ok: true, words: [{ key: "w2", text: "and the tests" }] },
+  };
   const TOOK = { status: 200, body: { ok: true } };
   const refusal = (code: string) => ({
     status: 409,
@@ -13890,8 +14062,15 @@ describe("a window chat's mirror", () => {
   const ends = (seen: { chats: Record<string, unknown>[] }) =>
     parts(seen).filter((c) => c.end !== undefined);
   /** A window with its chat open in the conversation it began in. */
-  async function chatting($: Parameters<TestBody>[0], on: On) {
-    const made = world(on, { store: { "laptopChat:conversation-2": "me-k4" } });
+  async function chatting(
+    $: Parameters<TestBody>[0],
+    on: On,
+    options: { hold?: boolean } = {},
+  ) {
+    const made = world(on, {
+      store: { "laptopChat:conversation-2": "me-k4" },
+      ...options,
+    });
     const switches = clearing(on, made.seen);
     await $.session.start(START);
     made.seen.chatAnswers.push(OPENED);
@@ -14185,6 +14364,27 @@ describe("a window chat's mirror", () => {
     expect(seen.toasts).toEqual([]);
   });
 
+  test("a window whose chat is taken from it now and then has it back each time", async ($, on) => {
+    const { clock, seen } = await chatting($, on);
+    for (const turn of ["t1", "t2", "t3", "t4"]) {
+      const before = seen.chats.length;
+      seen.chatAnswers.push(refusal("laptop-superseded"), OPENED);
+      await $.turn.start({ text: "go on", turnId: turn });
+      await flush(clock);
+      expect(
+        seen.chats.slice(before).map((e) => [e.hook_event_name, e.turn]),
+      ).toEqual([
+        ["ChatParts", turn],
+        ["ChatOpen", undefined],
+        ["ChatParts", turn],
+      ]);
+      await $.turn.complete(done(turn));
+      await clock.advance(WAIT_RETRY_MS + 1);
+      await flush(clock);
+    }
+    expect(seen.toasts).toEqual([]);
+  });
+
   /** devcorner's answer to a rejoin of a chat another window on the conversation has (src/hub/laptop-chats.ts `laterWindow`). */
   const ELSEWHERE = {
     status: 409,
@@ -14242,25 +14442,274 @@ describe("a window chat's mirror", () => {
     const said = () =>
       seen.chats
         .filter((c) => c.hook_event_name === "ChatOpen")
-        .map((c) => c.openedAt);
+        .map(({ openedAt, openedAgo }) =>
+          openedAgo === undefined ? { openedAt } : { openedAgo },
+        );
     seen.chatAnswers.push(OPENED);
     await $.session.start(START);
     await flush(clock);
-    expect(said()).toEqual([900_000]);
-    await clock.advance(5_000);
-    seen.chatAnswers.push(opening("me-k4"));
+    expect(said()).toEqual([{ openedAt: 900_000 }]);
+    // How long ago by this machine's clock, until devcorner answered with the
+    // moment by its own, a refusal's answer too: this machine's may be set.
+    seen.chatAnswers.push("down", {
+      ...ELSEWHERE,
+      body: { ...ELSEWHERE.body, openedAt: 5_000 },
+    });
+    seen.answer = "down";
     await resume($, "conversation-2");
     await clock.advance(25);
     await flush(clock);
-    const came = said().at(-1) as number;
-    expect(came).toBeGreaterThanOrEqual(1_005_000);
-    expect(kept("openedAt")).toBe(came);
-    await clock.advance(5_000);
-    seen.chatAnswers.push(opening("me-k4"));
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    const [first, second] = said().slice(1) as { openedAgo: number }[];
+    expect(first!.openedAgo).toBeLessThan(100);
+    expect(second!.openedAgo - first!.openedAgo).toBe(MIRROR_RETRY_MS);
+    expect(kept("openedAt")).toBe(5_000);
+    seen.chatAnswers.push({
+      ...opening("me-k4"),
+      body: { ...opening("me-k4").body, openedAt: 9_000 },
+    });
     await $.command.run({ command: "dc", args: "continue me-k4" });
     await flush(clock);
-    expect(said().at(-1)).toBeGreaterThanOrEqual(came + 5_000);
-    expect(kept("openedAt")).toBe(said().at(-1));
+    expect(said().at(-1)).toEqual({ openedAgo: 0 });
+    expect(kept("openedAt")).toBe(9_000);
+  });
+
+  // Or its conversation not open, as the other window's end closed it.
+  for (const said of ["free", "not open"])
+    test(`a window left open takes the chat once devcorner says ${said === "free" ? "no window has it" : "its conversation is not open"}, and none that is not its conversation's`, async ($, on) => {
+      const { clock, seen } = await chatting($, on, { hold: true });
+      seen.chatAnswers.push(refusal("laptop-superseded"), ELSEWHERE);
+      await $.turn.start({ text: "go on", turnId: "t1" });
+      await $.turn.complete({ ...done("t1"), answer: "Worked." });
+      await flush(clock);
+      const asks = seen.chats.length;
+      const frame = async (one: Record<string, unknown>) => {
+        seen.held.pop()!(JSON.stringify(one));
+        await flush(clock);
+      };
+      seen.chatAnswers.push(OPENED, WORDS);
+      // The page's words for the window that has it, and another's chat.
+      await frame({ chat: "me-k3" });
+      await frame({ chat: "me-k9", free: true });
+      expect(seen.chats).toHaveLength(asks);
+      await frame(
+        said === "free"
+          ? { chat: "me-k3", free: true }
+          : { session: null, unopened: true },
+      );
+      expect(seen.startsTold).toHaveLength(said === "free" ? 0 : 1);
+      expect(seen.chats[asks]).toMatchObject({
+        hook_event_name: "ChatOpen",
+        rejoin: true,
+        thread: "me-k3",
+        session_id: "conversation-1",
+      });
+      expect(seen.submitted).toEqual(["and the docs"]);
+    });
+
+  test("a rejoin that comes before its window's start was told waits for it, and tells no second start", async ($, on) => {
+    const { clock, seen } = world(on, {
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    clearing(on, seen);
+    const unopened = {
+      status: 409,
+      body: { error: "Its start was never heard here.", unopened: true },
+    };
+    // Its Status is asked at the same moment, and answered.
+    seen.chatAnswer = unopened;
+    await $.session.start(START);
+    await flush(clock);
+    const before = seen.chats.length;
+    seen.chatAnswer = OPENED;
+    await $.classic.SessionStart({
+      source: "resume",
+      session_id: "conversation-1",
+    } as never);
+    await flush(clock);
+    expect(seen.startsTold).toEqual([]);
+    expect(seen.chats.slice(before).map((c) => c.hook_event_name)).toEqual([
+      "ChatOpen",
+      "ChatParts",
+    ]);
+  });
+
+  test("a window whose conversation devcorner ended under it tells its start again, and holds at once", async ($, on) => {
+    const { clock, seen } = await chatting($, on, { hold: true });
+    const holds = seen.waitBodies.length;
+    expect(seen.waitBodies.at(-1)).toMatchObject({ readsUnopened: true });
+    seen.held.pop()!(JSON.stringify({ session: null, unopened: true }));
+    await flush(clock);
+    expect(seen.startsTold).toMatchObject([
+      { session: "conversation-1", source: "resume" },
+    ]);
+    expect(seen.waitBodies).toHaveLength(holds + 1);
+  });
+
+  test("a window no chat was ever open in tells its start again as well, once for a hold and a rejoin told so at a time, and never to a devcorner that does not say so", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    clearing(on, seen);
+    await $.session.start(START);
+    await $.classic.SessionStart({
+      source: "startup",
+      session_id: "conversation-1",
+    } as never);
+    await flush(clock);
+    const says = async (one: Record<string, unknown>) => {
+      seen.held.pop()!(JSON.stringify(one));
+      await flush(clock);
+    };
+    const holds = seen.waitBodies.length;
+    await says({ session: null, unopened: true });
+    expect(seen.startsTold).toHaveLength(1);
+    expect(seen.waitBodies).toHaveLength(holds + 1);
+    await says({ session: null });
+    expect(seen.startsTold).toHaveLength(1);
+    expect(seen.chats).toEqual([]);
+  });
+
+  test("a /clear with devcorner out of reach has its chat once devcorner answers again, its start told once, and asks for it no more", async ($, on) => {
+    const rows: string[] = [];
+    on("session.append", async (_$, e, next) => {
+      for (const block of e.message.content)
+        if (block.type === "text") rows.push(block.text);
+      return next(e);
+    });
+    const { clock, seen, clear } = await chatting($, on);
+    seen.answer = "down";
+    seen.chatAnswer = "down";
+    await clear($, "conversation-3");
+    await flush(clock);
+    // Longer than the tries of its start: only the window's Status asks then.
+    await clock.advance(4 * MIRROR_RETRY_MS);
+    await flush(clock);
+    const asks = seen.chats.length;
+    seen.answer = base;
+    seen.chatAnswer = OPENED;
+    seen.chatAnswers.push({
+      status: 409,
+      body: { error: "Its start was never heard here.", unopened: true },
+    });
+    await clock.advance(4 * MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.startsTold).toEqual([
+      {
+        session: "conversation-3",
+        source: "clear",
+        repo: expect.stringContaining("acme/shop"),
+      },
+    ]);
+    expect(
+      seen.chats.slice(asks).map((c) => [c.hook_event_name, c.session_id]),
+    ).toEqual([
+      ["ChatOpen", "conversation-3"],
+      ["ChatOpen", "conversation-3"],
+      ["ChatParts", "conversation-3"],
+    ]);
+    expect(rows).toContain("The briefing.");
+  });
+
+  test("a turn typed with devcorner back takes the chat first, though the window's Status is not due yet", async ($, on) => {
+    const { clock, seen, clear } = await chatting($, on);
+    seen.answer = "down";
+    seen.chatAnswer = "down";
+    await clear($, "conversation-3");
+    await flush(clock);
+    // One typed meanwhile is the window's alone.
+    await $.turn.start({ text: "anyone there", turnId: "t1" });
+    await $.turn.complete({ ...done("t1"), answer: "Yes." });
+    await flush(clock);
+    seen.chats.length = 0;
+    seen.chatAnswer = OPENED;
+    await $.turn.start({ text: "go on", turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).map((c) => c.turn)).toEqual(["t2"]);
+  });
+
+  /** Turn t1 as the copy before left it in `$.state` as it began. */
+  const TURN_SHOWN = {
+    by: "the copy before",
+    thread: "me-k3",
+    conversation: "conversation-1",
+    generation: "the copy before",
+    turn: "t1",
+    key: "t1",
+    part: 0,
+    posted: 0,
+    begin: { text: "and the docs", from: "page", took: ["w1"], images: [] },
+  };
+
+  test("a turn is left to a copy a reload loads from its beginning to its end", async ($, on) => {
+    const { clock, seen, kept } = await chatting($, on);
+    await $.turn.start({ text: "go on", turnId: "t1" });
+    await flush(clock);
+    expect(kept("turnShown")).toMatchObject({
+      thread: "me-k3",
+      turn: "t1",
+      begin: { text: "go on", from: "window" },
+      generation: parts(seen)[0]!.generation,
+    });
+    await $.turn.complete({ ...done("t1"), answer: "Worked." });
+    await flush(clock);
+    expect(kept("turnShown")).toBeNull();
+  });
+
+  // The turn may end before devcorner answered the new copy's rejoin.
+  for (const late of [false, true])
+    test(`a copy a reload loads as a turn begins ends it on its page${late ? ", before it has the chat back too" : ""}, and takes its words for no turn's`, async ($, on) => {
+      const { clock, seen } = world(on, {
+        store: { "laptopChat:conversation-1": "me-k3" },
+      });
+      clearing(on, seen, {
+        generation: "the copy before",
+        turn: "t1",
+        turnShown: TURN_SHOWN,
+        owed: { by: "the copy before", typed: TYPED, posts: [] },
+      });
+      seen.chatAnswer = TOOK;
+      seen.chatAnswers.push(late ? "held" : OPENED);
+      await $.session.start(START);
+      await flush(clock);
+      if (late) seen.chatAnswers.push(refusal("laptop-superseded"));
+      const over = $.turn.complete({ ...done("t1"), answer: "Worked." });
+      await flush(clock);
+      if (late) seen.heldChats.shift()!(OPENED);
+      await over;
+      await flush(clock);
+      const { generation } = seen.chats.find((c) => c.rejoin === true)!;
+      const taken = parts(seen).filter((c) => c.generation === generation);
+      expect(taken[0]).toMatchObject({ turn: "t1", begin: { took: ["w1"] } });
+      expect(taken.at(-1)).toMatchObject({
+        turn: "t1",
+        end: { text: "Worked.", outcome: "done" },
+      });
+      expect(
+        ends(seen).filter((c) => c.generation === generation),
+      ).toHaveLength(1);
+      // The page's next words wait for no turn that began already.
+      seen.chatAnswers.push(WORDS2);
+      await $.turn.start({ text: "go on", turnId: "t2" });
+      await $.turn.complete({ ...done("t2"), answer: "Done." });
+      await flush(clock);
+      expect(seen.submitted).toEqual(["and the tests"]);
+    });
+
+  test("a turn that ends as the copy a reload loads begins leaves the posts an earlier one could not send ahead of it", async ($, on) => {
+    const { clock, seen } = world(on, {
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    clearing(on, seen, {
+      generation: "the copy before",
+      turnShown: { ...TURN_SHOWN, turn: "t2", key: "t2" },
+      owed: { by: "the copy before", typed: null, posts: [NOT_GONE] },
+    });
+    const over = $.turn.complete({ ...done("t2"), answer: "Done." });
+    await flush(clock);
+    await $.session.start(START);
+    await over;
+    await flush(clock);
+    expect(ends(seen).map((c) => c.turn)).toEqual(["t1", "t2"]);
   });
 
   test("a copy that loads over one that kept no moment takes the chat from no other window", async ($, on) => {
@@ -14856,6 +15305,28 @@ describe("a window chat's mirror", () => {
     expect(seen.statusBodies.filter((b) => b.delivery !== undefined)).toEqual(
       [],
     );
+  });
+
+  test("a window whose chat another one took while it was off its network has it back as its sockets open again, and hears by them", async ($, on) => {
+    const { clock, seen, say } = await listening($, on);
+    const before = seen.chats.length;
+    seen.chatAnswers.push(
+      { status: 409, body: { error: "Taken.", code: "laptop-superseded" } },
+      OPENED,
+    );
+    await say({ down: "closed", retry: 1_000 });
+    await say({ end: "no-mirror" });
+    await clock.advance(1);
+    await flush(clock);
+    expect(
+      seen.chats.slice(before).map((e) => [e.hook_event_name, e.rejoin]),
+    ).toEqual([
+      ["ChatParts", undefined],
+      ["ChatOpen", true],
+      ["ChatParts", undefined],
+    ]);
+    expect(seen.listens).toHaveLength(2);
+    expect(seen.toasts).toEqual([]);
   });
 
   test("with no node, a Stop told on the request held as the turn began ends the turn at once", async ($, on) => {
@@ -18950,46 +19421,63 @@ describe("a revive: devcorner's page brings a chat's parked background session b
     });
   });
 
-  test("claude agents --json tells a background session from an interactive window", () => {
-    const listed = JSON.stringify([INTERACTIVE, PARKED]);
-    expect(backgroundOf(listed, PARKED.sessionId)).toBe(true);
-    expect(backgroundOf(listed, INTERACTIVE.sessionId)).toBe(false);
-    expect(backgroundOf(listed, "c3")).toBeNull();
+  test("claude agents --json tells a background session from an interactive window, and the id Claude Code keeps for it whatever its conversation", () => {
+    const listed = JSON.stringify([
+      INTERACTIVE,
+      { ...PARKED, id: "0a1b2c3d", pid: 4242 },
+    ]);
+    expect(listedWindow(listed, PARKED.sessionId)).toEqual({
+      background: true,
+      agent: "0a1b2c3d",
+      pid: 4242,
+    });
+    expect(listedWindow(listed, INTERACTIVE.sessionId)).toEqual({
+      background: false,
+      agent: null,
+      pid: null,
+    });
+    const unread = { background: null, agent: null, pid: null };
+    expect(listedWindow(listed, "c3")).toEqual(unread);
     // A kind Claude Code adds later reads as a window.
     expect(
-      backgroundOf(
+      listedWindow(
         JSON.stringify([{ ...PARKED, kind: "daemon" }]),
         PARKED.sessionId,
       ),
-    ).toBe(false);
-    expect(backgroundOf("not json", PARKED.sessionId)).toBeNull();
+    ).toEqual({ background: false, agent: null, pid: null });
+    expect(listedWindow("not json", PARKED.sessionId)).toEqual(unread);
   });
 
-  test("claude agents says whether a session is in a turn, found by the id it begins with: by its status, then its process", () => {
+  test("claude agents says whether a session runs, at its prompt or in a turn, found by the id Claude Code keeps for it, a window by its conversation's: by its status, then its process", () => {
     const life = (one: object) =>
-      listedLife(agentsListed(JSON.stringify([INTERACTIVE, one]))!, "78b29eb4");
+      listedLife(
+        sessionNamed(
+          agentsListed(JSON.stringify([INTERACTIVE, one]))!,
+          "78b29eb4",
+        ),
+      );
     // Parked: no status and no pid, its state "blocked".
     expect(life(PARKED)).toBe("parked");
     // In a turn with no pid, as 2.1.327 listed one: nothing to ask further.
     expect(life(RESPAWNED)).toBe("runs");
     expect(life({ ...RESPAWNED, status: "waiting" })).toBe("runs");
-    // Idle at its prompt: a restart cuts nothing, whatever its process.
-    expect(life({ ...RESPAWNED, status: "idle" })).toBe("parked");
-    expect(life(LIVE_IDLE)).toBe("parked");
+    // Idle at its prompt it runs as well: its person may be typing in it.
+    expect(life({ ...RESPAWNED, status: "idle" })).toBe("runs");
+    expect(life(LIVE_IDLE)).toEqual({ pid: 5151 });
     // As 2.1.325 and 2.1.326 listed one parked or stopped.
     expect(life({ ...PARKED, status: "done" })).toBe("parked");
-    // In a turn with a pid: kill -0 judges whether that process lives.
-    expect(life({ ...LIVE_IDLE, status: "busy" })).toEqual({ pid: 5151 });
-    // A status Claude Code adds later is taken for a turn until it is known.
-    expect(life({ ...LIVE_IDLE, status: "compacting" })).toEqual({
-      pid: 5151,
-    });
+    // A status Claude Code adds later runs until it is known.
+    expect(life({ ...RESPAWNED, status: "compacting" })).toBe("runs");
     // The session open in an interactive window, idle or not: its process.
     expect(
       life({ ...INTERACTIVE, sessionId: PARKED.sessionId, pid: 6161 }),
     ).toEqual({ pid: 6161 });
+    // In a turn of another conversation than it began with.
+    expect(life({ ...RESPAWNED, sessionId: "85f0618c-0000" })).toBe("runs");
     // Not listed: claude respawn says why in its own words.
-    expect(life({ ...PARKED, sessionId: "85f0618c-0000" })).toBe("parked");
+    expect(
+      life({ ...RESPAWNED, id: "85f0618c", sessionId: "85f0618c-0000" }),
+    ).toBe("parked");
     expect(agentsListed("not json")).toBeNull();
     expect(agentsListed(JSON.stringify({ agents: [{ name: "x" }] }))).toEqual([
       { name: "x" },

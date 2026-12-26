@@ -545,10 +545,19 @@ declare module "claude-code" {
        */
       windowKey: string | null;
       /**
-       * When this window came to its conversation (ms), which a reload keeps
-       * (`openedAtOf`): of two windows on one, the later has the chat.
+       * When this window came to its conversation, by devcorner's clock (ms),
+       * which a reload keeps (`keepOpenedAt`): of two windows on one, the
+       * later has the chat.
        */
       openedAt: number | null;
+      /** The same by this machine's clock, which devcorner is told until it answered with its own (`cameTo`). */
+      cameAt: number | null;
+      /**
+       * The turn under way of the chat this window mirrors (`keepTurn`): what
+       * a copy a reload loads as the turn begins goes on with. Null while none
+       * runs.
+       */
+      turnShown: ShownTurn | null;
       /**
        * The chat this window's own memory named for a rejoin that has not
        * settled yet (devcorner down around a reload or a /clear), which a
@@ -594,6 +603,24 @@ export interface Owed {
     /** `MirrorPayload`s, as hooks/register.tsx sends them. */
     unsent: unknown[];
   }[];
+}
+
+/** A turn of the window under way in its chat, kept for the next copy of the plugin. */
+export interface ShownTurn {
+  /** The copy of the plugin that keeps it (its `GENERATION`). */
+  by: string;
+  thread: string;
+  /** The conversation, and the copy of the plugin, devcorner had the chat bound to. */
+  conversation: string | null;
+  generation: string;
+  /** The window's turn, and the part of it under way: its key and its place. */
+  turn: string;
+  key: string;
+  part: number;
+  /** The number of its last parts posted. */
+  posted: number;
+  /** What the part began with, as hooks/register.tsx posts it. */
+  begin: unknown;
 }
 
 /** The page's words the plugin typed in, until the turn they begin. */

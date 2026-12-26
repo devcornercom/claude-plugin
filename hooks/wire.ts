@@ -172,7 +172,7 @@ export type Held =
   | { kind: "wake"; session: string; id: string }
   | { kind: "notice"; id: string }
   | { kind: "claim" }
-  | { kind: "chat"; chat: string }
+  | { kind: "chat"; chat: string; free?: true }
   | { kind: "launch"; launch: string }
   /**
    * A machine request for the machine's devcorner service: a sign-in of
@@ -187,9 +187,10 @@ export type Held =
   /**
    * `why`, when the caller knows it: a status or the fetch's own error, which
    * a window's delivery trail keeps. `lost` when no answer came at all (the
-   * fetch itself failed): devcorner may still hold that request.
+   * fetch itself failed): devcorner may still hold that request. `unopened`
+   * when devcorner has the conversation not open.
    */
-  | { kind: "failed"; why?: string; lost?: true }
+  | { kind: "failed"; why?: string; lost?: true; unopened?: true }
   | { kind: "updating"; after: number };
 
 export function readHeld(text: string): Held {
@@ -199,7 +200,11 @@ export function readHeld(text: string): Held {
       return { kind: "failed" };
     }
     const o = v as Record<string, unknown>;
-    if ("session" in o && o.session === null) return { kind: "failed" };
+    if ("session" in o && o.session === null)
+      return {
+        kind: "failed",
+        ...(o.unopened === true ? { unopened: true as const } : {}),
+      };
     // The session this conversation works as has ended: no hold would ever
     // wake it, so the window leaves it out of its holds until its next turn
     // or session.
@@ -213,8 +218,14 @@ export function readHeld(text: string): Held {
     // the one it kept from its start.
     if (typeof o.claim === "string") return { kind: "claim" };
     // Words from devcorner's page wait for this window's window chat: ids
-    // only, fetched with ChatParts.
-    if (typeof o.chat === "string") return { kind: "chat", chat: o.chat };
+    // only, fetched with ChatParts. `free` when no window has that chat now,
+    // whether words wait or not: this one asks for it where it shows none.
+    if (typeof o.chat === "string")
+      return {
+        kind: "chat",
+        chat: o.chat,
+        ...(o.free === true ? { free: true as const } : {}),
+      };
     // A window chat to start on this machine, asked from devcorner's page:
     // the launch's number alone, taken with LaunchTake.
     if (typeof o.launch === "string")

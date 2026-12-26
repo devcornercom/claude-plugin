@@ -29,8 +29,15 @@ type LaunchSaid = {
   bg: string | null;
 };
 
-/** The copy of the plugin and the window a window chat is bound to, and when that window came to its conversation (ms). */
-type ChatBound = { generation: string; windowKey: string; openedAt: number };
+/**
+ * The copy of the plugin and the window a window chat is bound to, and when
+ * that window came to its conversation: how long ago (`openedAgo`, ms), or the
+ * moment by devcorner's clock (`openedAt`) once it answered an opening with it.
+ */
+export type ChatBound = { generation: string; windowKey: string } & (
+  | { openedAt: number }
+  | { openedAgo: number }
+);
 
 /** Where a window works, as a window chat's head says it: its folder, its branch and its git state, each left out when not read. */
 type ChatWhere = {
@@ -112,6 +119,8 @@ export function waitEvent(e: {
   cursors: string[];
   /** This computer's id (`computerFile`), which a Claude Code window and the devcorner service say; null or absent where none is kept. */
   computer?: string | null;
+  /** Whether it reads the answer that says its conversation is not open (`{unopened}`), and tells its start again: a Claude Code window. Any other holds on. */
+  readsUnopened?: true;
 }) {
   return {
     hook_event_name: "Wait",
@@ -127,6 +136,7 @@ export function waitEvent(e: {
     // not live (`{notLive}`), and leaves that session out of its next
     // holds (`aside`).
     readsNotLive: true,
+    ...(e.readsUnopened ? { readsUnopened: true } : {}),
     // The session devcorner said is not live, left out of the hold while
     // the conversation alone is held (`sessionAside`).
     ...(e.aside !== null ? { aside: e.aside } : {}),
@@ -281,6 +291,8 @@ export function chatOpenEvent(e: {
   where: ChatWhere;
   repo: string | null;
   background: boolean | null;
+  /** The id the tool lists its background session by, where that is not its conversation's (Claude Code's). */
+  agent?: string | null;
 }) {
   return {
     hook_event_name: "ChatOpen",
@@ -293,6 +305,7 @@ export function chatOpenEvent(e: {
     ...e.where,
     repo: e.repo,
     background: e.background,
+    ...(e.agent ? { agent: e.agent } : {}),
   };
 }
 
@@ -307,6 +320,8 @@ export function chatContinueEvent(e: {
   where: ChatWhere;
   repo: string | null;
   background: boolean | null;
+  /** The id the tool lists its background session by, where that is not its conversation's (Claude Code's). */
+  agent?: string | null;
 }) {
   return {
     hook_event_name: "ChatOpen",
@@ -319,6 +334,7 @@ export function chatContinueEvent(e: {
     ...e.where,
     repo: e.repo,
     background: e.background,
+    ...(e.agent ? { agent: e.agent } : {}),
   };
 }
 
@@ -335,6 +351,8 @@ export function chatRejoinEvent(e: {
   commands: unknown;
   where: ChatWhere;
   background: boolean | null;
+  /** The id the tool lists its background session by, where that is not its conversation's (Claude Code's). */
+  agent?: string | null;
 }) {
   return {
     hook_event_name: "ChatOpen",
@@ -348,7 +366,13 @@ export function chatRejoinEvent(e: {
     commands: e.commands,
     ...e.where,
     background: e.background,
+    ...(e.agent ? { agent: e.agent } : {}),
   };
+}
+
+/** The start of this window's conversation, told again where devcorner has it not open: what the SessionStart hook says of it, by its `source`. */
+export function startAgainEvent(source: string) {
+  return { hook_event_name: "SessionStart", source };
 }
 
 /** Turns the window chat this window mirrors off. */

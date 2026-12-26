@@ -29,6 +29,18 @@ const NESTED_VARIABLES = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"];
 export const wordOf = (value: unknown): string | null =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 
+/** Whether a `version` is `least` or later (Claude Code's, or a plugin's); a version that is not one is not. */
+export function atLeast(version: unknown, least: string): boolean {
+  if (typeof version !== "string") return false;
+  const have = version.split(".").map(Number);
+  const want = least.split(".").map(Number);
+  for (let i = 0; i < want.length; i++) {
+    const [h, w] = [have[i] ?? 0, want[i]!];
+    if (h !== w) return h > w;
+  }
+  return true;
+}
+
 /** The efforts `claude --effort` takes. */
 const RUN_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
@@ -68,7 +80,9 @@ function runFlags(runsOn: {
  * `claude respawn` brings it back on them; and, from the devcorner service,
  * the settings file that gives the session its devcorner connection
  * (`settings`), which Claude Code saves with them and reads again on each
- * respawn.
+ * respawn. With `resume`, the session goes on with that conversation: under
+ * the conversation's own id where no background session has it, else as a
+ * copy under a new one, since a flag is passed (`reviveArgv`).
  */
 export function launchArgv(
   name: string,
@@ -78,6 +92,7 @@ export function launchArgv(
     effort: null,
   },
   settings: string | null = null,
+  resume: string | null = null,
 ): string[] {
   return [
     "env",
@@ -88,6 +103,7 @@ export function launchArgv(
     name,
     ...runFlags(runsOn),
     ...(settings === null ? [] : ["--settings", settings]),
+    ...(resume === null ? [] : ["--resume", resume]),
     prompt,
   ];
 }
@@ -216,6 +232,41 @@ export function revivalOf(body: Record<string, unknown>): Revival | null {
 }
 
 /**
+ * How a revive brings its chat back where no session of the machine is on
+ * its conversation (`sessionOn`), as devcorner's `LaunchTake` says it
+ * (`LaunchTaken.apart`): that conversation, in a session of its own under
+ * `name`, whose first prompt joins the chat. Null from a devcorner too old to
+ * say it, for a chat whose window ran in a terminal of its own, and for one
+ * that names no conversation `claude --resume` takes.
+ */
+export function apartOf(
+  body: Record<string, unknown>,
+): { conversation: string; name: string; prompt: string } | null {
+  const said = (body.apart ?? null) as Record<string, unknown> | null;
+  const conversation = wordOf(said?.conversation);
+  const name = wordOf(said?.name);
+  const prompt = wordOf(said?.prompt);
+  return conversation !== null &&
+    SESSION_UUID.test(conversation) &&
+    name !== null &&
+    prompt !== null
+    ? { conversation, name, prompt }
+    : null;
+}
+
+/** How a chat's conversation brought back in a session of its own went (`apartOf`), with the words its page says once it did. */
+export function begunOutcome(ran: Ran): LaunchOutcome {
+  const started = launchOutcome(ran);
+  return started.problem === null
+    ? {
+        ...started,
+        words:
+          "This chat goes on in a session of its own now: no session on this laptop had its conversation open any more.",
+      }
+    : started;
+}
+
+/**
  * The command that brings a revive's session back as itself. A background
  * session comes back only on its own saved options, by `claude respawn
  * <short id>` with no flag: Claude Code 2.1.332 keeps those options, and
@@ -247,42 +298,51 @@ export type Revived = Omit<LaunchOutcome, "problem"> & {
   problem: LaunchOutcome["problem"] | "running";
 };
 
+/** What the launcher read of a revive's session: whether it runs (`listedLife`, its process judged). */
+export type Life = "parked" | "runs" | "unknown";
+
 /**
- * Whether a revive's session is left as it is, and why, from what the
- * launcher read of it (`parked`: `listedLife` and its process judged; null
- * for an id that is no session's): a session in a turn, or an own window's
- * whose process still runs, said as `running`, whose fix on devcorner's page
- * is `claude attach <id>`; one whose state could not be read, said as
- * `failed`. A `restart`, which the session's own window asked at a quiet
- * moment, is judged the same way, its words asking for /restart again once
- * it is quiet. Null when it is to be brought back.
+ * Why a revive's session is left as it is, by what the launcher read of it
+ * (`life`; null for an id that is no session's), `found` as `claude agents`
+ * lists it: one that runs is said as `running` with the id that opens it,
+ * whether it is in a turn, at its prompt or in a terminal window, and one
+ * whose state could not be read as `failed`. Null when it is to be brought
+ * back.
  */
 export function revivalLeft(
   revival: Revival,
-  parked: "parked" | "runs" | "unknown" | null,
+  life: Life | null,
+  found?: ListedAgent,
 ): Revived | null {
   const id = revival.respawn;
-  const kind = revival.own ? "session" : "background session";
-  if (parked === null)
+  const window =
+    found === undefined ? revival.own : found.kind === "interactive";
+  if (life === null)
     return {
       problem: "failed",
       words: `${id} is no Claude Code session id: nothing was restarted.`,
       bg: null,
     };
-  if (parked === "runs")
+  if (life === "runs") {
+    const idle = found !== undefined && idleNow(found);
     return {
       problem: "running",
       words: revival.restart
-        ? `Background session ${id} is in a turn now, so it was not restarted: send /restart again once it is quiet.`
-        : revival.own
+        ? idle
+          ? `Background session ${id} was not restarted: no turn has run in this conversation there yet, so it would come back on the one before. Send /restart again after its next turn.`
+          : `Background session ${id} is in a turn now, so it was not restarted: send /restart again once it is quiet.`
+        : window
           ? `Session ${id} still runs on this machine, in its own terminal window, so it was left as it is: switch to that window.`
-          : `Background session ${id} still runs on this machine, in a turn (a long command, or a question waiting for you), so it was not restarted: claude attach ${id} opens it.`,
-      bg: null,
+          : idle
+            ? `This conversation is open in background session ${id} on this machine, so that session was left as it is and what you say here waits. Go on in it, or end it with claude stop ${id}: this chat then comes back for what waits here, or when you open it.`
+            : `Background session ${id} still runs on this machine, in a turn (a long command, or a question waiting for you), so it was not restarted: claude attach ${id} opens it.`,
+      bg: window ? null : id,
     };
-  if (parked === "unknown")
+  }
+  if (life === "unknown")
     return {
       problem: "failed",
-      words: `claude agents could not say whether ${kind} ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
+      words: `claude agents could not say whether ${window ? "session" : "background session"} ${id} still runs on this machine, so it was not restarted. claude agents shows it.`,
       bg: null,
     };
   return null;
@@ -450,41 +510,136 @@ export function agentsListed(printed: string): ListedAgent[] | null {
 }
 
 /**
- * The statuses `claude agents --json` gives a session a restart cuts nothing
- * of: `idle` at its prompt, as 2.1.332 lists a live background session
- * devcorner stopped hearing, and `done`, as 2.1.325 and 2.1.326 listed a
- * parked one. Every other is a turn: `busy`, `waiting` while the turn waits
- * on its person (a permission prompt), and any status a later Claude Code
- * adds, which restarts nothing until it is known.
+ * Whether a session `claude agents --json` lists is a background session at
+ * its prompt now (`idle`), which a restart cuts no turn of. A turn under way
+ * (`busy`), one waiting on its person (`waiting`), a status a later Claude
+ * Code adds, and an interactive window, which is its person's, are not.
  */
-const QUIET_STATUSES = new Set(["idle", "done"]);
+export const idleNow = (agent: ListedAgent): boolean =>
+  agent.kind !== "interactive" && agent.status === "idle";
 
 /**
- * Whether `claude agents --json --all` lists session `id` (the one whose id
- * begins with it) in a turn: `parked` when it is a background session with
- * no status or a quiet one (`QUIET_STATUSES`), whatever its process, as one
- * paused (no status, its `state` "working" or "blocked", which a running one
- * has too) or idle at its prompt, or when it is not listed, which `claude
- * respawn` then says in its own words; else its process, by its pid, for
- * `kill -0` to judge, as 2.1.332 names one for every session whose process
- * runs, or `runs` with no pid, as 2.1.327 listed a background session in a
- * turn. An interactive window is its person's, idle or not, so only its
- * process ending frees it.
+ * The first Claude Code whose record of a background session's process says
+ * whether a terminal is attached to it.
  */
-export function listedLife(
+const ATTACHED_SAID_SINCE = "2.1.336";
+
+/**
+ * What Claude Code's own record of a background session's process
+ * (`sessions/<pid>.json` of its config folder, `record` its text, null when it
+ * could not be read) says at this moment: whether a terminal is attached,
+ * whose person a stop or a restart would cut off with what they typed, and
+ * its `status`, as `claude agents` lists it, null when it names none. It says
+ * `unwatched` while no terminal is attached. One that cannot be read counts
+ * as attached; `attached` is null by a Claude Code too old to say
+ * (`ATTACHED_SAID_SINCE`).
+ */
+export function processNow(record: string | null): {
+  attached: boolean | null;
+  status: string | null;
+} {
+  try {
+    const said = JSON.parse(record ?? "") as {
+      unwatched?: unknown;
+      version?: unknown;
+      status?: unknown;
+    } | null;
+    return {
+      attached:
+        said?.unwatched === true
+          ? false
+          : atLeast(said?.version, ATTACHED_SAID_SINCE) || null,
+      status: wordOf(said?.status),
+    };
+  } catch {
+    // Not there, or being written.
+    return { attached: true, status: null };
+  }
+}
+
+/**
+ * The session `claude agents --json --all` lists for `id`: the one Claude
+ * Code knows by it, which its conversation does not change, else, for a
+ * window, which has none, the one whose conversation begins with it.
+ */
+export const sessionNamed = (
   agents: ListedAgent[],
   id: string,
-): { pid: number } | "runs" | "parked" {
-  const found = agents.find(
+): ListedAgent | undefined =>
+  agents.find((one) => one.id === id) ??
+  agents.find(
     (one) => typeof one.sessionId === "string" && one.sessionId.startsWith(id),
   );
-  if (
-    found === undefined ||
-    (found.kind !== "interactive" &&
-      (typeof found.status !== "string" || QUIET_STATUSES.has(found.status)))
-  )
-    return "parked";
-  return typeof found.pid === "number" ? { pid: found.pid } : "runs";
+
+/**
+ * The session a chat is in, or comes back in, as `found`, and whether
+ * devcorner may restart it, as `free`; no `found` when none is, and its
+ * conversation comes back in a session of its own (`apartOf`).
+ *
+ * **The rule: devcorner never restarts, stops or moves a session that has a
+ * terminal attached, that is in a turn, or that is in another chat's
+ * conversation or folder. The chat's own, at its prompt with no terminal
+ * attached, it may**, for a wake, a page opened, words sent and a Revive
+ * alike, which devcorner asks only of a chat it no longer hears. A restart
+ * closes the terminals attached to a session and drops what is typed in them,
+ * and brings another chat's back in that chat's worktree, on its branch.
+ *
+ * So a session that runs on the chat's conversation is the answer before any
+ * other, since Claude Code opens that conversation nowhere else: free when it
+ * is the chat's own and `quiet`, else for its caller to leave as it is and to
+ * say where the chat is (`revivalLeft`). Among those that stopped, a
+ * conversation alone does not say whose a session is, since a `/clear`, a
+ * `/resume` or a `/branch` changes it and never the session's id or the folder
+ * it comes back in: the chat's own is the one devcorner names for it
+ * (`session`), else one of its own `folder`, that would come back on its
+ * conversation (`back`, from Claude Code's own state of it, as the list names
+ * a stopped one by the conversation it began with).
+ */
+export function sessionOn(
+  agents: ListedAgent[],
+  chat: { conversation: string; session: string; folder: string | null },
+  here: {
+    runs: (one: ListedAgent) => boolean;
+    back: (one: ListedAgent) => { conversation: unknown; folder: unknown };
+    /** Whether a restart cuts nothing of one that runs: no turn, no terminal, and it comes back on the conversation it is in. */
+    quiet: (one: ListedAgent) => boolean;
+  },
+): { found: ListedAgent | undefined; free: boolean } {
+  const named = (one: ListedAgent) => one.id === chat.session;
+  const inFolder = (one: ListedAgent) =>
+    chat.folder !== null && here.back(one).folder === chat.folder;
+  const running = agents.find(
+    (one) => one.sessionId === chat.conversation && here.runs(one),
+  );
+  if (running !== undefined)
+    return {
+      found: running,
+      free: (named(running) || inFolder(running)) && here.quiet(running),
+    };
+  const stopped = agents.filter(
+    (one) =>
+      !here.runs(one) && here.back(one).conversation === chat.conversation,
+  );
+  const found = stopped.find(named) ?? stopped.find(inFolder);
+  return { found, free: found !== undefined };
+}
+
+/**
+ * Whether session `found` of `claude agents --json --all` runs, in a turn or
+ * at its prompt: by its pid, for `kill -0` to judge, as 2.1.332 names one for
+ * every session whose process runs; `runs` with no pid but a status, as
+ * 2.1.327 listed one; `parked` with neither, as one paused (its `state`
+ * "working" or "blocked", which a running one has too), with `done`, as
+ * 2.1.325 and 2.1.326 listed a paused one, or when it is not listed, which
+ * `claude respawn` then says in its own words.
+ */
+export function listedLife(
+  found: ListedAgent | undefined,
+): { pid: number } | "runs" | "parked" {
+  if (typeof found?.pid === "number") return { pid: found.pid };
+  return typeof found?.status === "string" && found.status !== "done"
+    ? "runs"
+    : "parked";
 }
 
 /** How many sessions of a Revive all a launcher brings back at once (devcorner's `REVIVE_AT_ONCE`): the laptop runs short of memory. */

@@ -230,6 +230,9 @@ async function main() {
     try {
       res = await post({
         hook_event_name: "Listen",
+        // Told that its conversation is not open, the module's held request
+        // hears it too, and tells its start again.
+        readsUnopened: true,
         ...(computer !== null ? { computer } : {}),
         ...(mirror !== null ? { mirror } : {}),
         ...(cursors.size > 0 ? { cursors: [...cursors.values()] } : {}),
