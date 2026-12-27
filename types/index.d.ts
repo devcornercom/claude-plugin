@@ -599,10 +599,47 @@ declare module "claude-code" {
        * it took them (`sentRow`).
        */
       sentHere: { text: string; kept: boolean }[];
+      /**
+       * The prompts whose turn's beginning is still to be heard, by turn
+       * (`keepPrompts`), which the copy a reload loads goes on with.
+       */
+      promptsKept: PromptGroup[];
       /** How this session is being left, for the copy a reload loads next; null when it is not. */
       leaving: Leaving | null;
     };
   }
+}
+
+/** A prompt as its row of the conversation says it. */
+export interface PromptRow {
+  text: string;
+  /** Where the engine says it came from. */
+  origin: {
+    kind: string;
+    name?: string;
+    asUser?: true;
+    server?: string;
+  } | null;
+  /** Neither is said by a row. */
+  command: null;
+  images: never[];
+  /** Whether the person never saw it typed. */
+  meta: boolean;
+  /** Whether an image or a file came with it. */
+  attached: boolean;
+  /** When the prompt submitted last before the row came was: any later one is not this. */
+  after: number;
+  /** Whether its words were taken back as they were sent. */
+  back: boolean;
+}
+
+/** The prompts one turn of the main loop begins with, in order. */
+export interface PromptGroup {
+  /** The turn, once it made a step. */
+  turn: string | null;
+  /** Whether the turn was stopped before any step, so no later row is its own. */
+  cut: boolean;
+  rows: PromptRow[];
 }
 
 /**
@@ -623,8 +660,8 @@ export interface Leaving {
   /** What was taken back and is not at the prompt yet, oldest first, and whether an image or a file came with any. */
   words: string[];
   media: boolean;
-  /** Whether the turn that begins next holds the last of `words`. */
-  begins: boolean;
+  /** How many of the last of `words` were sent since it is left: what was sent before goes ahead of them. */
+  since: number;
   /** How many times something was taken. */
   times: number;
   /** Whether a subagent ran in the background in the copy before `by`, which alone knew of it. */

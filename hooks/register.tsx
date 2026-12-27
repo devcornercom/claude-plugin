@@ -13,6 +13,8 @@ import type {
 import type {
   Leaving,
   Owed,
+  PromptGroup,
+  PromptRow,
   SignIn,
   Status,
   StatusLight,
@@ -212,6 +214,10 @@ const setAside = atom({ plugin: "devcorner", key: "setAside" } as const, {
   during: false,
 });
 const sentHere = atom({ plugin: "devcorner", key: "sentHere" } as const, []);
+const promptsKept = atom(
+  { plugin: "devcorner", key: "promptsKept" } as const,
+  [],
+);
 const leavingKept = atom(
   { plugin: "devcorner", key: "leaving" } as const,
   null,
@@ -2594,18 +2600,20 @@ const RUNNER = /^mcp__[\w-]*devcorner[\w-]*__run$/i;
  * call and one that names a session or a harness. The action and a blank
  * argument are read as devcorner reads them.
  */
-async function titleInThisWindow<
-  E extends { action?: unknown; session?: unknown; harness?: unknown },
->($: Engine, e: E): Promise<E> {
+async function titleInThisWindow<E extends object>(
+  $: Engine,
+  e: E,
+): Promise<E> {
+  const call = e as { action?: unknown; session?: unknown; harness?: unknown };
   const said = (value: unknown) =>
     typeof value === "string" && value.trim() !== "";
   if (
-    String(e.action ?? "")
+    String(call.action ?? "")
       .trim()
       .toLowerCase() !== "title"
   )
     return e;
-  if (said(e.session) || said(e.harness)) return e;
+  if (said(call.session) || said(call.harness)) return e;
   if ((await takenClaimOf($)) !== null) return e;
   return inThisWindow($, e);
 }
@@ -5784,6 +5792,12 @@ interface Mirror {
     took: string[];
     /** The images pasted with words typed in the window (`pastedImages`); none for any other beginning. */
     images: WindowImage[];
+    /**
+     * Each message, in order, where the turn began with several (`beginOf`).
+     * The fields beside it say them all as one, for a devcorner that knows
+     * no `messages`.
+     */
+    messages?: BeginMessage[];
   } | null;
   /** Parts gathered since the last post. */
   parts: MirrorPart[];
@@ -7102,7 +7116,12 @@ export interface PromptSeen {
   attached: boolean;
   /** The images pasted with it, read while this window mirrors a window chat (`pastedImages`); none otherwise. */
   images: WindowImage[];
+  /** Set once its words were taken back as they were sent (`sentBegins`). */
+  back?: boolean;
 }
+
+/** What is known of a turn's prompt: as `prompt.submit` saw it, else as its row says it. */
+type PromptSaid = Omit<PromptSeen, "at">;
 
 /** An image pasted with a prompt, as a window chat's turn sends it (`begin.images`): its name, type and bytes in base64. */
 export interface WindowImage {
@@ -7411,7 +7430,7 @@ function slashLine(name: string, args: string): string {
  * tags Claude Code wraps its own prompts in, and keeps any words besides
  * them as the person's.
  */
-export function turnWords(text: string, seen: PromptSeen | null): TurnWords {
+export function turnWords(text: string, seen: PromptSaid | null): TurnWords {
   const origin = seen?.origin ?? null;
   if (origin?.kind === "task-notification")
     return { from: "harness", text: taskLine(text) };
@@ -7443,6 +7462,210 @@ export function turnWords(text: string, seen: PromptSeen | null): TurnWords {
   return { from: "harness", text: tagLine(text) };
 }
 
+/** One message a turn of the window began with: what it says, whose it is, the page's keys it takes and the images pasted with it. */
+interface Begun {
+  text: string;
+  from: "window" | "page" | "wake" | "harness";
+  took: string[];
+  images: WindowImage[];
+}
+
+/** One of several messages of a turn's beginning as its post says it (`Mirror.begin`): `images` is how many of the beginning's are its own, the next ones in the messages' order. */
+interface BeginMessage extends Omit<Begun, "images"> {
+  images: number;
+}
+
+/**
+ * How a turn that began with `begun`, in order, is told to its window chat.
+ * Several are also said as one, all that their person wrote under the kind
+ * that keeps it (`window` before `page`), since a devcorner from before
+ * `messages` reads only that. Their images together stay within one post
+ * (`MAX_POST_BASE64`).
+ */
+function beginOf(begun: readonly Begun[]): NonNullable<Mirror["begin"]> {
+  if (begun.length === 1) return { ...begun[0]! };
+  let left = MAX_POST_BASE64;
+  const messages = begun.map((one) => ({
+    ...one,
+    images: one.images.filter((image) => {
+      if (image.base64.length > left) return false;
+      left -= image.base64.length;
+      return true;
+    }),
+  }));
+  const from =
+    (["window", "page", "wake"] as const).find((kind) =>
+      messages.some((one) => one.from === kind),
+    ) ?? "harness";
+  const persons = messages.filter(
+    (one) => one.from === "window" || one.from === "page",
+  );
+  const said = persons.length > 0 ? persons : messages;
+  return {
+    text: said.map((one) => one.text).join("\n\n"),
+    from,
+    took: messages.flatMap((one) => one.took),
+    images: messages.flatMap((one) => one.images),
+    messages: messages.map((one) => ({ ...one, images: one.images.length })),
+  };
+}
+
+/** One prompt of a turn's beginning: its text, and what its row of the conversation says of it; null where no row does, as for a command's. */
+interface OpeningPrompt {
+  text: string;
+  row: PromptRow | null;
+}
+
+/**
+ * The prompts that entered the conversation, by their rows (`session.append`,
+ * door `prompt`), and whose turn's beginning this plugin has not heard yet:
+ * one group a turn, oldest first.
+ *
+ * `turn.start` alone does not say which rows are its own. Claude Code holds it
+ * back while this plugin's `turn.complete` of the turn before waits on
+ * devcorner, but goes on by itself after some 3 s: the turn runs, ends, and
+ * later ones add their rows before the first is heard to begin. So a row is
+ * tied to its turn as it comes. The turn's first `turn.step`, never held back,
+ * follows its rows and names it (`promptsStep`). A turn stopped before any
+ * step says so in a row of its own (`promptsCut`), and what follows is the
+ * next turn's. A group leaves with the one turn it is of (`promptsBegin`).
+ *
+ * Kept in `$.state` too (`keepPrompts`): the beginnings held back as a reload
+ * comes are heard by the next copy, which saw none of their rows.
+ */
+let prompts: PromptGroup[] = [];
+/** The one read of the groups the copy before this one kept, which every hook that reads or changes them waits for, so that each does in the order the events came. */
+let promptsTaken: Promise<void> | null = null;
+
+async function takePrompts($: Engine): Promise<void> {
+  prompts = await read($, promptsKept)
+    .then((kept) => kept.map((group) => ({ ...group, rows: [...group.rows] })))
+    .catch((error: unknown) => {
+      $.ui.log(
+        `devcorner could not read the prompts whose turn is still to begin: ${errorText(error)}`,
+        { to: "debug" },
+      );
+      return [];
+    });
+}
+
+async function keepPrompts($: Engine): Promise<void> {
+  await update($, promptsKept, () =>
+    prompts.map((group) => ({ ...group, rows: [...group.rows] })),
+  ).catch((error: unknown) =>
+    $.ui.log(
+      `devcorner could not keep the prompts whose turn is still to begin: ${errorText(error)}`,
+      { to: "debug" },
+    ),
+  );
+}
+
+/** The group rows are still added to: its turn has made no step and was not stopped. */
+const gathering = () =>
+  prompts.find((group) => group.turn === null && !group.cut);
+
+/** A prompt's row came. */
+async function promptsRow($: Engine, row: PromptRow): Promise<void> {
+  await (promptsTaken ??= takePrompts($));
+  const group = gathering();
+  if (group === undefined)
+    prompts.push({ turn: null, cut: false, rows: [row] });
+  else group.rows.push(row);
+  void keepPrompts($);
+}
+
+/** The main loop's turn `turnId` made a step: the rows before it are its own. */
+async function promptsStep($: Engine, turnId: string): Promise<void> {
+  await (promptsTaken ??= takePrompts($));
+  const group = gathering();
+  if (group === undefined) return;
+  group.turn = turnId;
+  void keepPrompts($);
+}
+
+/** The rows that come next are of no turn before them: it was stopped before its first step, or its conversation ended. */
+async function promptsCut($: Engine): Promise<void> {
+  await (promptsTaken ??= takePrompts($));
+  const group = gathering();
+  if (group === undefined) return;
+  group.cut = true;
+  void keepPrompts($);
+}
+
+/** The rows of the turn `turnId`, which begins with `text`; no other turn has them any more. One that made no step yet is known by that text. */
+async function promptsBegin(
+  $: Engine,
+  turnId: string,
+  text: string,
+): Promise<PromptRow[]> {
+  await (promptsTaken ??= takePrompts($));
+  const group =
+    prompts.find((one) => one.turn === turnId) ??
+    prompts.find(
+      (one) => one.turn === null && one.rows.some((row) => row.text === text),
+    );
+  if (group === undefined) return [];
+  prompts = prompts.filter((one) => one !== group);
+  void keepPrompts($);
+  return group.rows;
+}
+
+/** The turn `turnId` ended, and has begun before: rows it was still to have are no message it began with. */
+async function promptsEnd($: Engine, turnId: string): Promise<void> {
+  await (promptsTaken ??= takePrompts($));
+  if (!prompts.some((group) => group.turn === turnId)) return;
+  prompts = prompts.filter((group) => group.turn !== turnId);
+  void keepPrompts($);
+}
+
+/** How the row Claude Code adds as its person or a plugin stops a turn begins. */
+const INTERRUPTED = "[Request interrupted by user";
+
+/**
+ * The prompts a turn that begins with `text` holds, in order. Claude Code
+ * begins what its person sent behind a turn as one turn, whose `turn.start`
+ * says the last of them alone; each adds a row just before it. A turn whose
+ * text no row says, a command's or a shell line's, begins with that text.
+ */
+function openingOf(rows: readonly PromptRow[], text: string): OpeningPrompt[] {
+  // A row Claude Code hides is no message, unless it is what begins the turn.
+  const shown = rows.filter((row) => !row.meta || row.text === text);
+  return shown.some((row) => row.text === text)
+    ? shown.map((row) => ({ text: row.text, row }))
+    : [{ text, row: null }];
+}
+
+/** What each of a turn's prompts was submitted as (`seenFor`), else what its row says. The last is the newest, so of two with the same words each has its own; one submitted after a row came is a later turn's. */
+function seenOf(
+  opening: readonly OpeningPrompt[],
+  now: number,
+): (PromptSaid | null)[] {
+  return opening
+    .toReversed()
+    .map(({ text, row }) => seenFor(submitted, text, now, row) ?? row)
+    .toReversed();
+}
+
+/** Which of a turn's prompts is the page's words typed in (`takesTyped`); -1 for none. */
+const pagePrompt = (opening: readonly OpeningPrompt[]): number =>
+  opening.findIndex(
+    ({ text, row }) =>
+      (row === null || row.origin?.kind === "plugin") &&
+      takesTyped(typedFromPage, text),
+  );
+
+/** Which of a turn's prompts, but for the page's words at `page`, this plugin submitted in its own name: a wake, `/dc`'s ask, a move's note; -1 for none. */
+const ownPrompt = (opening: readonly OpeningPrompt[], page: number): number =>
+  opening.findIndex(
+    ({ text, row }, at) =>
+      at !== page &&
+      (row === null
+        ? !HARNESS_TAGS.some((tag) => text.includes(`<${tag}>`))
+        : row.origin?.kind === "plugin" &&
+          row.origin.name === "devcorner" &&
+          row.origin.asUser !== true),
+  );
+
 /**
  * Keeps what `prompt.submit` saw of a prompt, for the turn it begins
  * (`seenFor`), in `kept`. A prompt whose words went to the turn under way
@@ -7463,18 +7686,25 @@ export function noteSubmitted(kept: PromptSeen[], seen: PromptSeen): void {
 
 /**
  * The prompt a turn that begins with `text` was submitted as, taken from
- * those kept: the newest with the same text. Null when none is, as for a
- * slash command, whose turn begins with the command's own prompt, and the
- * turn is read from its text alone.
+ * those kept: the newest with the same text, and where the prompt has a `row`,
+ * from where that says it came, and submitted before it. Null when none is, as
+ * for a slash command, whose turn begins with the command's own prompt, and
+ * the turn is read from its text alone.
  */
 export function seenFor(
   kept: PromptSeen[],
   text: string,
   now: number,
+  row: PromptRow | null = null,
 ): PromptSeen | null {
   for (let at = kept.length - 1; at >= 0; at--)
     if (now - kept[at]!.at > SEEN_MS) kept.splice(at, 1);
-  const at = kept.findLastIndex((one) => one.text === text);
+  const at = kept.findLastIndex(
+    (one) =>
+      one.text === text &&
+      (row === null ||
+        (one.origin?.kind === row.origin?.kind && one.at <= row.after)),
+  );
   return at === -1 ? null : kept.splice(at, 1)[0]!;
 }
 
@@ -9095,8 +9325,8 @@ function stopForMove(
   const under = mirror?.turn ?? null;
   const unsaid =
     under !== null && mirror?.taken !== under && turnSent?.turn === under
-      ? turnSent
-      : null;
+      ? turnSent.sent
+      : [];
   // A chat this window no longer mirrors is not rejoined after a restart.
   void nameChat($, mirror?.conversation, null);
   // A session left open still begins the turn of the page's words that
@@ -9121,7 +9351,7 @@ function stopForMove(
  */
 let leaving: Leaving | null = null;
 /** What the person sent that the window's last turn began with, and that turn. */
-let turnSent: (Sent & { turn: string }) | null = null;
+let turnSent: { turn: string; sent: Sent[] } | null = null;
 /** Tells `leaveSessions` that there is a session to leave. */
 let leavingHeard = () => {};
 /** The one read of what a copy before this one had left to do (`takeLeaving`), which every hook that needs it waits for. */
@@ -9143,7 +9373,7 @@ function leaveSession(
   why: string,
   chat: Leaving["chat"],
   taking: boolean,
-  sent: Sent | null = null,
+  sent: readonly Sent[] = [],
 ): void {
   leaving = {
     by: GENERATION,
@@ -9151,9 +9381,9 @@ function leaveSession(
     chat,
     taking,
     said: false,
-    words: [...(leaving?.words ?? []), ...(sent === null ? [] : [sent.text])],
-    media: (leaving?.media ?? false) || sent?.attached === true,
-    begins: false,
+    words: [...(leaving?.words ?? []), ...sent.map((one) => one.text)],
+    media: (leaving?.media ?? false) || sent.some((one) => one.attached),
+    since: 0,
     times: 0,
     subagent: false,
   };
@@ -9215,7 +9445,12 @@ async function keepLeaving($: Engine): Promise<void> {
 /** Takes over, as this copy loads, the session the one before it was leaving. */
 async function takeLeaving($: Engine): Promise<void> {
   await update($, leavingKept, (was) => {
-    leaving ??= was && { ...was, words: [...was.words] };
+    // Versions up to 0.125.0 kept no `since`.
+    leaving ??= was && {
+      ...was,
+      words: [...was.words],
+      since: was.since ?? 0,
+    };
     return was && { ...was, by: GENERATION };
   }).catch((error: unknown) =>
     $.ui.log(
@@ -9302,6 +9537,7 @@ async function putSentBack($: Engine, one: Leaving): Promise<void> {
       "dc: what you attached to these words is not back at the prompt with them: attach it again before you send them.",
     );
   one.words = [];
+  one.since = 0;
   one.media = false;
   await keepLeaving($);
 }
@@ -9313,7 +9549,7 @@ interface Sent {
 }
 
 /** What the person typed for a prompt, a slash command by its line; null for one they did not type here. */
-function typedAs(seen: PromptSeen | null): Sent | null {
+function typedAs(seen: PromptSaid | null): Sent | null {
   if (seen?.origin?.kind !== "composer" || seen.meta) return null;
   const { command, attached } = seen;
   return {
@@ -9322,37 +9558,48 @@ function typedAs(seen: PromptSeen | null): Sent | null {
   };
 }
 
-/** Keeps what is taken back while this session is left (`takeSentBack`). */
-async function tookSent($: Engine, sent: Sent): Promise<void> {
+/** Keeps what is taken back while this session is left (`takeSentBack`): `late` for what was sent before the move was heard, ahead of all sent since. */
+async function tookSent($: Engine, sent: Sent, late = false): Promise<void> {
   if (leaving === null) return;
   leaving.times += 1;
-  leaving.words.push(sent.text);
+  if (late)
+    leaving.words.splice(leaving.words.length - leaving.since, 0, sent.text);
+  else {
+    leaving.words.push(sent.text);
+    leaving.since += 1;
+  }
   leaving.media ||= sent.attached;
   await keepLeaving($);
 }
 
-/** Keeps the words the turn that begins next holds, where that turn is taken back. */
-async function sentBegins($: Engine, sent: Sent): Promise<void> {
+/** Keeps words that begin a turn as they are sent, where that turn is taken back. Whether it did: their turn then keeps them no second time (`turnTaken`). */
+async function sentBegins($: Engine, sent: Sent): Promise<boolean> {
   await (leavingTaken ??= takeLeaving($));
-  if (leaving?.taking !== true) return;
-  leaving.begins = true;
+  if (leaving?.taking !== true) return false;
   await tookSent($, sent);
+  return true;
 }
 
 /**
- * Whether the turn that begins with `text` is taken back: every one that
+ * Whether the turn that begins with `opening` is taken back: every one that
  * begins while this session is left. Its words are kept as they were sent
- * (`sentBegins`), but where that was just before the move was heard.
+ * (`sentBegins`), but for those sent before the move was heard.
  */
-async function turnTaken($: Engine, text: string): Promise<boolean> {
+async function turnTaken(
+  $: Engine,
+  opening: readonly OpeningPrompt[],
+): Promise<boolean> {
   await (leavingTaken ??= takeLeaving($));
   if (leaving?.taking !== true) return false;
   leaving.times += 1;
-  if (!leaving.begins) {
-    const sent = typedAs(seenFor(submitted, text, await $.clock.now()));
-    if (sent !== null) await tookSent($, sent);
+  const seen = seenOf(opening, await $.clock.now());
+  for (const [at, one] of seen.entries()) {
+    const sent = typedAs(one);
+    // Words sent with no turn under way are marked as they were submitted,
+    // those sent behind one as their row came.
+    if (sent !== null && !one?.back && !opening[at]!.row?.back)
+      await tookSent($, sent, true);
   }
-  if (leaving !== null) leaving.begins = false;
   return true;
 }
 
@@ -9854,7 +10101,8 @@ async function holdWhile($: Engine, waiting: () => boolean): Promise<void> {
  */
 async function coverWait<T>($: Engine, answer: Promise<T>): Promise<T> {
   let over = false;
-  let child: ReturnType<Engine["process"]["spawn"]> | null = null;
+  // Cast, as the closure below assigns it where the flow analysis cannot see.
+  let child = null as ReturnType<Engine["process"]["spawn"]> | null;
   const sleeps = async (argv: string[]) => {
     try {
       while (!over) {
@@ -10842,7 +11090,9 @@ async function letGoIn(
       // A save of Claude Code's own under way may bring it back.
       if (next === text) {
         if (tries > 0) return;
-      } else await $.fs.write(at, next, { ifVersion: stat.version });
+      } else
+        // `version` is absent only for a file that is not there, which stat threw on.
+        await $.fs.write(at, next, { ifVersion: stat.version as number });
     } catch (error) {
       if (isMissing(error) && tries > 0) return;
       // One refused for a save made since it was read is read again.
@@ -14696,6 +14946,9 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   pluginTaken = null;
   toolsTaken = null;
   void sweepReloadKept($);
+  // What turns of the conversation before are still to begin with goes along.
+  await (promptsTaken ??= takePrompts($));
+  if (prompts.length > 0) void keepPrompts($);
   // A session's first reading is due, whatever an earlier one wrote.
   capacityCarried = null;
   capacityRefused = false;
@@ -16473,16 +16726,55 @@ export const register: Register = (on) => {
   });
 
   on("session.append", { door: ["queue", "prompt"] }, async ($, e, next) => {
+    let row: PromptRow | null = null;
+    if (e.agentId === undefined && e.door === "prompt") {
+      const { content, isMeta } = e.message;
+      // The prompt is the row's first text: what a hook adds to it follows.
+      const said = content.find((block) => block.type === "text");
+      const text = String(said?.text ?? "");
+      const last = submitted.at(-1);
+      row = {
+        text,
+        origin: e.origin as PromptRow["origin"],
+        command: null,
+        meta: isMeta === true,
+        attached: content.some((block) => block.type !== "text"),
+        images: [],
+        after: last?.at ?? 0,
+        // Sent with no turn under way, it was taken back before its row came.
+        back: last?.text === text && last.back === true,
+      };
+      await promptsRow($, row);
+    }
     if (e.agentId === undefined && (await read($, sentHere)).length > 0) {
       const text = e.message.content
         .map((block) => (block.type === "text" ? block.text : ""))
         .join("");
-      if (await sentRow($, e.door as "queue" | "prompt", text))
-        await sentBegins($, {
+      if (await sentRow($, e.door as "queue" | "prompt", text)) {
+        const back = await sentBegins($, {
           text,
           attached: e.message.content.some((block) => block.type !== "text"),
         });
+        if (row !== null && back) {
+          row.back = true;
+          void keepPrompts($);
+        }
+      }
     }
+    return next(e);
+  });
+
+  // The row a stopped turn leaves: no plugin's, and no prompt of a command's.
+  on("session.append", { door: "note" }, async ($, e, next) => {
+    if (
+      e.agentId === undefined &&
+      e.origin.kind === "engine" &&
+      e.message.content.some(
+        (block) =>
+          block.type === "text" && String(block.text).startsWith(INTERRUPTED),
+      )
+    )
+      await promptsCut($);
     return next(e);
   });
 
@@ -16514,7 +16806,8 @@ export const register: Register = (on) => {
     const carried = await carriedCapacity($, e as CarrierCall);
     if (!carried) return next(e);
     const { reading, before } = carried;
-    const ran = await next({ ...e, capacity: reading });
+    // `capacity` is the argument devcorner reads, which no tool type declares.
+    const ran = await next({ ...e, capacity: reading } as typeof e);
     if (ran.deny === undefined && ran.isError !== true) return ran;
     // A failed call may not have kept it: the next one carries it.
     if (capacityCarried === reading) capacityCarried = before;
@@ -16665,6 +16958,7 @@ export const register: Register = (on) => {
     windowTasks.clear();
     // Read before the conversation's `$.state` goes with it.
     ownKey ??= await read($, windowKey).catch(() => null);
+    await promptsCut($);
     await along;
     return next(e);
   });
@@ -16766,7 +17060,7 @@ export const register: Register = (on) => {
     noteSubmitted(submitted, seen);
     // Words sent behind a turn begin theirs by their row (`sentRow`).
     const sent = e.turnId === undefined ? typedAs(seen) : null;
-    if (sent !== null) await sentBegins($, sent);
+    if (sent !== null) seen.back = await sentBegins($, sent);
     return next(e);
   });
 
@@ -16780,9 +17074,10 @@ export const register: Register = (on) => {
       turn: e.turnId,
       elsewhere: new Promise((resolve) => (place = resolve)),
     };
+    const opening = openingOf(await promptsBegin($, e.turnId, e.text), e.text);
     await (owedTaken ??= takeOwed($));
-    const ours = takesTyped(typedFromPage, e.text) ? typedFromPage : null;
-    if (await turnTaken($, e.text)) unasked = e.turnId;
+    const ours = pagePrompt(opening) === -1 ? null : typedFromPage;
+    if (await turnTaken($, opening)) unasked = e.turnId;
     if (ours === null) place(false);
     const of = stay;
     try {
@@ -16817,10 +17112,13 @@ export const register: Register = (on) => {
       holdFailures = 0;
       holdAfter = 0;
     }
-    // A wake's turn has begun: its prompt hook hands over what waits.
+    // A wake's turn has begun: its prompt hook hands over what waits. One the
+    // person's words went ahead of is still to begin its own.
     wokeAt = null;
-    const woke = wakeBy(wakingFor);
-    wakingFor = null;
+    const pageAt = pagePrompt(opening);
+    const ownAt = ownPrompt(opening, pageAt);
+    const woke = ownAt === -1 ? null : wakeBy(wakingFor);
+    if (ownAt !== -1) wakingFor = null;
     try {
       await update($, turn, () => e.turnId);
     } catch {
@@ -16849,7 +17147,7 @@ export const register: Register = (on) => {
     // that began first, a wake's or the person's own, leaves them waiting for
     // their own, since a page's bubble under another turn's reply, and the
     // same words typed again later, is what this window must never draw.
-    const page = takesTyped(typedFromPage, e.text) ? typedFromPage : null;
+    const page = pageAt === -1 ? null : typedFromPage;
     if (page !== null) {
       typedFromPage = null;
       // devcorner names them waiting until it has this turn's beginning.
@@ -16860,48 +17158,57 @@ export const register: Register = (on) => {
     }
     // A background command's end begins a turn with its notification: it
     // runs no more, which this turn's beginning tells the page.
-    const ended = endedTasks(e.text);
+    const ended = opening.flatMap(({ text }) => endedTasks(text));
     for (const id of ended) runningWork.delete(id);
     // The note of a move to the background, submitted alone, is the page's
     // doing, kept as the harness's line, never as the person's words.
-    const carried = carryingOn;
-    carryingOn = false;
-    const typed = page === null && woke === null;
-    const seen = typed ? seenFor(submitted, e.text, await $.clock.now()) : null;
-    const sent = typedAs(seen);
-    turnSent = sent && { ...sent, turn: e.turnId };
+    const carried = carryingOn && ownAt !== -1;
+    if (carried) carryingOn = false;
+    const seenAs = seenOf(opening, await $.clock.now());
+    const sent: Sent[] = [];
+    const begun = opening.map(({ text }, at): Begun => {
+      if (at === pageAt && page !== null)
+        return { text: page.text, from: "page", took: page.keys, images: [] };
+      if (at === ownAt && woke !== null)
+        return { text, from: "wake", took: [], images: [] };
+      const seen = seenAs[at] ?? null;
+      const theirs = typedAs(seen);
+      if (theirs !== null) sent.push(theirs);
+      // Claude Code goes on with the turn a crash cut off with no prompt at
+      // all, before anything else in the session it brought back.
+      const goesOn = resumed && seen === null && text.trim() === "";
+      const words: TurnWords =
+        carried && at === ownAt
+          ? { from: "harness", text: BACKGROUND_LINE }
+          : goesOn
+            ? { from: "harness", text: RESTARTED_LINE }
+            : turnWords(text, seen);
+      // Only the person's own words typed here carry what they pasted.
+      const images = words.from === "window" ? (seen?.images ?? []) : [];
+      return { ...words, took: [], images };
+    });
+    resumed = false;
+    turnSent = sent.length === 0 ? null : { turn: e.turnId, sent };
     // The move was heard since this turn began, before the chat had any of it.
-    if (sent !== null && mirror === null && leaving?.taking === true) {
+    if (sent.length > 0 && mirror === null && leaving?.taking === true) {
       unasked = e.turnId;
-      await tookSent($, sent);
+      for (const one of sent) await tookSent($, one, true);
       return next(e);
     }
-    // Claude Code goes on with the turn a crash cut off with no prompt at
-    // all, before anything else in the session it brought back.
-    const goesOn = resumed && seen === null && e.text.trim() === "";
-    resumed = false;
-    const words: TurnWords | null = !typed
-      ? null
-      : carried
-        ? { from: "harness", text: BACKGROUND_LINE }
-        : goesOn
-          ? { from: "harness", text: RESTARTED_LINE }
-          : turnWords(e.text, seen);
-    const from = page !== null ? "page" : woke !== null ? "wake" : words!.from;
     // Who started it, for devcorner's count of a chain of wakes (dc-t312):
     // words typed on the page are the person's too.
     void postTurn(
       $,
       e.turnId,
-      woke ?? { by: from === "harness" ? "harness" : "person" },
+      woke ?? {
+        by: begun.every((one) => one.from === "harness") ? "harness" : "person",
+      },
     );
-    // A command from the page begins its turn with the command's own prompt:
-    // the person said the line it was typed as.
-    const said = words?.text ?? page?.text ?? e.text;
-    if (from === "window" || from === "page")
-      keepExchange(exchanges, "person", said);
+    for (const { from, text } of begun)
+      if (from === "window" || from === "page")
+        keepExchange(exchanges, "person", text);
     // A turn the person began lets go of the page's words a stop held.
-    if (from === "window") {
+    if (begun.some((one) => one.from === "window")) {
       pageHeld = null;
       stoppedInWindow = null;
     }
@@ -16920,13 +17227,7 @@ export const register: Register = (on) => {
       mirror.parts = [];
       // Words waiting already came before this turn's reply, not during it.
       waitedAtStart = new Set(pageWords.map((w) => w.key));
-      beginPart($, mirror, e.turnId, {
-        text: said,
-        from,
-        took: page?.keys ?? [],
-        // Only the person's own words typed here carry what they pasted.
-        images: from === "window" ? (seen?.images ?? []) : [],
-      });
+      beginPart($, mirror, e.turnId, beginOf(begun));
       drawReplies($, ended);
       mirrorBeat($);
     }
@@ -16938,6 +17239,7 @@ export const register: Register = (on) => {
   // chunk passes on as it came, and its parts are posted in batches. A
   // subagent's steps are not the chat's.
   on("turn.step", async function* ($, e, next) {
+    if (e.agentId === undefined) await promptsStep($, e.turnId);
     const says =
       e.agentId === undefined ? await inModelsPlace($, e.turnId) : null;
     if (says !== null) {
@@ -17052,6 +17354,7 @@ export const register: Register = (on) => {
       void refresh($);
       return next(e);
     }
+    await promptsEnd($, e.turnId);
     stopFresh();
     // A subagent call still listed by its own id never came back (the turn
     // was stopped): it runs no more.
@@ -17500,7 +17803,8 @@ export const register: Register = (on) => {
               // A plan is its person's own to approve, so Claude Code
               // ignores an allow that does not hand the call's input back:
               // its dialog stays open and the call never ends.
-              updatedInput: e.tool_input,
+              // The call's input is an object; the hook's type has it unknown.
+              updatedInput: e.tool_input as Record<string, unknown>,
             }
         : {
             behavior: "deny" as const,
@@ -17608,8 +17912,9 @@ export const register: Register = (on) => {
   // The window's own task list, from the main loop's task calls as they end:
   // kept whether or not a chat is mirrored, so a chat opened later is sent
   // the list as it stands, and sent with the mirrored turn's parts.
-  for (const tool of ["TaskCreate", "TaskUpdate", "TodoWrite"])
-    on("tool.call", { tool }, async ($, e, next) => {
+  // One hook for each tool: the matcher types a tool by its literal name.
+  for (const tool of ["TaskCreate", "TaskUpdate", "TodoWrite"] as const)
+    on("tool.call", { tool: [tool] }, async ($, e, next) => {
       const ran = await next(e);
       if (
         e.agentId === undefined &&
@@ -17680,7 +17985,12 @@ export const register: Register = (on) => {
   // while the window states none. What the model reads is left as it was.
   on("tool.call", { tool: DEVCORNER_TOOL }, async ($, e, next) => {
     const ran = await next(e);
-    void claimFromCall($, e as Parameters<typeof claimFromCall>[1], ran);
+    void claimFromCall(
+      $,
+      // `e` is every tool's input here; the claim reads only what it names.
+      e as unknown as Parameters<typeof claimFromCall>[1],
+      ran,
+    );
     return ran;
   }).catch(($, e, next) => next(e));
   on("tool.call", { tool: FINISHER }, async ($, e, next) => {

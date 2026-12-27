@@ -2,6 +2,13 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.126.0 — 2026-12-27
+
+- A window chat's page shows every message you typed while Claude was answering, each once, in order and with its own images, with the reply after them. It showed only the last of those Claude Code takes together.
+- Each message stays with its own reply, also when the connection to devcorner is slow or stalls for a while.
+- If the chat moves just as those messages begin their turn, all of them are back at this session's prompt, not the last alone.
+- With an older devcorner the page shows them as one message, with nothing left out.
+
 ## 0.125.0 — 2026-12-27
 
 - A session that holds something you typed is not ended as its chat moves elsewhere or devcorner refuses it: a draft, words put aside with Ctrl+S, or messages you sent while Claude was answering and it had not come to, or just as the chat moved. They stay at that session's prompt, with nothing asked there, and the chat says how to open the session or end it. An image sent with waiting messages has to be attached again.
