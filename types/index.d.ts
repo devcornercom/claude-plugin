@@ -584,8 +584,51 @@ declare module "claude-code" {
        * of devcorner's line; null while no ask waits so.
        */
       unseenAsk: string | null;
+      /**
+       * How many times the prompt was emptied by no edit since something was
+       * last submitted there (`submittedHere`), the last at `at` (ms): while
+       * it is not 0, words may be put aside there (`RestartAnswer.draft`).
+       * `older` counts those before it that nothing accounted for, each
+       * perhaps of words or a shell line not heard of yet. `during`: the
+       * session was busy already at the last.
+       */
+      setAside: { times: number; older: number; at: number; during: boolean };
+      /**
+       * The words sent at the prompt while a turn ran that still wait for it,
+       * oldest first, each with whether Claude Code's row of its queue said
+       * it took them (`sentRow`).
+       */
+      sentHere: { text: string; kept: boolean }[];
+      /** How this session is being left, for the copy a reload loads next; null when it is not. */
+      leaving: Leaving | null;
     };
   }
+}
+
+/**
+ * A session being left: its chat went elsewhere, or refused it, and it is to
+ * end, or to be said to stay open.
+ */
+export interface Leaving {
+  /** The copy of the plugin (`generation`) that acts on it. */
+  by: string;
+  /** Why it is left, as its transcript says it. */
+  why: string;
+  /** The chat it had, or the launch that started it for one. */
+  chat: { thread: string } | { launch: number };
+  /** Whether what waits in it is being taken back: until then every turn that begins asks no model. */
+  taking: boolean;
+  /** Whether it was said to stay open, or could not be ended. */
+  said: boolean;
+  /** What was taken back and is not at the prompt yet, oldest first, and whether an image or a file came with any. */
+  words: string[];
+  media: boolean;
+  /** Whether the turn that begins next holds the last of `words`. */
+  begins: boolean;
+  /** How many times something was taken. */
+  times: number;
+  /** Whether a subagent ran in the background in the copy before `by`, which alone knew of it. */
+  subagent: boolean;
 }
 
 /** What a window still owes its chats' pages, kept for the next copy of the plugin and the next conversation. */

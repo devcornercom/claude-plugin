@@ -11,6 +11,7 @@ import type {
 } from "claude-code";
 
 import type {
+  Leaving,
   Owed,
   SignIn,
   Status,
@@ -44,6 +45,7 @@ import {
   chatCloseEvent,
   chatContinueEvent,
   chatFileEvent,
+  chatLeftEvent,
   chatOpenEvent,
   chatPartsEvent,
   chatRejoinEvent,
@@ -96,7 +98,13 @@ import {
 } from "./lasting-rules";
 import { midTurnWords } from "./mid-turn";
 import { keepStep, saidWords, type TurnStep } from "./turn-steps";
-import { agentsListed, processNow } from "../launcher/claude";
+import type { RestartAnswer, RestartAsk } from "../launcher/claude";
+import {
+  DRAFTS,
+  agentsListed,
+  processNow,
+  restartAnswerFile,
+} from "../launcher/claude";
 import type { LinkEnv } from "./row";
 import {
   hyperlinksIn,
@@ -195,6 +203,17 @@ const turnShown = atom(
 const owed = atom({ plugin: "devcorner", key: "owed" } as const, null);
 const unseenAsk = atom(
   { plugin: "devcorner", key: "unseenAsk" } as const,
+  null,
+);
+const setAside = atom({ plugin: "devcorner", key: "setAside" } as const, {
+  times: 0,
+  older: 0,
+  at: 0,
+  during: false,
+});
+const sentHere = atom({ plugin: "devcorner", key: "sentHere" } as const, []);
+const leavingKept = atom(
+  { plugin: "devcorner", key: "leaving" } as const,
   null,
 );
 
@@ -3095,14 +3114,14 @@ async function readVersionOnDisk($: Engine): Promise<string | null> {
 }
 
 /**
- * Idle, as a wake waits for: no turn, no background command or subagent
- * open, nothing typed in the prompt box, and nothing under way that a reload
- * would cut off: a wake or the page's words submitted whose turn has not
- * begun, a command from the page, words of the page waiting to be typed, or
- * an ask of a window chat still open.
+ * Whether anything is under way that a reload or a restart would cut off: a
+ * turn, a background command or subagent, a wake or the page's words
+ * submitted whose turn has not begun, a command from the page, words of the
+ * page waiting to be typed, an ask of a window chat still open, or the
+ * session's end (`leaving`).
  */
-async function reloadIdle($: Engine): Promise<boolean> {
-  if (
+async function underWay($: Engine): Promise<boolean> {
+  return (
     (await read($, turn)) !== null ||
     runningWork.size > 0 ||
     wokeAt !== null ||
@@ -3110,11 +3129,136 @@ async function reloadIdle($: Engine): Promise<boolean> {
     commandFromPage !== null ||
     shellFromPage !== null ||
     pageWords.length > 0 ||
-    asks.size > 0
-  )
-    return false;
+    asks.size > 0 ||
+    leaving !== null
+  );
+}
+
+/** Idle, as a wake waits for: nothing under way (`underWay`), and nothing typed in the prompt box. */
+async function reloadIdle($: Engine): Promise<boolean> {
+  if (await underWay($)) return false;
   const draft = await $.prompt.read().catch(() => ({ text: "x" }));
   return draft.text.trim() === "";
+}
+
+// What a restart would lose. The devcorner service restarts a session it
+// started, while its person is away, to bring it onto a new plugin or back to
+// its chat. Claude Code keeps what is typed at the prompt when the terminal
+// closes and loses it in a restart, and none of its records says there is
+// any (`draftHere`), so the service asks here first (`RESTART_ASK`, ../launcher/claude.ts):
+// Claude Code watches the file it asks in (`watchPaths`), and tells this copy,
+// a reload's too, as it is written.
+
+/** Whether a row says that what was typed at the prompt was submitted with no `prompt.submit` and no `command.run`: a shell line, or a slash command Claude Code does not know. */
+function submittedApart(row: {
+  type: string;
+  name?: string;
+  content: readonly { type: string; text?: unknown }[];
+}): boolean {
+  const said = String(row.content[0]?.text ?? "");
+  return row.type === "user"
+    ? said.startsWith("<bash-input>")
+    : row.name === "informational" && said.startsWith("Unknown command: ");
+}
+
+/** What this session holds that its person typed and a restart, or its end, would lose. Rejects where the prompt cannot be read. */
+async function draftHere($: Engine): Promise<RestartAnswer["draft"]> {
+  if ((await $.prompt.read()).text.trim() !== "") return "typed";
+  // Taken back, and not at the prompt yet.
+  if (leaving !== null && leaving.words.length > 0) return "queued";
+  // Claude Code takes all that waits as the session falls idle.
+  if (
+    (await read($, sentHere)).length > 0 &&
+    (await $.session.info()).state?.status !== "idle"
+  )
+    return "queued";
+  return (await read($, setAside)).times > 0 ? "aside" : null;
+}
+
+/** How soon after the prompt was emptied what emptied it is heard of, unless it had to wait: a command queued behind a turn, a shell line still running, and all that is queued behind one. */
+const SUBMIT_HEARD_MS = 500;
+
+/** How soon before or after the prompt was emptied the session turns busy with what was submitted there. */
+const SUBMIT_BUSY_MS = 250;
+
+/** Since when the session is busy, as Claude Code says it (`session.state`); null while it is not, and where this copy has not heard. */
+let busySince: number | null = null;
+
+/**
+ * Something typed at the prompt was submitted, which emptied it. Heard at
+ * once, it was the last emptying, and nothing was put aside before it: Claude
+ * Code puts such words back at the prompt as something is submitted, in place
+ * of emptying it. Heard later, it was the oldest emptying not accounted for,
+ * since words may have been put aside after it.
+ *
+ * Whatever waited may be heard of just after another emptying: words put
+ * aside as a shell line ends. So where the session was busy already as the
+ * prompt was last emptied, only what was heard as it was typed (`typed`, words
+ * sent while a turn runs) was heard at once.
+ */
+async function submittedHere($: Engine, typed = false): Promise<void> {
+  const now = await $.clock.now();
+  await update($, setAside, (was) => {
+    const { times, older, at, during } = was;
+    if (now - at < SUBMIT_HEARD_MS && (typed || !during))
+      return { ...was, times: 0, older: older + Math.max(0, times - 1) };
+    return older > 0
+      ? { ...was, older: older - 1 }
+      : { ...was, times: Math.max(0, times - 1) };
+  });
+}
+
+/**
+ * Words sent at the prompt while a turn runs wait in Claude Code's queue
+ * (`sentHere`), though `prompt.submit` is raised as they are sent. Its rows
+ * say when they leave it: one of the queue (`queue`) as they are put there
+ * and another as they join the turn under way or go back to the prompt, and
+ * one of the conversation (`prompt`) as they begin a turn of their own.
+ * Answers whether `text` began one now.
+ */
+async function sentRow(
+  $: Engine,
+  door: "queue" | "prompt",
+  text: string,
+): Promise<boolean> {
+  let began = false;
+  await update($, sentHere, (sent) => {
+    const entering =
+      door === "queue" ? sent.findIndex((w) => w.text === text && !w.kept) : -1;
+    if (entering !== -1)
+      return sent.map((w, at) => (at === entering ? { ...w, kept: true } : w));
+    const leaving = sent.findIndex((w) => w.text === text);
+    if (leaving === -1) return sent;
+    began = door === "prompt";
+    return sent.toSpliced(leaving, 1);
+  });
+  return began;
+}
+
+/**
+ * Answers the service's ask in `changed`, a file Claude Code saw change: only
+ * the file this session was given, only for the conversation the ask names,
+ * and not one the service took back meanwhile. A prompt that cannot be read
+ * gets no answer, which the service takes for not known.
+ */
+async function answerRestartAsk($: Engine, changed: string): Promise<void> {
+  const file = await $.env.get("DEVCORNER_RESTART_ASK");
+  if (!file || changed.split("/").pop() !== file.split("/").pop()) return;
+  if (!(await $.fs.exists(file))) return;
+  const asked = JSON.parse(
+    String(await $.fs.read(file)),
+  ) as Partial<RestartAsk>;
+  if (
+    typeof asked.ask !== "string" ||
+    asked.conversation !== (await $.session.id())
+  )
+    return;
+  const answer: RestartAnswer = {
+    ask: asked.ask,
+    draft: await draftHere($),
+    busy: await underWay($),
+  };
+  await $.fs.write(restartAnswerFile(file), JSON.stringify(answer));
 }
 
 /** The reload ask this conversation's last copy reloaded for, kept in the plugin's store; null for none. */
@@ -4068,21 +4212,25 @@ async function heardPage(
 /**
  * No window has chat `thread` now, says devcorner, and this one shows none:
  * the window that had it closed, or went to another conversation, while this
- * one has the same conversation open. Where the chat is that conversation's
- * (`mirroredKey`), it is asked for as at its start, and devcorner says whether
- * it is this window's (src/hub/laptop-chats.ts `laterWindow`). With no
- * `thread`, devcorner had the conversation itself not open (`openAgain`), and
- * its chat is asked for, whichever it is. A conversation whose own rejoin is
- * not settled yet asks for it by itself.
+ * one has the same conversation open. It is asked for as at its start, and
+ * devcorner says whether it is this window's (src/hub/laptop-chats.ts
+ * `laterWindow`). devcorner names the conversation's chat, so it is kept as
+ * that (`mirroredKey`) where this plugin's store names another or none, as
+ * for a transcript copied from another Claude Code folder: passed over, it
+ * would be told again at each held request. With no `thread`, devcorner had
+ * the conversation itself not open (`openAgain`), and the chat the store names
+ * is asked for, if any. A conversation whose own rejoin is not settled yet
+ * asks for it by itself.
  */
 async function takeFreed($: Engine, thread?: string): Promise<void> {
   const of = stay;
   if (mirror !== null || !of.arrived || !of.settled) return;
   const id = of.conversation ?? (await $.session.id());
   const own = await $.store.get(mirroredKey(id)).catch(() => null);
-  if (typeof own !== "string" || own !== (thread ?? own)) return;
+  if (thread === undefined && typeof own !== "string") return;
   if (of !== stay || !of.settled || mirror !== null) return;
   of.settled = false;
+  if (thread !== undefined && own !== thread) await nameChat($, id, thread);
   await rejoinMirror($, of, null);
 }
 
@@ -4105,8 +4253,8 @@ async function takeFreed($: Engine, thread?: string): Promise<void> {
  *   window that asks, and started by this script, never the model.
  * - `stop`, devcorner's page moved the window chat this window holds to
  *   devcorner and its person stopped it first: the chat is mirrored no
- *   more and this session ends, or stays open while a terminal is attached
- *   to it (`stopForMove`).
+ *   more and this session ends, or stays open for what it holds
+ *   (`stopForMove`).
  * Any other is left to its caller.
  */
 async function actOn($: Engine, held: Held): Promise<void> {
@@ -4123,6 +4271,7 @@ async function actOn($: Engine, held: Held): Promise<void> {
   } else if (held.kind === "stop") {
     stopForMove(
       $,
+      held.chat,
       `${held.chat} moved to ${held.to === null ? "devcorner" : `a window on ${held.to}`}, so this window no longer mirrors it.`,
       held.to,
     );
@@ -5976,7 +6125,7 @@ interface Stay {
   telling: Promise<boolean> | null;
   /** How many times devcorner was told its start again: an answer to what was asked before the last says nothing new. */
   tells: number;
-  /** How many times in a row it took its chat back (`takeChatBack`), the last at `tookBackAt`: one after a while begins the count again. */
+  /** How many times in a row it took its chat back (`takeChatBack`), the last at `tookBackAt`: one `LENT_AFTER_MS` later begins the count again. */
   tookBack: number;
   tookBackAt: number;
   /** When the window came to it, by this machine's clock (ms); null until it is asked for (`cameTo`). */
@@ -6949,6 +7098,8 @@ export interface PromptSeen {
   command: { name: string; args: string } | null;
   meta: boolean;
   at: number;
+  /** Whether an image or a file came with it. */
+  attached: boolean;
   /** The images pasted with it, read while this window mirrors a window chat (`pastedImages`); none otherwise. */
   images: WindowImage[];
 }
@@ -7853,6 +8004,8 @@ export function stepParts(
  */
 export const MIRROR_RETRY_MS = 5_000;
 const MIRROR_TRIES = 3;
+/** How long a window holds nothing before devcorner gives its chat to another on its conversation (`HOLD_GAP_MS` in src/hub/sockets.ts). */
+export const LENT_AFTER_MS = 15_000;
 
 /**
  * How many retries a post of a turn already over is given before it is
@@ -8356,7 +8509,8 @@ async function postMirror(
         }
         // Its person moved this chat elsewhere and told the window to stop
         // first (`stopForMove`). Every other refusal only stops the mirror.
-        if (body.code === "laptop-stopped") stopForMove($, why, undefined);
+        if (body.code === "laptop-stopped")
+          stopForMove($, m.thread, why, undefined);
         else {
           stopMirror($, why, elsewhere);
           // The conversation has none now, unless another window took its
@@ -8503,8 +8657,10 @@ async function postMirror(
  * meanwhile; `refused` when it is not this window's to take, with why:
  * devcorner knows by what a rejoin says of the window (`boundTo`) that another
  * has the chat, or it was taken back `MIRROR_TRIES` times in a row, none
- * `WAIT_RETRY_MS` after the one before: a window whose network goes now and
- * then, with another on its conversation, has it back each time.
+ * `LENT_AFTER_MS` after the one before. A window whose network goes again and
+ * again, with another on its conversation, has it back each time: devcorner
+ * lends its chat only once it was not heard for that long, where two windows
+ * that take it from each other do so at each post.
  */
 async function takeChatBack(
   $: Engine,
@@ -8512,7 +8668,7 @@ async function takeChatBack(
 ): Promise<"taken" | "unanswered" | { refused: string | null }> {
   const of = stay;
   const now = await $.clock.now();
-  if (now - of.tookBackAt > WAIT_RETRY_MS) of.tookBack = 0;
+  if (now - of.tookBackAt >= LENT_AFTER_MS) of.tookBack = 0;
   if (of.tookBack >= MIRROR_TRIES) return { refused: null };
   const { event } = await rejoinAsk($, of, m.thread, false);
   if (mirror !== m || of !== stay) return "unanswered";
@@ -8918,79 +9074,368 @@ function stopMirror($: Engine, why: string | null, chatGoesOn = false): void {
 /**
  * devcorner's page moves the window chat this window mirrors to devcorner,
  * or to a window on another machine, and its person stops this window, so
- * nothing is answered twice: the chat is mirrored no more, the turn the
- * window runs is aborted, and its own Claude Code session ends, unless a
- * terminal is attached to it (`endSession`). A window the ask reaches on its
- * held request comes here, naming where the chat went (`to`: a machine's
- * name, null for devcorner), and so does one that hears it at a post instead,
- * refused `laptop-stopped`, whose refusal's own words (`why`) say where (`to`
- * undefined).
+ * nothing is answered twice: the chat is mirrored no more, and the session is
+ * left (`leaveSession`): the turn it runs is aborted, what its person sent
+ * there and waited behind that turn is taken back unasked, and the session
+ * ends, unless it holds what its person typed or a terminal is attached to it.
+ * A window the ask reaches on its held request comes here, naming where the
+ * chat went (`to`: a machine's name, null for devcorner), and so does one that
+ * hears it at a post instead, refused `laptop-stopped`, whose refusal's own
+ * words (`why`) say where (`to` undefined).
  */
 function stopForMove(
   $: Engine,
+  chat: string,
   why: string | null,
   to: string | null | undefined,
 ): void {
   if (stoppingForMove) return;
   stoppingForMove = true;
-  const running = mirror?.turn ?? null;
+  // The turn under way began as the chat went: what it began with is not there.
+  const under = mirror?.turn ?? null;
+  const unsaid =
+    under !== null && mirror?.taken !== under && turnSent?.turn === under
+      ? turnSent
+      : null;
   // A chat this window no longer mirrors is not rejoined after a restart.
   void nameChat($, mirror?.conversation, null);
   // A session left open still begins the turn of the page's words that
   // waited in it, which the chat answers where it went.
   stopMirror($, why, true);
-  if (running !== null)
-    void $.turn.abort({ turnId: running }).catch(() => undefined);
-  endSession(
-    $,
+  leaveSession(
     to === undefined
       ? "this chat moved elsewhere"
       : to === null
         ? "this chat is devcorner's now"
         : `this chat moved to ${to}`,
+    { thread: chat },
+    true,
+    unsaid,
   );
 }
 
 /**
- * Ends this window's Claude Code session, saying `why` there, once the hook
- * that asked has returned: a command run from inside one waits on the turn it
- * holds, and Claude Code tears this copy down with the session. A window of
- * its own ends by Claude Code's own `/exit`, which leaves a background session
- * running idle (seen on 2.1.358): that one ends by `claude stop`, and never
- * while a terminal is attached to it, which would close on its person with
- * what they typed (the rule of `sessionOn`, ../launcher/claude.ts). It then
- * stays open, as does one whose Claude Code does not say, and its transcript
- * says `why`. One Claude Code refuses to end is said in the window, with what
- * to run.
+ * How this session is being left, from when its chat went elsewhere or refused
+ * it until the session ended or was said to stay open; null otherwise. Kept in
+ * `$.state` too (`keepLeaving`), where a copy a reload loads takes it over.
  */
-function endSession($: Engine, why: string): void {
-  $.clock.after(0, async () => {
-    const { agent, pid } = await backgroundHere($);
-    let refused: string;
-    try {
-      if (agent !== null && (await attachedHere($, pid)) !== false) {
-        $.ui.log(
-          `dc: ${why}. This session stays open: claude stop ${agent} ends it.`,
-        );
-        return;
-      }
-      $.ui.toast(`dc: ${why}, so this window's session ends`);
-      if (agent === null) {
-        await $.command.run({ command: "exit" });
-        return;
-      }
-      const ran = await $.process.run(["claude", "stop", agent], {
-        timeoutMs: AGENTS_READ_MS,
-      });
-      if (ran.exitCode === 0) return;
-      refused = `${ran.stderr} ${ran.stdout}`.trim();
-    } catch (error) {
-      refused = commandRefused(error);
+let leaving: Leaving | null = null;
+/** What the person sent that the window's last turn began with, and that turn. */
+let turnSent: (Sent & { turn: string }) | null = null;
+/** Tells `leaveSessions` that there is a session to leave. */
+let leavingHeard = () => {};
+/** The one read of what a copy before this one had left to do (`takeLeaving`), which every hook that needs it waits for. */
+let leavingTaken: Promise<void> | null = null;
+
+/** What a session whose chat went elsewhere answers, in place of a model, to what waited in it. */
+const TAKEN_BACK =
+  "Not asked: this chat went elsewhere before Claude read this. Words you sent are back at the prompt.";
+
+/** How long a session must do nothing before all that waited in it has begun: Claude Code begins the next some 30 ms after a turn or a command. */
+const TAKEN_BACK_MS = 500;
+/** How often the session is looked at meanwhile, and how often once that took longer than its end waits for. */
+const TAKING_LOOK_MS = [100, 1_000] as const;
+/** The longest a session's end waits for what waited in it, as behind a shell line that runs on. */
+const TAKING_WAIT_MS = 10_000;
+
+/** Has `leaveSessions` leave this session, saying `why`, with `taking` where what waits in it is taken back first, and with it `sent`. */
+function leaveSession(
+  why: string,
+  chat: Leaving["chat"],
+  taking: boolean,
+  sent: Sent | null = null,
+): void {
+  leaving = {
+    by: GENERATION,
+    why,
+    chat,
+    taking,
+    said: false,
+    words: [...(leaving?.words ?? []), ...(sent === null ? [] : [sent.text])],
+    media: (leaving?.media ?? false) || sent?.attached === true,
+    begins: false,
+    times: 0,
+    subagent: false,
+  };
+  leavingHeard();
+}
+
+/**
+ * Leaves this session each time it is to be left, however that was heard.
+ *
+ * A move is most often heard in a turn, at a refused post, and aborts it.
+ * Until the hooks of an aborted turn have returned, Claude Code rejects what
+ * they wait for (`$.clock.sleep`, `$.process.run`) with `turn-abort`, in a
+ * timer they armed too. So nothing of it is done there: this is begun by
+ * `session.start`, whose calls belong to no turn, and runs as long as this
+ * copy of the plugin does.
+ */
+async function leaveSessions($: Engine): Promise<void> {
+  await (leavingTaken ??= takeLeaving($));
+  while (!(await superseded($))) {
+    const one = leaving;
+    if (one === null) {
+      await new Promise<void>((heard) => (leavingHeard = heard));
+      continue;
     }
-    $.ui.toast(
-      `dc: could not end this session (${refused}): ${agent === null ? "type /exit" : `run claude stop ${agent}`} to end it`,
+    await keepLeaving($);
+    if (one.taking) await takeSentBack($, one);
+    // Read while what is sent here is still taken back, since it takes a while.
+    const here = one.said ? null : await backgroundHere($);
+    // Another copy, or another move, goes on with it.
+    if (leaving !== one || (await superseded($))) continue;
+    one.taking = false;
+    const back = one.words.length > 0;
+    if (back) await putSentBack($, one);
+    // The chat may be this session's again meanwhile.
+    if (here !== null && mirror === null) await endSession($, one, here, back);
+    if (leaving === one) leaving = null;
+    await keepLeaving($);
+  }
+}
+
+/** Whether a subagent runs here, in the background or in a turn. */
+const subagentRuns = (): boolean =>
+  [...runningWork.values()].some((work) => work.kind === "subagent");
+
+/** Keeps `leaving` in `$.state`, unless a newer copy took it over. */
+async function keepLeaving($: Engine): Promise<void> {
+  await update($, leavingKept, (was) =>
+    was !== null && was.by !== GENERATION
+      ? was
+      : leaving && { ...leaving, by: GENERATION, subagent: subagentRuns() },
+  ).catch((error: unknown) =>
+    $.ui.log(
+      `devcorner could not keep how this session is left: ${errorText(error)}`,
+      { to: "debug" },
+    ),
+  );
+}
+
+/** Takes over, as this copy loads, the session the one before it was leaving. */
+async function takeLeaving($: Engine): Promise<void> {
+  await update($, leavingKept, (was) => {
+    leaving ??= was && { ...was, words: [...was.words] };
+    return was && { ...was, by: GENERATION };
+  }).catch((error: unknown) =>
+    $.ui.log(
+      `devcorner could not read how this session is left: ${errorText(error)}`,
+      { to: "debug" },
+    ),
+  );
+}
+
+/**
+ * Takes back what the person sent in this session and Claude had not come to
+ * as its chat went elsewhere: asked there, it would spend tokens in a session
+ * no page shows. Claude Code takes nothing out of its queue for a plugin, and
+ * begins what waits as soon as the turn under way is aborted, as it is here.
+ * So a turn that begins meanwhile asks no model (`turn.step`), and a command
+ * that waited does not run (`command.run`). What of them is the person's is
+ * kept in `leaving`, for the prompt, where it is a draft like any other
+ * (`putSentBack`). A shell line that waited runs, which no hook can stop, and
+ * its output is asked of no model.
+ *
+ * Over once the session's main loop did nothing for a while. Where that takes
+ * longer than its end waits for, the end is settled first.
+ */
+async function takeSentBack($: Engine, one: Leaving): Promise<void> {
+  // A background subagent keeps the session busy, and nothing waits for it.
+  // A background command does not, so one hides no shell line that runs.
+  const works = async () =>
+    (await read($, turn)) !== null ||
+    ((await $.session.info()).state?.status === "busy" &&
+      !subagentRuns() &&
+      !one.subagent);
+  let stopped: string | null = null;
+  let still = 0;
+  try {
+    for (let waited = 0; one.taking && still < TAKEN_BACK_MS;) {
+      const under = await read($, turn);
+      if (under !== null && under !== unasked && under !== stopped) {
+        stopped = under;
+        void $.turn.abort({ turnId: under }).catch(() => undefined);
+      }
+      const look = TAKING_LOOK_MS[waited < TAKING_WAIT_MS ? 0 : 1];
+      const { times } = one;
+      await new Promise<void>((done) => $.clock.after(look, done));
+      if (leaving !== one || (await superseded($))) return;
+      waited += look;
+      still = (await works()) || times !== one.times ? 0 : still + look;
+      if (waited >= TAKING_WAIT_MS && !one.said && mirror === null) {
+        const here = await backgroundHere($);
+        await endSession($, one, here, false);
+        await keepLeaving($);
+      }
+    }
+  } catch (error) {
+    $.ui.log(
+      `devcorner could not wait for what was sent here: ${errorText(error)}`,
+      { to: "debug" },
     );
+  }
+}
+
+/** What Claude Code wraps a long paste in as it is sent. */
+const PASTED =
+  /(?:\n\n)?<pasted_content id="([^"]*)">\n([\s\S]*?)\n<\/pasted_content id="\1">(?:\n\n)?/g;
+
+/** Puts what was taken back at the prompt (`takeSentBack`), after what is typed there. Where it cannot be, as under a dialog open over the prompt, the transcript holds it. */
+async function putSentBack($: Engine, one: Leaving): Promise<void> {
+  const words = one.words.join("\n").replace(PASTED, "$2");
+  const filled = async () => {
+    const { text } = await $.prompt.read();
+    // The copy a reload replaced may have ended just after it did this.
+    if (one.by !== GENERATION && text.endsWith(words)) return true;
+    const { isFilled } = await $.prompt.fill({
+      text: text.trim() === "" ? words : `\n${words}`,
+      mode: "append",
+    });
+    return isFilled;
+  };
+  if (!(await filled().catch(() => false)))
+    $.ui.log(
+      `dc: these words of yours were not asked, and could not be put back at the prompt:\n${words}`,
+    );
+  if (one.media)
+    $.ui.log(
+      "dc: what you attached to these words is not back at the prompt with them: attach it again before you send them.",
+    );
+  one.words = [];
+  one.media = false;
+  await keepLeaving($);
+}
+
+/** Something the person sent at this window's prompt, as they typed it, and whether an image or a file came with it. */
+interface Sent {
+  text: string;
+  attached: boolean;
+}
+
+/** What the person typed for a prompt, a slash command by its line; null for one they did not type here. */
+function typedAs(seen: PromptSeen | null): Sent | null {
+  if (seen?.origin?.kind !== "composer" || seen.meta) return null;
+  const { command, attached } = seen;
+  return {
+    text: command === null ? seen.text : slashLine(command.name, command.args),
+    attached,
+  };
+}
+
+/** Keeps what is taken back while this session is left (`takeSentBack`). */
+async function tookSent($: Engine, sent: Sent): Promise<void> {
+  if (leaving === null) return;
+  leaving.times += 1;
+  leaving.words.push(sent.text);
+  leaving.media ||= sent.attached;
+  await keepLeaving($);
+}
+
+/** Keeps the words the turn that begins next holds, where that turn is taken back. */
+async function sentBegins($: Engine, sent: Sent): Promise<void> {
+  await (leavingTaken ??= takeLeaving($));
+  if (leaving?.taking !== true) return;
+  leaving.begins = true;
+  await tookSent($, sent);
+}
+
+/**
+ * Whether the turn that begins with `text` is taken back: every one that
+ * begins while this session is left. Its words are kept as they were sent
+ * (`sentBegins`), but where that was just before the move was heard.
+ */
+async function turnTaken($: Engine, text: string): Promise<boolean> {
+  await (leavingTaken ??= takeLeaving($));
+  if (leaving?.taking !== true) return false;
+  leaving.times += 1;
+  if (!leaving.begins) {
+    const sent = typedAs(seenFor(submitted, text, await $.clock.now()));
+    if (sent !== null) await tookSent($, sent);
+  }
+  if (leaving !== null) leaving.begins = false;
+  return true;
+}
+
+/** What the main loop's turn `id` answers without asking a model: one of the page's words said to another chat (`placed`), or one under way as this session is left (`turnTaken`); null for any other. */
+async function inModelsPlace($: Engine, id: string): Promise<string | null> {
+  if (placed?.turn === id && (await placed.elsewhere)) return OTHER_CHAT;
+  await (leavingTaken ??= takeLeaving($));
+  return unasked === id || leaving?.taking === true ? TAKEN_BACK : null;
+}
+
+/**
+ * Ends this window's Claude Code session, saying why there. A window of
+ * its own ends by Claude Code's own `/exit`, which leaves a background session
+ * running idle (seen on 2.1.358): that one ends by `claude stop`. Run by
+ * `leaveSessions`, never from inside a hook: a command would wait on the turn
+ * the hook holds, and Claude Code tears this copy down with the session.
+ *
+ * Never one that holds what its person typed (`draftHere`), a window of its
+ * own or not, nor a background one while a terminal is attached to it, which
+ * would close on its person (the rule of `sessionOn`, ../launcher/claude.ts),
+ * or whose Claude Code does not say. It then stays open: its transcript says
+ * why, and so does the chat it had or was started for, where its person
+ * finds what opens it and what ends it. One Claude Code refuses to end, or
+ * whose prompt cannot be read, is said in the window, with what to run.
+ * `here` is how Claude Code lists this window, and `back` whether something
+ * sent there was taken back (`takeSentBack`): ended, the session would lose it.
+ */
+async function endSession(
+  $: Engine,
+  one: Leaving,
+  here: ListedWindow,
+  back: boolean,
+): Promise<void> {
+  one.said = true;
+  const { why, chat } = one;
+  const { background, agent, pid } = here;
+  let refused: string;
+  try {
+    const kept =
+      (back ? "queued" : null) ??
+      (await draftHere($)) ??
+      (agent !== null && (await attachedHere($, pid)) !== false
+        ? "terminal"
+        : null);
+    if (kept !== null) {
+      $.ui.log(
+        `dc: ${why}. This session stays open${kept === "terminal" ? "" : `, for ${DRAFTS[kept]}`}: ${agent !== null ? `claude stop ${agent} ends it` : background === null ? "claude agents lists it if it runs in the background, and /exit ends one that does not" : "/exit ends it"}.`,
+      );
+      await tellLeft($, chatLeftEvent({ chat, background, agent, kept }));
+      return;
+    }
+    $.ui.toast(`dc: ${why}, so this window's session ends`);
+    if (agent === null) {
+      await $.command.run({ command: "exit" });
+      return;
+    }
+    const ran = await $.process.run(["claude", "stop", agent], {
+      timeoutMs: AGENTS_READ_MS,
+    });
+    if (ran.exitCode === 0) return;
+    refused = `${ran.stderr} ${ran.stdout}`.trim();
+  } catch (error) {
+    refused = commandRefused(error);
+  }
+  $.ui.toast(
+    `dc: could not end this session (${refused}): ${agent === null ? "type /exit" : `run claude stop ${agent}`} to end it`,
+  );
+}
+
+/** Tells the chat that this session was left open (`endSession`). Where devcorner does not take it, the session's transcript alone says so. */
+async function tellLeft(
+  $: Engine,
+  left: ReturnType<typeof chatLeftEvent>,
+): Promise<void> {
+  const told = await postAsYou($, left, {
+    command: "this",
+    nothing: "its chat does not say that this session was left open",
   });
+  if (typeof told !== "string" && told.status === 200) return;
+  $.ui.log(
+    `The chat was not told that this session was left open: ${typeof told === "string" ? told : told.status}`,
+    { to: "debug" },
+  );
 }
 
 /** Whether a terminal is attached to this background session, whose process is `pid`, by Claude Code's own record of it (`processNow`); null where it does not say. */
@@ -9027,13 +9472,17 @@ async function endRefused(
   of: Stay,
   launch: string | null,
   status: number,
-  chat: string,
+  chat: string | null,
 ): Promise<void> {
   if (launch === null || !refusedJoin(status)) return;
   if (mirror === null) await rejoinForTurn($);
   if (mirror !== null || of !== stay || !of.settled) return;
   if ((await read($, turn)) !== null) return;
-  endSession($, `devcorner refused this session's join to ${chat}`);
+  leaveSession(
+    `devcorner refused this session's join to ${chat ?? "its chat"}`,
+    chat === null ? { launch: Number(launch) } : { thread: chat },
+    false,
+  );
 }
 
 // ---- Asks in a window chat ----
@@ -13530,6 +13979,11 @@ async function mirrorOpened(
   };
   const showing = mirror;
   stoppingForMove = false;
+  // The chat is this session's again: what is sent here is asked.
+  if (leaving !== null) {
+    leaving.taking = false;
+    void keepLeaving($);
+  }
   if (showing.turn !== null) mirrorBeat($);
   // The page's words those posts take are never typed again before they went.
   for (const { begin, join } of [...mirror.unsent, { ...mirror, join: [] }])
@@ -13726,7 +14180,7 @@ async function chatHere($: Engine, words: string): Promise<string> {
     (await reading).background,
     of,
   );
-  await endRefused($, of, launch, posted.status, "its chat");
+  await endRefused($, of, launch, posted.status, null);
   return launch === null ? withRename(said, posted) : said;
 }
 
@@ -14303,7 +14757,7 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
  * waits for this and answers `OTHER_CHAT` itself, and no page is told of it.
  */
 let placed: { turn: string; elsewhere: Promise<boolean> } | null = null;
-/** That turn, once it is known to be one. */
+/** That turn, once it is known to be one, or one taken back as this session is left (`turnTaken`). */
 let unasked: string | null = null;
 
 /** Why the window drops the page's words said to another chat (`forAnotherChat`). */
@@ -15964,14 +16418,86 @@ export const register: Register = (on) => {
         void rejoinDue($);
       }
     }
-    if (e.source !== "compact" || mirror === null) return ran;
+    const ask = await $.env.get("DEVCORNER_RESTART_ASK").catch(() => undefined);
+    const watched = ask
+      ? { ...ran, watchPaths: [...(ran.watchPaths ?? []), ask] }
+      : ran;
+    if (e.source !== "compact" || mirror === null) return watched;
     return {
-      ...ran,
+      ...watched,
       additionalContext: [
         ...(ran.additionalContext ?? []),
         LAPTOP_CHAT_INSTRUCTION,
       ],
     };
+  });
+
+  on("classic.FileChanged", async ($, e, next) => {
+    await answerRestartAsk($, e.file_path).catch((error: unknown) =>
+      $.ui.log(
+        `devcorner did not say what a restart would lose: ${errorText(error)}`,
+        { to: "debug" },
+      ),
+    );
+    return next(e);
+  });
+
+  // A prompt emptied by no edit: submitted, cleared, or put aside (Ctrl+S),
+  // which Claude Code does not tell apart. What the person submits next says
+  // it is none of the last (`submittedHere`), or puts the words back at the
+  // prompt.
+  on("prompt.change", { origin: { kind: "clear" } }, async ($, e, next) => {
+    const at = await $.clock.now();
+    const during = busySince !== null && at - busySince > SUBMIT_BUSY_MS;
+    await update($, setAside, (was) => ({
+      ...was,
+      times: was.times + 1,
+      at,
+      during,
+    }));
+    return next(e);
+  });
+
+  on("session.state", async ($, e, next) => {
+    if (e.status === "idle") busySince = null;
+    else busySince ??= await $.clock.now();
+    return next(e);
+  });
+
+  // Two things typed there submit no prompt and run no command: a shell line
+  // (`!`), whose row comes once it ends, and a slash command Claude Code does
+  // not know.
+  on("session.append", { door: ["command", "notice"] }, async ($, e, next) => {
+    if (submittedApart(e.message)) await submittedHere($);
+    return next(e);
+  });
+
+  on("session.append", { door: ["queue", "prompt"] }, async ($, e, next) => {
+    if (e.agentId === undefined && (await read($, sentHere)).length > 0) {
+      const text = e.message.content
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("");
+      if (await sentRow($, e.door as "queue" | "prompt", text))
+        await sentBegins($, {
+          text,
+          attached: e.message.content.some((block) => block.type !== "text"),
+        });
+    }
+    return next(e);
+  });
+
+  on("command.run", async ($, e, next) => {
+    // The answer /btw shows is in no conversation: while it may be open the
+    // prompt counts as cleared.
+    if (e.origin?.kind !== "composer") return next(e);
+    if (e.command !== "btw") await submittedHere($);
+    await (leavingTaken ??= takeLeaving($));
+    if (leaving?.taking !== true) return next(e);
+    await tookSent($, {
+      text: slashLine(e.command, e.args),
+      attached: false,
+    });
+    return { text: TAKEN_BACK };
   });
 
   // The engine raises this when a window moves a whole point, after a turn.
@@ -16054,6 +16580,7 @@ export const register: Register = (on) => {
       return GENERATION;
     }).catch(() => {});
     await (owedTaken ??= takeOwed($));
+    void leaveSessions($);
     const coming = await read($, arrival).catch(() => null);
     replacedOne ||=
       coming !== null || (before !== null && before !== GENERATION);
@@ -16148,6 +16675,22 @@ export const register: Register = (on) => {
   // harness made as a short line, never as the person's words. Only seen,
   // never changed, but for the page's words said to another chat, dropped.
   on("prompt.submit", async ($, e, next) => {
+    if (e.origin?.kind === "composer") {
+      const waits = e.turnId !== undefined;
+      // A copy a reload loads is told once more of words that waited then, as
+      // they begin their turn: they leave the queue here, and not again by
+      // their row.
+      const again =
+        !waits &&
+        (await read($, sentHere)).length > 0 &&
+        (await sentRow($, "prompt", e.text));
+      if (!again) await submittedHere($, waits);
+      if (waits)
+        await update($, sentHere, (sent) => [
+          ...sent,
+          { text: e.text, kept: false },
+        ]);
+    }
     if (e.origin?.kind === "plugin") await (owedTaken ??= takeOwed($));
     if (
       e.origin?.kind === "plugin" &&
@@ -16211,14 +16754,19 @@ export const register: Register = (on) => {
       // One that joins the turn under way brings its subagent's reply there.
       drawReplies($, ended);
     }
-    noteSubmitted(submitted, {
+    const seen: PromptSeen = {
       text: e.text,
       origin: e.origin ?? null,
       command: e.command ?? null,
       meta: e.isMeta === true,
       at: await $.clock.now(),
+      attached: (e.attachments ?? []).length > 0,
       images: withinPost(images),
-    });
+    };
+    noteSubmitted(submitted, seen);
+    // Words sent behind a turn begin theirs by their row (`sentRow`).
+    const sent = e.turnId === undefined ? typedAs(seen) : null;
+    if (sent !== null) await sentBegins($, sent);
     return next(e);
   });
 
@@ -16234,6 +16782,7 @@ export const register: Register = (on) => {
     };
     await (owedTaken ??= takeOwed($));
     const ours = takesTyped(typedFromPage, e.text) ? typedFromPage : null;
+    if (await turnTaken($, e.text)) unasked = e.turnId;
     if (ours === null) place(false);
     const of = stay;
     try {
@@ -16279,7 +16828,7 @@ export const register: Register = (on) => {
     }
     void keepFresh($);
     if (unasked === e.turnId) {
-      letGoTyped($);
+      if (ours !== null) letGoTyped($);
       return next(e);
     }
     // A mirrored chat's page is heard in the turn too: a window whose
@@ -16319,6 +16868,14 @@ export const register: Register = (on) => {
     carryingOn = false;
     const typed = page === null && woke === null;
     const seen = typed ? seenFor(submitted, e.text, await $.clock.now()) : null;
+    const sent = typedAs(seen);
+    turnSent = sent && { ...sent, turn: e.turnId };
+    // The move was heard since this turn began, before the chat had any of it.
+    if (sent !== null && mirror === null && leaving?.taking === true) {
+      unasked = e.turnId;
+      await tookSent($, sent);
+      return next(e);
+    }
     // Claude Code goes on with the turn a crash cut off with no prompt at
     // all, before anything else in the session it brought back.
     const goesOn = resumed && seen === null && e.text.trim() === "";
@@ -16381,17 +16938,15 @@ export const register: Register = (on) => {
   // chunk passes on as it came, and its parts are posted in batches. A
   // subagent's steps are not the chat's.
   on("turn.step", async function* ($, e, next) {
-    if (
-      e.agentId === undefined &&
-      placed?.turn === e.turnId &&
-      (await placed.elsewhere)
-    ) {
-      yield { kind: "text", index: 0, text: OTHER_CHAT };
+    const says =
+      e.agentId === undefined ? await inModelsPlace($, e.turnId) : null;
+    if (says !== null) {
+      yield { kind: "text", index: 0, text: says };
       yield { kind: "stop", stopReason: "end_turn", usage: null };
       return {
         turnId: e.turnId,
         index: e.index,
-        answer: OTHER_CHAT,
+        answer: says,
         toolUses: [],
         stopReason: "end_turn",
         usage: null,

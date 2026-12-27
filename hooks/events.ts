@@ -381,6 +381,28 @@ export function chatCloseEvent(thread: string) {
 }
 
 /**
+ * A session devcorner would have ended, as its chat went elsewhere or
+ * refused it, that stays open for what it holds (`kept`), told to that chat:
+ * by its id, else by the launch that started the session for it.
+ * `background` is whether it is a background session, null when that could
+ * not be read, and `agent` the id Claude Code lists such a one by.
+ */
+export function chatLeftEvent(e: {
+  chat: { thread: string } | { launch: number };
+  background: boolean | null;
+  agent: string | null;
+  kept: "typed" | "queued" | "aside" | "terminal";
+}) {
+  return {
+    hook_event_name: "ChatLeft",
+    ...e.chat,
+    background: e.background,
+    agent: e.agent,
+    kept: e.kept,
+  };
+}
+
+/**
  * One post of a window chat's turn: its parts, the page's words it began
  * with or joined and how long each was held, its end, whether a Stop in the
  * window holds the page's words (`holds`), the copy that posts

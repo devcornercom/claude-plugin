@@ -2,7 +2,8 @@
 // window chat, as commands and the reading of their answers, run by the
 // devcorner service (./claude-start.ts) in a chat's worktree; the Claude
 // Code plugin (plugins/claude-code/hooks/register.tsx) reads `claude agents`
-// with it too. Pure, with no import, so the plugin's module can take it in
+// with it too, and says what a restart would lose of its session
+// (`RESTART_ASK`). Pure, with no import, so the plugin's module can take it in
 // and the repo's typecheck reads it without the plugin's own types.
 
 /** A model the devcorner service can start a Claude Code chat on, as its offer names it. */
@@ -306,13 +307,14 @@ export type Life = "parked" | "runs" | "unknown";
  * (`life`; null for an id that is no session's), `found` as `claude agents`
  * lists it: one that runs is said as `running` with the id that opens it,
  * whether it is in a turn, at its prompt or in a terminal window, and one
- * whose state could not be read as `failed`. Null when it is to be brought
- * back.
+ * whose state could not be read as `failed`. `draft` says what a restart would
+ * lose at its prompt. Null when it is to be brought back.
  */
 export function revivalLeft(
   revival: Revival,
   life: Life | null,
   found?: ListedAgent,
+  draft: string | null = null,
 ): Revived | null {
   const id = revival.respawn;
   const window =
@@ -334,7 +336,7 @@ export function revivalLeft(
         : window
           ? `Session ${id} still runs on this machine, in its own terminal window, so it was left as it is: switch to that window.`
           : idle
-            ? `This conversation is open in background session ${id} on this machine, so that session was left as it is and what you say here waits. Go on in it, or end it with claude stop ${id}: this chat then comes back for what waits here, or when you open it.`
+            ? `This conversation is open in background session ${id} on this machine${draft === null ? "" : `, and a restart would lose ${draft}`}, so that session was left as it is and what you say here waits. Go on in it, or end it with claude stop ${id}: this chat then comes back for what waits here, or when you open it.`
             : `Background session ${id} still runs on this machine, in a turn (a long command, or a question waiting for you), so it was not restarted: claude attach ${id} opens it.`,
       bg: window ? null : id,
     };
@@ -641,6 +643,45 @@ export function listedLife(
     ? "runs"
     : "parked";
 }
+
+/**
+ * The variable that names the file the devcorner service asks a session it
+ * started what a restart would lose of it with (`RestartAsk`). Claude Code
+ * watches that file for the plugin, which answers in the one beside it
+ * (`restartAnswerFile`), so neither waits on devcorner.
+ */
+export const RESTART_ASK = "DEVCORNER_RESTART_ASK";
+
+/** Where the plugin answers the ask in `file`. */
+export const restartAnswerFile = (file: string) => `${file}.answer`;
+
+/** The service's ask: its own mark, and the conversation it asks, since a Claude Code the session starts has the same variable. */
+export interface RestartAsk {
+  ask: string;
+  conversation: string;
+}
+
+/**
+ * What a restart would lose of the session, as its plugin says it to the ask
+ * it names: words or an image `typed` at the prompt, which a closed terminal
+ * leaves there, words sent there that wait for a turn to end (`queued`), or
+ * words that may be put `aside` (Claude Code's stash, which looks to a plugin
+ * as a prompt cleared does); and whether anything is under way (`busy`), as
+ * words of the chat's page waiting to be typed in.
+ */
+export interface RestartAnswer {
+  ask: string;
+  draft: "typed" | "queued" | "aside" | null;
+  busy: boolean;
+}
+
+/** Each draft a session may keep, named as what ending or restarting the session would lose. */
+export const DRAFTS: Record<NonNullable<RestartAnswer["draft"]>, string> = {
+  typed: "what is typed at its prompt",
+  queued: "what was sent at its prompt and is not answered yet",
+  aside:
+    "words that may be put aside at its prompt, or wait there behind a command",
+};
 
 /** How many sessions of a Revive all a launcher brings back at once (devcorner's `REVIVE_AT_ONCE`): the laptop runs short of memory. */
 export const REVIVE_AT_ONCE = 2;

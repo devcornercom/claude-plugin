@@ -2,6 +2,14 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.125.0 — 2026-12-27
+
+- A session that holds something you typed is not ended as its chat moves elsewhere or devcorner refuses it: a draft, words put aside with Ctrl+S, or messages you sent while Claude was answering and it had not come to, or just as the chat moved. They stay at that session's prompt, with nothing asked there, and the chat says how to open the session or end it. An image sent with waiting messages has to be attached again.
+- The devcorner program asks the plugin what is at a chat's prompt before it restarts the chat, so your idle chats can move to a new version of this plugin by themselves without losing a draft. The first chats to do so are those already on this version: one on an older version starts on it after its next pause, or by `/restart` from its page.
+- A window on a copy of a conversation, from another computer or another Claude Code folder, takes the chat once no other window has it. On a computer with no Node it was told so every 15 seconds and never did.
+- A window that loses its network again and again has its chat back each time, not three times alone.
+- It works best with version 0.6.24 of the devcorner program.
+
 ## 0.124.0 — 2026-12-26
 
 - A window that is open on a conversation has its chat again by itself. When two windows are open on one conversation and the one with the chat closes, is killed or leaves by `/resume`, the other takes it within seconds. The window it was taken from has it back as soon as it can reach devcorner again.
