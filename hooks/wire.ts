@@ -37,6 +37,54 @@ export function markerFile(id: string, env: StateEnv): string | undefined {
   return base ? `${base}/waiting/${id}.waiting` : undefined;
 }
 
+/** How long past its end an ask with no answer is told devcorner again: it may hand over on it still, once it gets to a call the machine gave up (`LOST_TOLD` in hooks/devcorner.sh). */
+const LOST_TOLD_MS = 120_000;
+
+/** An ask of the hook script's with no answer (`asks` in hooks/devcorner.sh). */
+export interface LostAsk {
+  id: string;
+  file: string;
+  /** Whether its call has ended: until then its answer may come. */
+  lost: boolean;
+  /** How long until devcorner can hand nothing on it any more, so it is told a last time and forgotten; past that, 0 or less. */
+  overIn: number;
+}
+
+/** The folder the hook script notes its asks in, beside the markers. */
+export function asksDir(env: StateEnv): string | undefined {
+  const base = stateDir(env);
+  return base && `${base}/asks`;
+}
+
+/**
+ * The asks of conversation `id`'s own hooks that have no answer, from the
+ * names of the files in their folder: `<conversation>.<ask>.ask` while one
+ * may still be answered, `.lost` once it failed. An ask's id begins with the
+ * second by which its call has ended.
+ */
+export function lostAsksIn(
+  names: readonly string[],
+  id: string,
+  nowMs: number,
+): LostAsk[] {
+  return names.flatMap((file) => {
+    const [conversation, ask = "", state, more] = file.split(".");
+    const second = /^(\d+)-\d+$/.exec(ask)?.[1];
+    if (conversation !== id || second === undefined || more !== undefined)
+      return [];
+    const ends = Number(second) * 1000;
+    if (state !== "ask" && state !== "lost") return [];
+    return [
+      {
+        id: ask,
+        file,
+        lost: state === "lost" || ends < nowMs,
+        overIn: ends + LOST_TOLD_MS - nowMs,
+      },
+    ];
+  });
+}
+
 /** The variables the plugin's folder is named from. */
 export type StateEnv = { state?: string; cache?: string; home?: string };
 

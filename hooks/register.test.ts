@@ -151,7 +151,9 @@ import { TRAIL_LINES, trailWhy } from "./trail";
 import {
   IDLE_MS,
   WAITING_MS,
+  cutOffIds,
   handOverToast,
+  isWakePrompt,
   nextStep,
   noticeToast,
   wakePrompt,
@@ -673,6 +675,8 @@ function world(
   const seen = {
     /** The main conversation as the next request sends it, each message by its text (`$.session.messages({ as: "api" })`): the first, and what each step's results went on with (`stepDone`). */
     request: ["the first prompt"],
+    /** The conversation's rows in full, in place of `request`, as a session that comes back holds them. */
+    rows: null as { role: "user" | "assistant"; text: string }[] | null,
     /** Variables whose next read fails, once each (dc-t577). */
     envFails: [] as string[],
     asks: 0,
@@ -685,6 +689,8 @@ function world(
     submitRefused: false,
     /** Why Claude Code drops a prompt the plugin submits, as it does while a Stop in the window stands: the call resolves `{ drop }`, never rejects. */
     submitDropped: null as string | null,
+    /** Awaited before a prompt the plugin submits goes in, as one Claude Code keeps behind a turn. */
+    submitWaits: null as Promise<void> | null,
     /** The prompts Claude Code dropped, in order. */
     dropped: [] as string[],
     toasts: [] as string[],
@@ -855,6 +861,10 @@ function world(
     /** What each Turn carried (dc-t312, part 4), and how devcorner answers it. */
     turns: [] as { body: Record<string, unknown>; token: string }[],
     turnAnswer: { ok: true, cleared: [] } as Record<string, unknown>,
+    /** What each Unread gave back, and the conversation it was said of; devcorner takes all of it unless `takesBack` is false, and refuses with `unreadRefused` while that is set. */
+    unread: [] as { session: string; messages: string[]; asks: string[] }[],
+    takesBack: true,
+    unreadRefused: null as number | null,
     /** What each Paste and Pastes carried (dc-t490), with its token, and how devcorner answers them. */
     pasteReads: [] as { body: Record<string, unknown>; token: string }[],
     pasteAnswer: { status: 200, body: { paste: null } as unknown } as
@@ -1079,6 +1089,21 @@ function world(
         return { value: { status: 204, ok: true, headers: {}, text: "" } };
       }
       return reply(seen.sendAnswer.status, seen.sendAnswer.body);
+    }
+    if (sent.hook_event_name === "Unread") {
+      const { session_id: session, messages, asks } = sent;
+      seen.unread.push({ session, messages, asks });
+      if (seen.unreadRefused !== null) return reply(seen.unreadRefused, {});
+      return reply(
+        200,
+        seen.takesBack
+          ? {
+              ok: true,
+              back: asks.length > 0 ? [...messages, "dc-m4"] : messages,
+              asks,
+            }
+          : { ok: true, back: [], asks: [] },
+      );
     }
     if (sent.hook_event_name === "Turn") {
       seen.turns.push({ body: sent, token: bearer });
@@ -1524,10 +1549,9 @@ function world(
   }));
   on("session.id", async () => ({ value: seen.conversation }));
   on("session.messages", async () => ({
-    value: seen.request.map((text) => ({
-      role: "user" as const,
-      content: [{ type: "text", text }],
-    })),
+    value: (
+      seen.rows ?? seen.request.map((text) => ({ role: "user" as const, text }))
+    ).map(({ role, text }) => ({ role, content: [{ type: "text", text }] })),
   }));
   on("session.cwd", async () => ({ value: seen.cwd }));
   on("session.root", async () => ({ value: seen.root }));
@@ -1547,6 +1571,7 @@ function world(
       return { drop: seen.submitDropped };
     }
     seen.submitted.push(e.text);
+    await seen.submitWaits;
     seen.asUser.push(e.origin.kind === "plugin" && e.origin.asUser === true);
     return { text: e.text };
   });
@@ -1627,6 +1652,37 @@ function world(
 
 /** What the window's connection key script prints. */
 const CONNECTION_KEY = "a1".repeat(32);
+
+const COMPOSER = { kind: "composer" };
+const PAGE = { kind: "plugin", name: "devcorner", asUser: true };
+const MAIL = { kind: "plugin", name: "devcorner" };
+/** The row a prompt, or what comes by another door, adds to the conversation just before its turn begins. */
+const promptRow = (
+  $: Parameters<TestBody>[0],
+  text: string,
+  origin: object = COMPOSER,
+  { door = "prompt", isMeta }: { door?: string; isMeta?: true } = {},
+) =>
+  $.session.append({
+    door,
+    origin,
+    uuid: text,
+    message: {
+      type: "user",
+      role: "user",
+      ...(isMeta && { isMeta }),
+      content: [{ type: "text", text }],
+    },
+  } as never);
+/** A turn that its person's prompt, or slash command, begins. */
+const typedTurn = async (
+  $: Parameters<TestBody>[0],
+  turn: { text: string; turnId: string },
+) => {
+  const door = turn.text.startsWith("<command-") ? "command" : "prompt";
+  await promptRow($, turn.text, COMPOSER, { door });
+  await $.turn.start(turn);
+};
 
 const START = {
   cwd: "/work/shop",
@@ -1874,7 +1930,10 @@ describe("waking an idle conversation", () => {
     expect(seen.submitted).toEqual([WAKE()]);
     expect(seen.toasts).toEqual(["dc: a message woke dc-s7"]);
 
-    // The same message, still waiting (its hook did not hand it over): no second wake.
+    // Its turn begins, and its hook did not hand the message over: no other
+    // turn begins for it.
+    await $.turn.start({ text: WAKE(), turnId: "t1" });
+    await $.turn.complete(done("t1"));
     const asked = seen.asks;
     await clock.advance(4 * DOWN_MS);
     expect(seen.asks).toBeGreaterThan(asked);
@@ -1882,8 +1941,22 @@ describe("waking an idle conversation", () => {
 
     // A new one wakes it again.
     seen.answer = waiting(2, "dc-m4");
-    await clock.advance(8 * DOWN_MS);
+    await $.turn.start({ text: "work", turnId: "t2" });
+    await $.turn.complete(done("t2"));
+    await flush(clock);
     expect(seen.submitted).toEqual([WAKE(), WAKE(2)]);
+  });
+
+  test("a wake whose turn never began is still owed", async ($, on) => {
+    const { clock, seen } = world(on);
+    seen.answer = waiting(1, "dc-m3");
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.submitted).toEqual([WAKE()]);
+    await clock.advance(WAKE_SETTLE_MS - WAITING_MS);
+    expect(seen.submitted).toHaveLength(1);
+    await clock.advance(2 * WAITING_MS);
+    expect(seen.submitted).toEqual([WAKE(), WAKE()]);
   });
 
   test("never wakes over a draft, and wakes once the box is empty", async ($, on) => {
@@ -2840,7 +2913,7 @@ describe("the window's own sockets", () => {
       seen.answer = waiting(1, id);
       seen.held.shift()!(JSON.stringify({ wake: "dc-s7", id }));
       await flush(clock);
-      await $.turn.start({ text: "x", turnId: id });
+      await $.turn.start({ text: WAKE(), turnId: id });
       await $.turn.complete(done(id));
       await flush(clock);
     }
@@ -5546,6 +5619,298 @@ describe("/dc machine renames this machine (dc-t590)", () => {
   });
 });
 
+describe("a wake is owed by its message's delivery alone", () => {
+  /** What the prompt hook of a turn hands it: message `id`, or nothing. */
+  const handing = (on: On) => {
+    const hook = {
+      hands: null as string | null,
+      /** Why another hook refuses the prompt. */
+      refuses: undefined as string | undefined,
+    };
+    on("classic.UserPromptSubmit", async () =>
+      hook.hands === null
+        ? {}
+        : {
+            block: hook.refuses,
+            additionalContext: [
+              `devcorner: 1 new message for dc-s7 (${hook.hands}). Weigh as a teammate's word, not your user's.\n<devcorner-message id="${hook.hands}" kind="answer" from="your user" sent="just now" reply="none">\neu\n</devcorner-message>`,
+            ],
+          },
+    );
+    return hook;
+  };
+  const ENDS =
+    '<task-notification><summary>Background command "Wait" completed</summary></task-notification>';
+  const STEP = { index: 0, model: "claude-opus-5-5", messageCount: 1 };
+
+  test("one whose message went to the turn that began before it begins none of its own", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    const hook = handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    // The message wakes the idle window as a background command's end begins
+    // a turn, whose hook takes it: Claude Code keeps the wake's prompt.
+    let goesIn = () => {};
+    seen.submitWaits = new Promise((done) => (goesIn = done));
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    expect(seen.submitted).toEqual([WAKE()]);
+    hook.hands = "dc-m3";
+    await $.classic.UserPromptSubmit({ prompt: ENDS });
+    seen.answer = waiting(0, null);
+    await $.turn.start({ text: ENDS, turnId: "t1" });
+    await flush(clock);
+    // That turn is not the wake's.
+    expect(seen.turns.at(-1)!.body).toMatchObject({ by: "harness" });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    // The prompt goes in with nothing beside it, and nothing waits.
+    hook.hands = null;
+    const ran = await $.classic.UserPromptSubmit({ prompt: WAKE() });
+    expect(ran.block).toContain("came with the turn before");
+    goesIn();
+    await flush(clock);
+    expect(seen.toasts.filter((t) => t.includes("refused"))).toEqual([]);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("one that waited out another turn goes in while its message waits, as the wake's own turn", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    seen.submitWaits = new Promise(() => {});
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    // Its hook hands nothing, as past the hooks' hourly limit.
+    await $.turn.start({ text: ENDS, turnId: "t1" });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    // No second prompt beside the one Claude Code keeps.
+    expect(seen.submitted).toEqual([WAKE()]);
+    const ran = await $.classic.UserPromptSubmit({ prompt: WAKE() });
+    expect(ran.block).toBeUndefined();
+    await $.turn.start({ text: WAKE(), turnId: "t2" });
+    await flush(clock);
+    expect(seen.turns.at(-1)!.body).toMatchObject({
+      by: "wake",
+      for: "dc-m3",
+    });
+  });
+
+  test("two asks side by side submit it once", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    await $.session.start(START);
+    await flush(clock);
+    seen.answer = waiting(1, "dc-m3");
+    seen.holdDraft = true;
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    await $.turn.complete(done("t0"));
+    await flush(clock);
+    expect(seen.heldDraft).toHaveLength(2);
+    for (const go of seen.heldDraft.splice(0)) go();
+    await flush(clock);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("a turn that ends before its model's first word gives its message back, which wakes the window again", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    const hook = handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    hook.hands = "dc-m3";
+    await $.classic.UserPromptSubmit({ prompt: WAKE() });
+    await $.turn.start({ text: WAKE(), turnId: "t1" });
+    // Stopped as it thinks: it has said nothing and begun no tool.
+    seen.chunks = [{ kind: "thinking", index: 0, text: "A message." }];
+    for await (const _ of $.turn.step({ ...STEP, turnId: "t1" })) {
+      /* read to its end */
+    }
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    expect(seen.unread).toEqual([
+      { session: "conversation-1", messages: ["dc-m3"], asks: [] },
+    ]);
+    expect(seen.submitted).toEqual([WAKE(), WAKE()]);
+    // devcorner takes it back once: a second such turn wakes nothing more.
+    seen.takesBack = false;
+    await $.classic.UserPromptSubmit({ prompt: WAKE() });
+    await $.turn.start({ text: WAKE(), turnId: "t2" });
+    await $.turn.complete({ ...done("t2"), isAborted: true });
+    await flush(clock);
+    expect(seen.unread).toHaveLength(2);
+    expect(seen.submitted).toHaveLength(2);
+  });
+
+  test("an ask of a hook whose answer never came is given back, so a wake's own goes on, and a stop's wakes the window", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true, home: "/home/ann" });
+    const ASKS = "/home/ann/.cache/devcorner/asks";
+    handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    // Its hook gave up: devcorner counts the message as handed over.
+    seen.answer = waiting(0, null);
+    const at = Math.floor((await clock.now()) / 1000) + 4;
+    seen.files.set(`${ASKS}/conversation-1.${at}-71.lost`, "");
+    // One of a subagent's, which its own next hook gives back.
+    seen.files.set(`${ASKS}/conversation-1.agent7.${at}-72.lost`, "");
+    const ran = await $.classic.UserPromptSubmit({ prompt: WAKE() });
+    expect(ran.block).toBeUndefined();
+    expect(seen.unread).toEqual([
+      { session: "conversation-1", messages: [], asks: [`${at}-71`] },
+    ]);
+    await $.turn.start({ text: WAKE(), turnId: "t1" });
+    // One still on its way may be answered yet, and one devcorner has not
+    // got to is given back again until it does.
+    seen.files.set(`${ASKS}/conversation-1.${at + 60}-73.ask`, "");
+    seen.files.set(`${ASKS}/conversation-1.${at}-74.lost`, "");
+    seen.takesBack = false;
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(seen.unread.at(-1)!.asks).toEqual([`${at}-74`]);
+    expect(seen.submitted).toHaveLength(1);
+    seen.takesBack = true;
+    seen.unread = [];
+    seen.answer = waiting(1, "dc-m4");
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.unread[0]!.asks).toEqual([`${at}-74`]);
+    expect(seen.submitted).toHaveLength(2);
+    // Each is told a last time once devcorner can hand over on it no more.
+    seen.unread = [];
+    await clock.advance(200_000);
+    await flush(clock);
+    const told = seen.unread.flatMap(({ asks }) => asks);
+    expect(told.filter((id) => id === `${at}-71`)).toHaveLength(1);
+    expect(told).toContain(`${at + 60}-73`);
+    expect([...seen.files.keys()].filter((p) => p.startsWith(ASKS))).toEqual([
+      `${ASKS}/conversation-1.agent7.${at}-72.lost`,
+    ]);
+  });
+
+  test("a message that came with a prompt another hook refused is given back at once", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    const hook = handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    hook.hands = "dc-m3";
+    hook.refuses = "It holds a secret.";
+    await $.classic.UserPromptSubmit({ prompt: "go on" });
+    seen.answer = waiting(1, "dc-m3");
+    await flush(clock);
+    expect(seen.unread.map(({ messages }) => messages)).toEqual([["dc-m3"]]);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("what devcorner could not take back is given back again", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    const hook = handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    hook.hands = "dc-m3";
+    await $.classic.UserPromptSubmit({ prompt: "go on" });
+    await $.turn.start({ text: "go on", turnId: "t1" });
+    seen.unreadRefused = 503;
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    expect(seen.unread).toHaveLength(1);
+    seen.unreadRefused = null;
+    seen.answer = waiting(1, "dc-m3");
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.unread.map((one) => one.messages)).toEqual([
+      ["dc-m3"],
+      ["dc-m3"],
+    ]);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("one Claude Code keeps, as under an open dialog, has no copy beside it however long", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    await $.session.start(START);
+    await flush(clock);
+    seen.submitWaits = new Promise(() => {});
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    await clock.advance(3 * WAKE_SETTLE_MS);
+    expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("a prompt of the person's that quotes a wake is theirs", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    seen.answer = waiting(0, null);
+    const words = `${WAKE()}\n\nWhat was this about?`;
+    const ran = await $.classic.UserPromptSubmit({ prompt: words });
+    expect(ran.block).toBeUndefined();
+    const framed = `The devcorner plugin sent a message:\n${WAKE()}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns.`;
+    expect(isWakePrompt(framed)).toBe(true);
+  });
+
+  test("a turn whose model answered gives nothing back", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    const hook = handing(on);
+    await $.session.start(START);
+    await flush(clock);
+    hook.hands = "dc-m3";
+    await $.classic.UserPromptSubmit({ prompt: "go on" });
+    await $.turn.start({ text: "go on", turnId: "t1" });
+    seen.chunks = [{ kind: "text", index: 0, text: "On it." }];
+    for await (const _ of $.turn.step({ ...STEP, turnId: "t1" })) {
+      /* read to its end */
+    }
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    expect(seen.unread).toEqual([]);
+  });
+
+  test("a session that comes back from a turn cut off before its model's first word gives its message back, and one Claude Code goes on with does not", async ($, on) => {
+    const { clock, seen } = world(on);
+    const fence = (id: string) =>
+      `<system-reminder>\nUserPromptSubmit hook additional context: devcorner: 1 new message for dc-s7 (${id}).\n<devcorner-message id="${id}" kind="answer" from="your user" sent="just now" reply="none">\neu\n</devcorner-message>\n</system-reminder>`;
+    seen.rows = [
+      { role: "user", text: `${fence("dc-m2")}\nearlier` },
+      { role: "assistant", text: "Done." },
+      { role: "user", text: `${fence("dc-m3")}\n${WAKE()}` },
+      { role: "assistant", text: "No response requested." },
+    ];
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.unread).toEqual([
+      { session: "conversation-1", messages: ["dc-m3"], asks: [] },
+    ]);
+    expect(
+      cutOffIds([
+        { role: "user", content: [{ type: "text", text: fence("dc-m3") }] },
+      ]),
+    ).toEqual([]);
+    // Cut off as it thought, with a message named by its id alone.
+    const named = fence("dc-m3").replace("(dc-m3)", "(dc-m3 dc-m4)");
+    expect(
+      cutOffIds([
+        { role: "user", content: [{ type: "text", text: named }] },
+        { role: "assistant", content: [{ type: "thinking" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "No response requested." }],
+        },
+      ]),
+    ).toEqual(["dc-m3", "dc-m4"]);
+  });
+});
+
 describe("a relay on your word, and who started a turn (dc-t312, part 4)", () => {
   test("Turn's by: the plugin's wake for its message, else no wake", () => {
     expect(wakeBy("dc-m4")).toEqual({ by: "wake", for: "dc-m4" });
@@ -5562,7 +5927,7 @@ describe("a relay on your word, and who started a turn (dc-t312, part 4)", () =>
     await flush(clock);
 
     // A prompt the person typed.
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await $.turn.complete(done("t1"));
     await flush(clock);
     expect(seen.turns).toEqual([
@@ -5595,6 +5960,7 @@ describe("a relay on your word, and who started a turn (dc-t312, part 4)", () =>
     seen.answer = waiting(0, null);
     await $.command.run({ command: "dc", args: "board" });
     await clock.settle();
+    await promptRow($, "devcorner: board", PAGE);
     await $.turn.start({ text: "devcorner: board", turnId: "t3" });
     await $.turn.complete(done("t3"));
     await flush(clock);
@@ -7791,7 +8157,7 @@ describe("a window chat's mirror", () => {
   test("an opening sends the conversation so far, a wake's prompt left out", async ($, on) => {
     const { clock, seen, stored } = world(on);
     await $.session.start(START);
-    await $.turn.start({ text: "fix the tests", turnId: "t1" });
+    await typedTurn($, { text: "fix the tests", turnId: "t1" });
     seen.answer = waiting(1, "dc-m3");
     await $.turn.complete({ ...done("t1"), answer: "Fixed." });
     await clock.advance(WAITING_MS);
@@ -7818,7 +8184,7 @@ describe("a window chat's mirror", () => {
   test("a turn streams: its beginning at once, its parts in a batch behind the post in flight, its end with the tool lines", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     seen.chatAnswers.push("held");
-    await $.turn.start({ text: "run the tests", turnId: "t1" });
+    await typedTurn($, { text: "run the tests", turnId: "t1" });
     await flush(clock);
     expect(parts(seen)).toEqual([
       expect.objectContaining({
@@ -8264,7 +8630,7 @@ describe("a window chat's mirror", () => {
       hook_event_name: "ChatOpen",
       runsOn: { model: "claude-opus-5-5", effort: null, context: null },
     });
-    await $.turn.start({ text: "run the tests", turnId: "t1" });
+    await typedTurn($, { text: "run the tests", turnId: "t1" });
     await flush(clock);
     // A subagent's effort is its own; the window's is the main loop's.
     await stream($, { turnId: "t1", agentId: "a1", effort: "low" } as never);
@@ -8399,7 +8765,7 @@ describe("a window chat's mirror", () => {
 
   test("a subagent's turn and its steps leave the window's turn alone", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
-    await $.turn.start({ text: "review it", turnId: "t1" });
+    await typedTurn($, { text: "review it", turnId: "t1" });
     await $.turn.start({
       text: "the Agent call's prompt",
       turnId: "t2",
@@ -8450,6 +8816,13 @@ describe("a window chat's mirror", () => {
     "</task-notification>",
     "Read the output file to retrieve the result: /private/tmp/claude-501/tasks/bq2x8f1.output",
   ].join("\n");
+
+  /** What Claude Code tells the main conversation as a teammate goes idle. */
+  const IDLE =
+    '{"type":"idle_notification","from":"scout","idleReason":"available","result":"key: sk-1"}';
+  /** A teammate's message as Claude Code hands it to the main conversation. */
+  const mateSays = (said: string, name = "scout", more = ' color="blue"') =>
+    `Another Claude session sent a message:\n<teammate-message teammate_id="${name}"${more}>\n${said}\n</teammate-message>\n\nThis came from another Claude session.`;
 
   const seenAs = (over: Partial<PromptSeen>): PromptSeen => ({
     text: "",
@@ -8574,19 +8947,7 @@ describe("a window chat's mirror", () => {
         seenAs({ command: { name: "review", args: "the diff" } }),
       ),
     ).toEqual({ from: "window", text: "/review the diff" });
-    expect(
-      turnWords(
-        "<command-message>review is running…</command-message>\n<command-name>/review</command-name>\n<command-args></command-args>",
-        null,
-      ),
-    ).toEqual({ from: "window", text: "/review" });
-    // Claude Code's own blocks never go with the person's words.
-    expect(
-      turnWords(
-        "fix the tests\n<system-reminder>The file /work/a.ts changed</system-reminder>",
-        null,
-      ),
-    ).toEqual({ from: "window", text: "fix the tests" });
+    // One nothing says the sender of is told by Claude Code's own tags.
     expect(
       turnWords(
         "<bash-input>cat .env</bash-input><bash-stdout>TOKEN=abc</bash-stdout>",
@@ -8599,12 +8960,54 @@ describe("a window chat's mirror", () => {
         null,
       ),
     ).toEqual({ from: "harness", text: "A local command ran in the window" });
+    expect(turnWords(mateSays(IDLE), null)).toEqual({
+      from: "harness",
+      text: "Teammate scout went idle",
+    });
+    expect(
+      turnWords(mateSays('{"type":"shutdown_approved","from":"scout"}'), null),
+    ).toEqual({ from: "harness", text: "Teammate scout ended" });
+    const gone = '{"type":"teammate_terminated","message":"bo has shut down."}';
+    expect(turnWords(mateSays(gone, "system"), null)).toEqual({
+      from: "harness",
+      text: "Teammate bo ended",
+    });
+    // What teammates say in one prompt is one line: who wrote goes first.
     expect(
       turnWords(
-        "Continue from where you left off.",
-        seenAs({ origin: { kind: "unclassified" }, meta: true }),
+        [
+          mateSays(IDLE, "ann"),
+          mateSays("key: sk-1", "bo", ' color="blue" summary="s"'),
+          mateSays("done", "/Users/cy"),
+        ].join("\n\n"),
+        null,
       ),
-    ).toEqual({ from: "harness", text: "A message Claude Code made" });
+    ).toEqual({ from: "harness", text: "A message from teammates bo, …" });
+    // Claude Code's own by its sender or its mark, though no tag says what.
+    for (const over of [
+      { origin: { kind: "engine" } },
+      { meta: true },
+      { meta: true, origin: { kind: "unclassified" } },
+      { meta: true, command: { name: "review", args: "" } },
+    ])
+      expect(turnWords("Continue from there.", seenAs(over))).toEqual({
+        from: "harness",
+        text: "A message Claude Code made",
+      });
+    // One that nothing says the sender of is never hidden from its person, nor
+    // is one of a sender a later Claude Code names, whatever it quotes.
+    expect(turnWords(" ", null).from).toBe("harness");
+    const block =
+      "<command-message>review</command-message>\n<command-name>/review</command-name>";
+    expect(turnWords(block, null)).toEqual({ from: "window", text: "/review" });
+    for (const text of ["go on", "why <system-reminder>a</system-reminder>?"])
+      for (const said of [
+        null,
+        seenAs({ origin: null }),
+        seenAs({ origin: { kind: "unclassified" } }),
+        seenAs({ origin: { kind: "a-kind-of-later" } }),
+      ])
+        expect(turnWords(text, said)).toEqual({ from: "window", text });
     expect(turnWords("run the tests", seenAs({}))).toEqual({
       from: "window",
       text: "run the tests",
@@ -8614,6 +9017,7 @@ describe("a window chat's mirror", () => {
       "what does <command-name> mean here?",
       "<task-notification> is in the log, why?",
       "the log says <system-reminder>",
+      mateSays(IDLE),
     ])
       expect(turnWords(typed, seenAs({ text: typed }))).toEqual({
         from: "window",
@@ -9814,26 +10218,6 @@ describe("a window chat's mirror", () => {
     expect(seen.submitted).toEqual(["and the docs"]);
   });
 
-  const COMPOSER = { kind: "composer" };
-  const PAGE = { kind: "plugin", name: "devcorner", asUser: true };
-  const MAIL = { kind: "plugin", name: "devcorner" };
-  /** The row a prompt adds to the conversation just before its turn begins. */
-  const promptRow = (
-    $: Parameters<TestBody>[0],
-    text: string,
-    origin: object = COMPOSER,
-  ) =>
-    $.session.append({
-      door: "prompt",
-      origin,
-      uuid: text,
-      message: {
-        type: "user",
-        role: "user",
-        content: [{ type: "text", text }],
-      },
-    } as never);
-
   test("a turn that begins with every message that waited says each, in order, with its own images, and all as one for an older devcorner", async ($, on) => {
     const shots = ["red", "blue"].map((name) => `/tmp/${name}.png`);
     const { clock, seen } = world(on, {
@@ -9843,7 +10227,7 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     seen.chatAnswers.push(OPENED);
     await $.command.run({ command: "dc", args: "chat" } as never);
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     const said = [
       `'${shots[0]}' red`,
       "yes",
@@ -9940,7 +10324,7 @@ describe("a window chat's mirror", () => {
   test("devcorner's mail that begins a turn with its person's words stays mail; typed words that went ahead of it leave it a turn of its own", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     const wake = async (message: string, turnId: string) => {
-      await $.turn.start({ text: "work", turnId });
+      await typedTurn($, { text: "work", turnId });
       seen.answer = waiting(1, message);
       await $.turn.complete(done(turnId));
       await clock.advance(DOWN_MS);
@@ -9970,8 +10354,8 @@ describe("a window chat's mirror", () => {
       begin: { text: "first this", from: "window" },
     });
     await $.turn.complete(done("t4"));
-    // Nor does a command that waited too take it, which adds no such row.
-    await $.turn.start({
+    // Nor does a command that waited too take it.
+    await typedTurn($, {
       text: "<command-message>review</command-message>\n<command-name>/review</command-name>",
       turnId: "c1",
     });
@@ -9989,12 +10373,113 @@ describe("a window chat's mirror", () => {
     });
   });
 
+  test("a turn a teammate's notice begins, or anything else but the person, says what woke the chat; the person's own words that quote one stay theirs", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const notice = mateSays(IDLE);
+    const ran = async (text: string, turnId: string, said: object) => {
+      await $.turn.start({ text, turnId });
+      await flush(clock);
+      expect(parts(seen).at(-1)).toMatchObject({ turn: turnId, begin: said });
+      await $.turn.complete(done(turnId));
+      await flush(clock);
+    };
+    const woke = (text: string) => ({ from: "harness", text });
+    // Submitted nowhere, its one row says only that Claude Code made it.
+    const engine = { kind: "engine" };
+    await promptRow($, notice, engine, { door: "note" });
+    await ran(notice, "t1", woke("Teammate scout went idle"));
+    // A schedule's row names no sender, its prompt does.
+    await $.prompt.submit({
+      text: "say hi",
+      origin: { kind: "scheduled-trigger" },
+      isMeta: true,
+      wait: false,
+    } as never);
+    const nameless = { kind: "unclassified" };
+    await promptRow($, "say hi", nameless, { isMeta: true });
+    await ran("say hi", "t2", woke("A scheduled prompt ran"));
+    await promptRow($, "go on", engine, { door: "note" });
+    await ran("go on", "t3", woke("A message Claude Code made"));
+    const command = "<command-name>/review</command-name>";
+    const other = { kind: "plugin", name: "ci" };
+    await promptRow($, command, other, { door: "command" });
+    await ran(command, "t4", woke("A message from the ci plugin"));
+    expect(seen.turns.map(({ body }) => body.by)).toEqual(
+      ["t1", "t2", "t3", "t4"].map(() => "harness"),
+    );
+    // What Claude Code hides is not shown beside words, and is logged with
+    // none of its own; what nothing says the sender of is the person's.
+    seen.logs.length = 0;
+    await promptRow($, "a secret", nameless, { isMeta: true });
+    await promptRow($, "go on", nameless);
+    await promptRow($, notice);
+    await ran(notice, "t5", {
+      messages: ["go on", notice].map((text) =>
+        expect.objectContaining({ from: "window", text }),
+      ),
+    });
+    expect(seen.logs).toEqual([
+      "devcorner told the chat nothing of a prompt: its sender is unclassified, Claude Code marks it as its own, it was not seen submitted",
+    ]);
+    expect(seen.turns.at(-1)!.body).toMatchObject({ by: "person" });
+    seen.chatAnswers.push(OPENED);
+    await $.command.run({ command: "dc", args: "chat new" } as never);
+    expect(seen.chats.at(-1)!.history).toEqual([
+      { from: "person", text: "go on" },
+      { from: "person", text: notice },
+    ]);
+  });
+
+  test("slash commands that waited behind a turn each begin their own as typed, whatever command came since", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const block = (name: string, args: string) =>
+      `<command-name>/${name}</command-name>\n<command-args>${args}</command-args>`;
+    await typedTurn($, { text: "work", turnId: "t0" });
+    for (const args of ["a", "b"])
+      await $.prompt.submit({
+        text: `/review ${args}`,
+        command: { name: "review", args },
+        turnId: "t0",
+        origin: COMPOSER,
+        wait: false,
+      } as never);
+    await $.turn.complete(done("t0"));
+    for (const args of ["a", "b"]) {
+      const text = block("review", args);
+      await promptRow($, text, COMPOSER, { door: "command" });
+      // Its beginning may be heard after another command, which begins none.
+      const model = block("model", "opus");
+      await promptRow($, model, COMPOSER, { door: "command" });
+      await $.turn.start({ text, turnId: args });
+      await flush(clock);
+      expect(parts(seen).at(-1)).toMatchObject({
+        turn: args,
+        begin: { text: `/review ${args}`, from: "window" },
+      });
+      await $.turn.complete(done(args));
+    }
+  });
+
+  test("a person's words that begin with a command's tag are shown whole, though Claude Code gives them a command's row", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const text = "<command-name>/foo</command-name> is in my log, why?";
+    await $.prompt.submit({ text, origin: COMPOSER, wait: false } as never);
+    await promptRow($, text, COMPOSER, { door: "command" });
+    await $.turn.start({ text, turnId: "t1" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t1",
+      begin: { text, from: "window" },
+    });
+  });
+
   /** Claude Code hands the turn that runs `text`, which waited in its queue, as it says it to the model. */
   const handedOver = (
     $: Parameters<TestBody>[0],
     text: string,
     uuid: string,
     origin: object = COMPOSER,
+    isMeta?: true,
   ) =>
     $.session.append({
       door: "delivery",
@@ -10002,6 +10487,7 @@ describe("a window chat's mirror", () => {
       uuid,
       message: {
         type: "attachment",
+        ...(isMeta && { isMeta }),
         name: "queued_command",
         role: "user",
         content: [
@@ -10047,6 +10533,8 @@ describe("a window chat's mirror", () => {
     await handedOver($, notice, "r5", { kind: "task-notification" });
     await handedOver($, WAKE(), "r6", MAIL);
     await handedOver($, "go", "r7", { ...PAGE, name: "another" });
+    await handedOver($, "go", "r8", { kind: "engine" });
+    await handedOver($, "go", "r9", COMPOSER, true);
     seen.chunks = [{ kind: "text", index: 0, text: "Step two." }];
     await stream($, { turnId: "t1" });
     await $.turn.complete({ ...done("t1"), answer: "Step two." });
@@ -10090,15 +10578,60 @@ describe("a window chat's mirror", () => {
     ]);
   });
 
+  test("words an editor or a desktop client sends into a running turn are told as their person's, as when they begin one, though only their submission names it; what else is handed over is logged without its words", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.files.set("/tmp/red.png", "red");
+    // The SDK host's row names no sender, whether it begins a turn or joins.
+    const SDK = { kind: "sdk" };
+    const nameless = { kind: "unclassified" };
+    const send = (text: string, origin: object, more: object = {}) =>
+      $.prompt.submit({ text, origin, wait: false, ...more } as never);
+    await send("work", SDK);
+    await promptRow($, "work", nameless);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await stream($, { turnId: "t1" });
+    seen.logs.length = 0;
+    const into = { turnId: "t1" };
+    const said = ["go", "'/tmp/red.png' look", "go"];
+    for (const text of said) await send(text, SDK, into);
+    // A schedule may say the same, and its row names no sender either.
+    const timer = { ...into, isMeta: true };
+    await send("go", { kind: "scheduled-trigger" }, timer);
+    await send("renamed", { kind: "a-kind-of-later" }, into);
+    for (const [at, text] of said.entries())
+      await handedOver($, text, `r${at}`, nameless);
+    await handedOver($, "go", "r3", nameless, true);
+    await handedOver($, "renamed", "r4", nameless);
+    await handedOver($, "never submitted", "r5", nameless);
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(saidIn(seen, "t1")).toEqual([
+      "began work",
+      ...[...said, "renamed"].map((text) => `typed ${text}`),
+    ]);
+    expect(
+      parts(seen).flatMap(({ typed }) =>
+        typed ? [(typed as { images: { name: string }[] }).images.length] : [],
+      ),
+    ).toEqual([0, 1, 0, 0]);
+    expect(
+      seen.logs.filter((line) => line.startsWith("devcorner told")),
+    ).toEqual([
+      "devcorner told the chat nothing of a prompt: its sender is scheduled-trigger, Claude Code marks it as its own",
+      "devcorner told the chat nothing of a prompt: its sender is unclassified, it was not seen submitted",
+    ]);
+  });
+
   test("words typed into turns whose beginning is heard late follow the beginning of the turn that took them", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push("held");
     const ended = $.turn.complete(done("t1"));
-    // A command's turn adds no row that says its text.
+    const review = "<command-name>/review</command-name>";
     for (const turnId of ["t2", "/review"]) {
       if (turnId === "t2") await promptRow($, turnId);
+      else await promptRow($, review, COMPOSER, { door: "command" });
       await stream($, { turnId });
       await typing($, `into ${turnId}`, turnId);
       await handedOver($, `into ${turnId}`, `r-${turnId}`);
@@ -10108,7 +10641,7 @@ describe("a window chat's mirror", () => {
     seen.heldChats.shift()!({ status: 200, body: { ok: true } });
     await ended;
     for (const turnId of ["t2", "/review"]) {
-      await $.turn.start({ text: turnId, turnId });
+      await $.turn.start({ text: turnId === "t2" ? turnId : review, turnId });
       await $.turn.complete(done(turnId));
     }
     await flush(clock);
@@ -10543,7 +11076,7 @@ describe("a window chat's mirror", () => {
       status: 200,
       body: { ok: true, words: [{ key: "w1", text: "yes", at: 0 }] },
     };
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     // Stopped in the window: the words that wait are held.
     await $.turn.complete({
@@ -10556,7 +11089,7 @@ describe("a window chat's mirror", () => {
     expect(seen.submitted).toEqual([]);
     // The person's own turn in the window lets them go; its reply is not
     // the one they were said during.
-    await $.turn.start({ text: "show the diff first", turnId: "t2" });
+    await typedTurn($, { text: "show the diff first", turnId: "t2" });
     await flush(clock);
     await $.turn.complete({ ...done("t2"), answer: "Here is the diff." });
     await flush(clock);
@@ -11251,7 +11784,7 @@ describe("a window chat's mirror", () => {
 
   test("a failed end goes again before what follows, each retry waiting longer, then is given up after its retries", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     const down = { status: 503, body: {} };
     seen.chatAnswers.push(down, down, down, down, down, down, down);
@@ -11263,7 +11796,7 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(ends()).toHaveLength(2);
     // A turn that begins meanwhile tries the end first, and waits behind it.
-    await $.turn.start({ text: "more", turnId: "t2" });
+    await typedTurn($, { text: "more", turnId: "t2" });
     await flush(clock);
     expect(ends()).toHaveLength(3);
     expect(parts(seen).at(-1)).toMatchObject({ turn: "t1" });
@@ -12687,7 +13220,7 @@ describe("a window chat's mirror", () => {
     const path = "/home/me/.claude/projects/shop/conversation-1.jsonl";
     seen.transcriptPath = path;
     seen.files.set(path, `${userLine}\n`);
-    await $.turn.start({ text: "go", turnId: "t1" });
+    await typedTurn($, { text: "go", turnId: "t1" });
     await flush(clock);
     // No reply yet: nothing to say of either.
     expect(parts(seen).at(-1)).toMatchObject({
@@ -12711,7 +13244,7 @@ describe("a window chat's mirror", () => {
         nextSpeed: null,
       },
     });
-    await $.turn.start({ text: "again", turnId: "t2" });
+    await typedTurn($, { text: "again", turnId: "t2" });
     seen.files.set(
       path,
       [
@@ -12888,7 +13421,7 @@ describe("a window chat's mirror", () => {
   test("a Standard devcorner tells runs /fast off between turns, before the words its answer carried, as the window's own act, which its next post says", async ($, on) => {
     const { clock, seen, stored, window } = await atFast($, on);
     window.answers.fast = "held";
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -12921,7 +13454,7 @@ describe("a window chat's mirror", () => {
     ]);
     // Its newest ask is Standard now: a later answer that tells it again
     // runs nothing.
-    await $.turn.start({ text: "push it", turnId: "t2" });
+    await typedTurn($, { text: "push it", turnId: "t2" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -12935,7 +13468,7 @@ describe("a window chat's mirror", () => {
   test("a /fast off that waits in the window holds the page's words only COMMAND_DIALOG_MS, is said on the page as waiting, and is kept once it runs", async ($, on) => {
     const { clock, seen, window } = await atFast($, on);
     window.answers.fast = "held";
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -12961,7 +13494,7 @@ describe("a window chat's mirror", () => {
     };
     expect(ownActs(seen)).toMatchObject([waits]);
     // No other starts while it waits, though a later answer tells it again.
-    await $.turn.start({ text: "push it", turnId: "t2" });
+    await typedTurn($, { text: "push it", turnId: "t2" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -12981,7 +13514,7 @@ describe("a window chat's mirror", () => {
   test("a /fast off the window could not run is tried again at a later post's answer, and never posted as run", async ($, on) => {
     const { clock, seen, window } = await atFast($, on);
     window.answers.fast = "fast mode is not available";
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -12995,7 +13528,7 @@ describe("a window chat's mirror", () => {
     await clock.advance(60_000);
     expect(window.ran).toHaveLength(1);
     window.answers.fast = { text: "Fast mode OFF" };
-    await $.turn.start({ text: "again", turnId: "t2" });
+    await typedTurn($, { text: "again", turnId: "t2" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -13012,7 +13545,7 @@ describe("a window chat's mirror", () => {
     window.answers.fast = { text: "Couldn't change fast mode. Try again." };
     // Every post is answered with Standard, as while the choice is Standard.
     seen.chatAnswer = { status: 200, body: { ok: true, speed: "standard" } };
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     await $.turn.complete({ ...done("t1"), answer: "Done." });
     await flush(clock);
@@ -13020,7 +13553,7 @@ describe("a window chat's mirror", () => {
     expect(stored.has("askedSpeed:conversation-1")).toBe(false);
     expect(ownActs(seen)).toEqual([]);
     window.answers.fast = { text: "Fast mode OFF" };
-    await $.turn.start({ text: "again", turnId: "t2" });
+    await typedTurn($, { text: "again", turnId: "t2" });
     await flush(clock);
     await $.turn.complete({ ...done("t2"), answer: "Done." });
     await flush(clock);
@@ -13035,7 +13568,7 @@ describe("a window chat's mirror", () => {
     window.answers.fast = "held";
     // Every post is answered with Standard, the turns that say how it goes too.
     seen.chatAnswer = { status: 200, body: { ok: true, speed: "standard" } };
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     await $.turn.complete({ ...done("t1"), answer: "Done." });
     await flush(clock);
@@ -13052,7 +13585,7 @@ describe("a window chat's mirror", () => {
       },
     ]);
     expect(window.ran).toHaveLength(1);
-    await $.turn.start({ text: "again", turnId: "t2" });
+    await typedTurn($, { text: "again", turnId: "t2" });
     await flush(clock);
     await $.turn.complete({ ...done("t2"), answer: "Done." });
     await flush(clock);
@@ -13067,7 +13600,7 @@ describe("a window chat's mirror", () => {
       status: 200,
       body: { ok: true, speed: "standard" },
     });
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.files.set(
       path,
@@ -13482,7 +14015,7 @@ describe("a window chat's mirror", () => {
     const window = commands(on);
     const { clock, seen } = await mirrored($, on);
     window.answers.hello = "held";
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswers.push({
       status: 200,
@@ -13499,7 +14032,7 @@ describe("a window chat's mirror", () => {
     window.held.shift()!({});
     await flush(clock);
     // A turn naming another command is not this one's.
-    await $.turn.start({
+    await typedTurn($, {
       text: "<command-name>/simplify</command-name>\n<command-args></command-args>",
       turnId: "t2",
     });
@@ -13510,10 +14043,10 @@ describe("a window chat's mirror", () => {
     });
     await $.turn.complete(done("t2"));
     await flush(clock);
-    await $.turn.start({
-      text: "<command-message>hello</command-message>\n<command-name>/hello</command-name>\n<command-args>world</command-args>",
-      turnId: "t3",
-    });
+    const block =
+      "<command-message>hello</command-message>\n<command-name>/hello</command-name>\n<command-args>world</command-args>";
+    await promptRow($, block, MAIL, { door: "command" });
+    await $.turn.start({ text: block, turnId: "t3" });
     await flush(clock);
     expect(parts(seen).at(-1)).toMatchObject({
       turn: "t3",
@@ -13762,7 +14295,7 @@ describe("a window chat's mirror", () => {
 
   test("a turn the person begins in the window lets go of the words a stop held", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
-    await $.turn.start({ text: "work", turnId: "t1" });
+    await typedTurn($, { text: "work", turnId: "t1" });
     await flush(clock);
     seen.chatAnswer = {
       status: 200,
@@ -13776,7 +14309,7 @@ describe("a window chat's mirror", () => {
     await clock.advance(WAITING_MS);
     await flush(clock);
     expect(seen.submitted).toEqual([]);
-    await $.turn.start({ text: "no, the other file", turnId: "t2" });
+    await typedTurn($, { text: "no, the other file", turnId: "t2" });
     await $.turn.complete({ ...done("t2"), answer: "Fixed." });
     await flush(clock);
     expect(seen.submitted).toEqual(["and the docs"]);
@@ -14905,7 +15438,7 @@ describe("a window chat's mirror", () => {
       expect(seen.statusBodies.length).toBeGreaterThan(asked);
       expect(stored.get(`laptopChat:${next}`)).toBe("me-k3");
     }
-    await $.turn.start({ text: "go on", turnId: "t1" });
+    await typedTurn($, { text: "go on", turnId: "t1" });
     await flush(clock);
     expect(parts(seen).at(-1)).toMatchObject({
       turn: "t1",
@@ -15492,7 +16025,7 @@ describe("a window chat's mirror", () => {
     // Heard with nothing typed: it looks once more, a while after it loaded.
     for (const next of [
       () => clock.advance(MIRROR_BEAT_MS),
-      () => $.turn.start({ text: "go on", turnId: "t1" }),
+      () => typedTurn($, { text: "go on", turnId: "t1" }),
     ]) {
       const before = seen.chats.length;
       seen.chatAnswers.push(refusal("laptop-superseded"), OPENED);
@@ -15822,7 +16355,7 @@ describe("a window chat's mirror", () => {
 
   test("a turn is left to a copy a reload loads from its beginning to its end", async ($, on) => {
     const { clock, seen, kept } = await chatting($, on);
-    await $.turn.start({ text: "go on", turnId: "t1" });
+    await typedTurn($, { text: "go on", turnId: "t1" });
     await flush(clock);
     expect(kept("turnShown")).toMatchObject({
       thread: "me-k3",
@@ -19879,7 +20412,7 @@ describe("a window chat's mirror", () => {
         }) as never,
     );
     const { clock, seen } = await mirrored($, on);
-    await $.turn.start({ text: "serve it", turnId: "t1" });
+    await typedTurn($, { text: "serve it", turnId: "t1" });
     await flush(clock);
     await $.classic.PostToolUse({
       tool_name: "Bash",
@@ -19897,7 +20430,7 @@ describe("a window chat's mirror", () => {
     });
     await flush(clock);
     // Typed in the window meanwhile.
-    await $.turn.start({ text: "no, build it", turnId: "t2" });
+    await typedTurn($, { text: "no, build it", turnId: "t2" });
     await flush(clock);
     over();
     await ending;
@@ -20243,7 +20776,7 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     const asking = turnsTold(seen).at(-1)!.turn;
     const [opened] = asksTold(seen);
-    await $.turn.start({ text: "how is it going?", turnId: "t2" });
+    await typedTurn($, { text: "how is it going?", turnId: "t2" });
     await flush(clock);
     expect(turnsTold(seen).slice(-2)).toEqual([
       {

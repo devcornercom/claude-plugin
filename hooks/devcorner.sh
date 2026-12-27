@@ -70,6 +70,16 @@
 # know the async answer waits for the script to end, which then gives what
 # it kept at the next hook all the same.
 #
+# devcorner marks messages handed over as it answers, so an answer that never
+# reaches this machine (one later than the call's 2 seconds, a script Claude
+# Code stopped) would lose them. So the three name each ask with an id of its
+# own, kept in a small file (`asks`) from before the ask until its answer was
+# given or kept: a file still there is an ask that handed over nothing,
+# whatever devcorner marked, on a prompt, a tool call and a stop alike.
+# devcorner is told so and takes back what it handed on it, by the caller's
+# next ask here, which is then handed it, and by the module before each of its
+# Status reads (`tellUnread` in register.tsx), so an idle window hears of it too.
+#
 # In the main conversation the three ask only when something waits (dc-t173).
 # The plugin's module (register.tsx) asks devcorner's Status event at the
 # start of the session, every 30 s while a turn runs and as a turn ends, and
@@ -209,6 +219,17 @@ state="${DEVCORNER_HOOK_STATE:-${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.ca
 # cannot read CLAUDE_PLUGIN_DATA, so both name the folder from the same
 # variables (markerFile in register.tsx).
 markers="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/waiting"
+
+# The asks of the hooks with no answer yet, one empty file each, beside the
+# markers for the module to read: `<caller>.<id>.ask` while an ask may still
+# be answered, `.lost` once it failed. An id begins with the second by which
+# its call has ended, so one whose script was stopped is known by its time.
+asks="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/asks"
+# The most of them told at once.
+MAX_LOST=20
+# Seconds past its end an ask with no answer is told again: devcorner may hand
+# over on it still, once it gets to a call this machine gave up.
+LOST_TOLD=120
 
 # Sets `value` to the string held by key $2 in the JSON text $1. Fails if the
 # key is missing, or holds anything an id or a name would not.
@@ -571,13 +592,14 @@ SessionStart)
   fi
   start_event
   # Stamps and markers of conversations that ended a day or more ago are no
-  # use; a claim is kept a month, for a resume, and so is a compaction
-  # devcorner never took.
+  # use; a claim is kept a month, for a resume, and so are a compaction
+  # devcorner never took and an ask it never answered.
   find "$state" -maxdepth 1 -type f -name '*.stamp' -mtime +1 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type f -name '*.held*' -mtime +1 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type f -name '*.compacted*' -mtime +30 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type d -name '*.asking' -mtime +1 -exec rm -rf {} + 2>/dev/null
   find "$markers" -maxdepth 1 -type f -name '*.waiting' -mtime +1 -delete 2>/dev/null
+  find "$asks" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null
   find "$claims" -maxdepth 1 -type f -name '*.claim' -mtime +30 -delete 2>/dev/null
   find "$briefings" -maxdepth 1 -type f -name '*.instructions*' -mtime +1 -delete 2>/dev/null
   exit 0
@@ -760,6 +782,49 @@ say() {
   esac
 }
 
+# Notes this hook's ask before it is made, and sets `ask` to its id: to
+# nothing where no file can be made, so nothing says it later.
+note_ask() {
+  ask="$((now + ${limit:-2} + 2))-$$"
+  noted="$asks/${caller##*/}.$ask"
+  # Never `:`: a shell ends where a redirection of a special builtin fails.
+  { printf '' >"$noted.ask"; } 2>/dev/null ||
+    { mkdir -p "$asks" && printf '' >"$noted.ask"; } 2>/dev/null || ask=
+}
+
+# Forgets this hook's ask: its answer was given, or is kept for the next hook.
+answered() {
+  [ -z "$ask" ] || rm -f "$noted.ask"
+}
+
+# Sets `lost` to the ids of the caller's asks that got no answer, as JSON
+# writes a list of them, "" for none, and `told` to the same ids, a word each.
+# The files of a subagent's asks begin as its conversation's do, with its own
+# id after.
+lost_asks() {
+  lost=
+  told=
+  n=0
+  for file in "$asks/${caller##*/}".*.ask "$asks/${caller##*/}".*.lost; do
+    id=${file#"$asks/${caller##*/}."}
+    id=${id%.*}
+    case $id in *[!0-9-]* | '') continue ;; esac
+    case $file in *.ask) [ "${id%%-*}" -lt "$now" ] || continue ;; esac
+    [ "$n" -lt "$MAX_LOST" ] || return 0
+    lost="$lost${lost:+,}\"$id\""
+    told="$told $id"
+    n=$((n + 1))
+  done
+}
+
+# Forgets the asks in `told` that devcorner can hand nothing on any more.
+forget_lost() {
+  for id in $told; do
+    [ "$now" -le "$((${id%%-*} + LOST_TOLD))" ] ||
+      rm -f "$asks/${caller##*/}.$id.ask" "$asks/${caller##*/}.$id.lost"
+  done
+}
+
 # Whether a compaction is to be told now: one is kept, and no telling of it
 # ran out of time within the last DOWN_HOLD seconds. Sets `was`, when it was,
 # and `now`.
@@ -865,6 +930,7 @@ fi
 owed=
 [ "$event" != Stop ] && [ ! -s "$held" ] && compaction_waits && owed=yes
 
+ask=
 every="${DEVCORNER_HOOK_EVERY:-10}"
 case $every in '' | *[!0-9]*) every=10 ;; esac
 # The longest the main conversation's hooks stay quiet on a marker that says
@@ -952,12 +1018,14 @@ fi
 if [ -n "$owed" ]; then
   # The briefing alone: what waits stays devcorner's until the next hook asks.
   if tell_compacted; then went=ok; else went=down; fi
-elif out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
-  -H "Authorization: Bearer $token" \
-  -H "Content-Type: application/json" \
-  ${launch:+-H "X-Devcorner-Launch: $launch"} \
-  ${launch_repo:+-H "X-Devcorner-Repo: $launch_repo"} \
-  --data-binary "$body" 2>/dev/null); then
+elif lost_asks && note_ask &&
+  body="${body%\}}${ask:+,\"ask\":\"$ask\"}${lost:+,\"unanswered\":[$lost]}}" &&
+  out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    ${launch:+-H "X-Devcorner-Launch: $launch"} \
+    ${launch_repo:+-H "X-Devcorner-Repo: $launch_repo"} \
+    --data-binary "$body" 2>/dev/null); then
   # Once it has asked, nothing the module counted before the ask began waits
   # for the hooks: PostToolUse and UserPromptSubmit hand over all there is
   # (past the hourly limit, check has it), and Stop has handed over what it
@@ -967,7 +1035,13 @@ elif out=$(curl -sf --connect-timeout 1 -m "${limit:-2}" -X POST "$endpoint" \
   # never marked spent by it.
   if [ "$event" != Stop ] || [ -n "$out" ]; then cleared=$now; fi
   went=ok
+  forget_lost
 else
+  # A call that never connected asked devcorner nothing.
+  case $? in
+  6 | 7) answered ;;
+  *) [ -z "$ask" ] || mv -f "$noted.ask" "$noted.lost" 2>/dev/null ;;
+  esac
   went=down
 fi
 [ "$went" = ok ] || out=
@@ -988,8 +1062,10 @@ if [ -n "$aside" ]; then
     ;;
   *) printf '%s\n' "$out" ;;
   esac
+  [ "$went" = down ] || answered
   exit 0
 fi
 
 say "$out"
+[ "$went" = down ] || answered
 exit 0

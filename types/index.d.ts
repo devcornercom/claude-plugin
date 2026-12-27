@@ -505,7 +505,7 @@ declare module "claude-code" {
       dismissed: string[];
       /** The turn running in the main conversation, or null while it is idle. */
       turn: string | null;
-      /** The message the conversation last woke for, so it wakes once for each. */
+      /** The message the last wake's turn began for, or Claude Code refused a wake for: no other turn begins for it unless devcorner has it back. */
       woke: string | null;
       /**
        * The newest message woken for in each store (dc-t312), one id a store
@@ -620,8 +620,9 @@ export interface PromptRow {
     asUser?: true;
     server?: string;
   } | null;
-  /** Neither is said by a row. */
-  command: null;
+  /** The slash command a command's row names, as `/name`; null for any other. */
+  command: { name: string; args: string } | null;
+  /** None is said by a row. */
   images: never[];
   /** Whether the person never saw it typed. */
   meta: boolean;

@@ -2,6 +2,14 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.128.0 — 2026-12-27
+
+- A window wakes once for one message, such as a run that finished. Where another turn took the message first, the wake begins no turn: the window shows a short notice and Claude is not asked.
+- A message devcorner handed over too late for a hook, or to a turn that ended before Claude's first word or tool call, waits again and reaches the next turn.
+- While a dialog such as /config is open, one wake waits under it, not a new one every two minutes.
+- A teammate's notice or message, a schedule and another plugin's prompt show on the chat's page as what woke the chat, never as your words. Your own words stay yours, also when they quote such a notice or come from an editor or a desktop client.
+- With an older devcorner a message handed over too late is lost as before.
+
 ## 0.127.0 — 2026-12-27
 
 - A window chat's page shows the messages you type that Claude takes into the reply it is giving, as when you write while it runs a tool. They were answered and shown nowhere. Each shows once, in order, above that reply, with the images you pasted.

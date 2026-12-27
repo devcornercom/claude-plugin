@@ -270,6 +270,11 @@ export function turnEvent(turnId: string, by: TurnBy) {
   return { hook_event_name: "Turn", turn_id: turnId, ...by };
 }
 
+/** What this conversation's hooks were handed and no turn read: `messages`, a prompt's whose turn ended before its model read them, and whatever came of `asks`, whose answer never reached the machine. */
+export function unreadEvent(given: { messages: string[]; asks: string[] }) {
+  return { hook_event_name: "Unread", ...given };
+}
+
 /** One paste whole: the one `id` names, else the newest of this conversation's sessions, else the person's newest. */
 export function pasteEvent(id?: string) {
   return { hook_event_name: "Paste", ...(id ? { id } : {}) };

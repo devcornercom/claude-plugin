@@ -73,6 +73,7 @@ import {
   statusEvent,
   subagentTokenEvent,
   turnEvent,
+  unreadEvent,
   waitEvent,
   whoEvent,
 } from "./events";
@@ -139,9 +140,12 @@ import type { WokenStatus } from "./wakes";
 import {
   IDLE_MS,
   WAITING_MS,
+  cutOffIds,
   handOverLine,
   handOverToast,
+  handedIds,
   isHandOver,
+  isWakePrompt,
   nextStep,
   noticeToast,
   wakePrompt,
@@ -150,18 +154,20 @@ import {
   wokenOf,
 } from "./wakes";
 import { trailWhy, heldSaid, keptTrail, trailFile, trailLine } from "./trail";
-import type { Held, StateEnv } from "./wire";
+import type { Held, LostAsk, StateEnv } from "./wire";
 import {
   DOWN_MS,
   UPDATING_GRACE_MS,
   UPDATING_LINE,
   COMPUTER_ID_SCRIPT,
+  asksDir,
   backoff,
   computerFile,
   computerIdOf,
   folderOf,
   isStatus,
   isStatusLight,
+  lostAsksIn,
   markerFile,
   markerText,
   readHeld,
@@ -2108,6 +2114,146 @@ async function postEvent(
   });
 }
 
+// What a hook was handed and no turn read goes back to devcorner, as `Unread`,
+// so it waits as if never handed, and what it took back may wake the window
+// again. Two things are given back. An ask of the hook script's whose answer
+// never reached the machine handed nothing, whatever devcorner marked: the
+// script notes each (`asksOpen`). And a prompt stopped before the model's
+// first word may leave the conversation with what it was handed, and a window
+// that dies there comes back idle, with nobody acting on it. Each Status read
+// gives them back first (`refresh`), so it counts them; what devcorner did not
+// take is said again.
+
+/** The messages a turn left unread that devcorner has not been told of yet, by conversation. */
+const unreadOwed = new Map<string, Set<string>>();
+/** The tellings, one after another. */
+let telling: Promise<boolean> = Promise.resolve(false);
+/** Tells again what devcorner has not taken. */
+let tellAgain: Timer | undefined;
+/** Tellings in a row devcorner did not answer. */
+let untold = 0;
+/** The asks devcorner took back what they handed of, until they are over. */
+const askTaken = new Set<string>();
+/** The most messages, and the most asks, one `Unread` names, as devcorner reads them (`MAX_LOST_ASKS` in src/mcp/handler.ts). */
+const UNREAD_TOLD = 20;
+
+/** The messages a turn of `conversation` was handed and its model never read, given back before the next Status. */
+function owesUnread(conversation: string, messages: readonly string[]): void {
+  if (messages.length === 0) return;
+  const owed = unreadOwed.get(conversation) ?? new Set();
+  for (const id of messages) owed.add(id);
+  unreadOwed.set(conversation, owed);
+}
+
+/** The asks of this conversation's hooks with no answer (`lostAsksIn`), and the folder they are noted in. */
+async function asksOpen(
+  $: Engine,
+): Promise<{ folder: string; asks: LostAsk[] }> {
+  const folder = asksDir(await stateEnvOf($));
+  if (folder === undefined) return { folder: "", asks: [] };
+  const names = await $.fs.list(folder).then(
+    (entries) => entries.map((one) => one.name),
+    () => [],
+  );
+  const asks = lostAsksIn(names, await $.session.id(), await $.clock.now());
+  return { folder, asks };
+}
+
+/** Whether an ask of this conversation's hooks ended with no answer, and what it handed is not known to be back. */
+const asksLost = async ($: Engine): Promise<boolean> =>
+  (await asksOpen($)).asks.some((ask) => ask.lost && !askTaken.has(ask.id));
+
+/** Gives devcorner back what no turn read; whether it took any back. Silent, and said again later when it did not answer. */
+function giveBack($: Engine): Promise<boolean> {
+  telling = telling.then(async () => {
+    try {
+      return await tellUnread($);
+    } catch (error) {
+      $.ui.log(
+        `devcorner could not be told what no turn read: ${errorText(error)}`,
+        { to: "debug" },
+      );
+      againLater($, backoff(++untold, WAITING_MS));
+      return false;
+    }
+  });
+  return telling;
+}
+
+/** Gives back in `ms` what devcorner has not taken; an idle window it then waits for asks at once. */
+function againLater($: Engine, ms: number): void {
+  tellAgain?.cancel();
+  tellAgain = $.clock.after(ms, async () => {
+    tellAgain = undefined;
+    if (await superseded($)) return;
+    if (await giveBack($)) void ask($, undefined, true);
+  });
+}
+
+async function tellUnread($: Engine): Promise<boolean> {
+  const here = await $.session.id();
+  const { folder, asks } = await asksOpen($);
+  // One devcorner took back is told once more as it is over: a hand-over that
+  // spans two stores may have reached the second since.
+  const due = asks.filter(
+    (ask) => ask.lost && (ask.overIn <= 0 || !askTaken.has(ask.id)),
+  );
+  const waits = asks
+    .filter((ask) => !due.includes(ask))
+    .map((ask) => (ask.lost ? ask.overIn : WAITING_MS));
+  let took = false;
+  if (due.length > 0 || unreadOwed.size > 0) {
+    const held = await tokenOf($);
+    if (!held) return false;
+    for (const conversation of new Set([here, ...unreadOwed.keys()])) {
+      const owed = unreadOwed.get(conversation);
+      const messages = [...(owed ?? [])].slice(0, UNREAD_TOLD);
+      const told = conversation === here ? due.slice(0, UNREAD_TOLD) : [];
+      if (messages.length === 0 && told.length === 0) continue;
+      const res = await postEvent(
+        $,
+        held.token,
+        unreadEvent({ messages, asks: told.map((ask) => ask.id) }),
+        conversation,
+      );
+      // Only devcorner's answer, or its word that it knows no such
+      // conversation, settles them.
+      if (![200, 204, 400].includes(res.status))
+        throw new Error(`HTTP ${res.status}`);
+      for (const id of messages) owed?.delete(id);
+      if (owed?.size === 0) unreadOwed.delete(conversation);
+      const answer = (res.status === 200 ? JSON.parse(res.text) : {}) as {
+        back?: unknown;
+        asks?: unknown;
+      };
+      const back = Array.isArray(answer.back) ? answer.back : [];
+      if (back.length > 0) {
+        took = true;
+        await update($, woke, (id) => (back.includes(id) ? null : id));
+      }
+      const found = Array.isArray(answer.asks) ? answer.asks : [];
+      for (const ask of told) {
+        if (ask.overIn <= 0) {
+          askTaken.delete(ask.id);
+          await $.process.run(["rm", "-f", `${folder}/${ask.file}`], {
+            timeoutMs: 5000,
+          });
+        } else if (found.includes(ask.id)) {
+          askTaken.add(ask.id);
+          waits.push(ask.overIn);
+        } else waits.push(WAITING_MS);
+      }
+      if (told.length < due.length || (owed?.size ?? 0) > 0)
+        waits.push(WAITING_MS);
+    }
+  }
+  untold = 0;
+  tellAgain?.cancel();
+  tellAgain = undefined;
+  if (waits.length > 0) againLater($, Math.min(...waits));
+  return took;
+}
+
 /** The plugin's wake as a turn's `TurnBy`, for the message its prompt was submitted for; null when no wake started it. */
 export function wakeBy(
   wakingFor: string | null,
@@ -3595,6 +3741,7 @@ async function refresh(
     return undefined;
   }
   lastAt = now;
+  await giveBack($);
   const seq = ++learnt;
   const got = await fetchStatus($, asks, light);
   // A read that began before another and ended after it is older news: the
@@ -3641,10 +3788,16 @@ const NO_STATUS_LINE = "devcorner has given no status yet.";
 
 // The wake. While the main conversation is idle it asks devcorner whether a
 // message that wakes its session waits (see nextStep), and when one does it
-// submits `wakePrompt`, naming what came, once for it, and no other wake
-// before the turn it starts begins. A turn pauses the asking and its end
+// submits `wakePrompt`, naming what came. A turn pauses the asking and its end
 // starts it again; no session, no token or a refused token stops it until the
 // next turn, and a failed ask waits longer each time.
+//
+// Whether a wake is owed is devcorner's to say, by whether the message was
+// handed over. Claude Code keeps a submitted prompt until the session is idle,
+// and a turn that began in the same moment (a background command's end, the
+// person's own prompt) is handed the message first, so the prompt is weighed
+// again as it begins (`wakeOwed`): with no message beside it and none waiting
+// at devcorner, it begins no turn.
 let timer: Timer | undefined;
 let failures = 0;
 
@@ -3692,10 +3845,59 @@ let wokeAt: number | null = null;
 let typedWait: Timer | undefined;
 /**
  * The message a wake's prompt was submitted for, until its turn begins
- * (dc-t312): that turn is the wake's, and `Turn` says so. Null for any other
+ * (dc-t312): that turn is the wake's, and `Turn` says so. `entered` once
+ * Claude Code let it in, so the next turn to begin has it: until then a turn
+ * that begins is another's, which it waits out (`waited`). Null for any other
  * prompt, the person's own or `/dc <words>`.
  */
-let wakingFor: string | null = null;
+let waking: { for: string; entered: boolean; waited: boolean } | null = null;
+
+/**
+ * Whether Claude Code still keeps a wake's prompt, as under a dialog open in
+ * the window: no other goes beside it, however long. Past a turn it waited
+ * out, the person may have taken it out of the queue, so it is given only
+ * `WAKE_SETTLE_MS` more (`settling`).
+ */
+const wakeKept = () => waking !== null && !waking.entered && !waking.waited;
+
+/**
+ * The messages the prompt of the turn under way, or about to begin, was
+ * handed, until its model's first word or tool call: a turn that ends before
+ * either, thinking or not, read none of them (`owesUnread`).
+ */
+let promptHanded: string[] = [];
+
+/** How long a wake's prompt waits, as it begins, for devcorner to say whether it is still owed. */
+const WAKE_OWED_WAIT_MS = 3_000;
+/** Why a wake's prompt begins no turn. */
+const WAKE_NOT_OWED =
+  "devcorner: this wake's message came with the turn before, so no turn begins for it.";
+
+/**
+ * Whether a wake's prompt that begins with no message beside it is still
+ * owed: its own hook, or one just before it, had no answer, so what it was
+ * handed never came, or goes back only now; or devcorner has one waiting that
+ * wakes the window, as past the hooks' hourly limit, or cannot say. A turn
+ * with nothing in it costs less than a message nobody hears of.
+ */
+async function wakeOwed($: Engine): Promise<boolean> {
+  const lost = await asksLost($).catch(() => true);
+  const got = await answerOf(
+    $,
+    refresh($, true, {}, true).then((read) => read ?? null),
+    WAKE_OWED_WAIT_MS,
+  );
+  const s = got?.status ?? got?.light;
+  const woken = s ? wokenOf(s) : null;
+  return lost || woken?.wakeMessages !== 0;
+}
+
+/** The wake's prompt begins no turn: the page's words that waited for it go. */
+function wakeOver($: Engine): void {
+  waking = null;
+  wokeAt = null;
+  void typePageWords($);
+}
 
 /** Counts the sessions this module has seen begin or end: a late answer belongs to the one it was asked in (`keepLate`). */
 let sessionNo = 0;
@@ -3779,7 +3981,10 @@ function forgetSession(): void {
   askAfter = 0;
   failures = 0;
   wokeAt = null;
-  wakingFor = null;
+  waking = null;
+  promptHanded = [];
+  tellAgain?.cancel();
+  tellAgain = undefined;
   stoppingForMove = false;
   typedWait?.cancel();
   typedWait = undefined;
@@ -4586,7 +4791,7 @@ function askDevcorner($: Engine, text: string): void {
     try {
       wokeAt = await $.clock.now();
       // The person's own words: its turn is theirs, not a wake's.
-      wakingFor = null;
+      waking = null;
       const entered = await $.prompt.submit({ text, asUser: true });
       // Dropped (a Stop in the window stands) it begins no turn either.
       if (entered.drop !== undefined) {
@@ -4893,8 +5098,8 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     // A wake submitted a moment ago has not begun its turn yet: that turn's
     // prompt hook hands over whatever waits then, this message too, so no
     // second wake goes before it (dc-t204). Asked again in a while, or at
-    // the turn's end.
-    if (settling(now)) {
+    // the turn's end: one that never began is still owed.
+    if (settling(now) || wakeKept()) {
       askIn($, WAITING_MS);
       return;
     }
@@ -4908,36 +5113,44 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
       draft.text.trim() === "" &&
       (await read($, turn)) === null &&
       commandFromPage === null &&
-      shellFromPage === null
+      shellFromPage === null &&
+      // A copy a reload loaded as this one read Status asks for itself.
+      !(await superseded($)) &&
+      // Another ask beside this one may have submitted it since: nothing is
+      // awaited from here to the submit.
+      !settling(now) &&
+      !wakeKept()
     ) {
       // The session, or the conversation with none (dc-t312): `nextStep`
       // woke for one of them.
       const woken = wokenOf(s)!;
-      await update($, woke, () => step.wake);
-      await update($, cursors, (kept) => withCursor(kept, step.wake));
       wokeAt = now;
-      wakingFor = step.wake;
+      const mine = { for: step.wake, entered: false, waited: false };
+      waking = mine;
       $.ui.toast(wakeToast(woken));
       // A wake refused starts no turn: the next turn is not the wake's. One
       // Claude Code drops (a Stop in the window stands) never begins one, so
-      // the held request opens again at the next ask, a window chat's page
-      // heard meanwhile; the message waits for the next prompt's hook.
+      // it is passed over, the held request opens again at the next ask, a
+      // window chat's page heard meanwhile, and the message waits for the next
+      // prompt's hook. One that failed is still owed, at the next ask.
       $.prompt.submit({ text: wakePrompt(woken) }).then(
         (entered) => {
-          if (entered.drop === undefined || wakingFor !== step.wake) return;
-          wakingFor = null;
-          wokeAt = null;
+          mine.entered = true;
+          if (entered.drop === undefined || waking !== mine) return;
+          wakeOver($);
+          void update($, woke, () => step.wake).catch(() => {});
           $.ui.toast(`dc: Claude Code refused the wake: ${entered.drop}`);
         },
         () => {
-          wakingFor = null;
+          if (waking === mine) wakeOver($);
         },
       );
-      // The poll, not the held request, until the turn begins: the held
-      // request would hand back at once a message that came meanwhile.
-      askIn($, WAITING_MS);
-      return;
+      void update($, cursors, (kept) => withCursor(kept, step.wake)).catch(
+        () => {},
+      );
     }
+    // The poll, not the held request, until the turn begins: the held
+    // request would hand back at once a message that came meanwhile.
     askIn($, WAITING_MS);
   } catch {
     /* stay silent */
@@ -6151,6 +6364,8 @@ interface Stay {
    * where the copy a reload replaced kept neither. Null until then.
    */
   openedAt: number | null;
+  /** Whether a reload of the plugin began it here: the conversation ran on, and what its turns read is known. */
+  reloaded: boolean;
 }
 
 /** A stay just named or ended into, with nothing done yet. */
@@ -6175,6 +6390,7 @@ const newStay = (
   tookBackAt: 0,
   cameAt: null,
   openedAt: null,
+  reloaded: false,
 });
 
 /** The conversations whose SessionStart hooks returned in this copy, which may run before the plugin's own start. */
@@ -7181,22 +7397,24 @@ export async function pastedImages(
 
 /**
  * Whether a prompt is the person's own words typed in this window, the one
- * kind whose images a window chat's turn sends: not a slash command, not a
- * prompt the person did not see typed, and not one Claude Code or a plugin
- * made, the page's words this module types in among them (`originLine`).
+ * kind whose images a window chat's turn sends: not a slash command, and not
+ * a plugin's, the page's words this module types in among them.
  */
-function typedHere(seen: {
+const typedHere = ({
+  text,
+  origin,
+  command,
+  isMeta,
+}: {
+  text: string;
   origin: NonNullable<PromptSeen["origin"]>;
   command?: unknown;
   isMeta?: true;
-}): boolean {
-  return (
-    seen.origin.kind !== "plugin" &&
-    originLine(seen.origin) === null &&
-    seen.command === undefined &&
-    seen.isMeta !== true
-  );
-}
+}): boolean =>
+  origin.kind !== "plugin" &&
+  command === undefined &&
+  turnWords(text, { origin, command: null, meta: isMeta === true }).from ===
+    "window";
 
 /** The image types a file named in a prompt is sent as, by its extension. */
 const IMAGE_TYPES: Readonly<Record<string, string>> = {
@@ -7283,7 +7501,7 @@ export function withinPost(images: readonly WindowImage[]): WindowImage[] {
   return kept;
 }
 
-/** What a turn of the window began with, as its window chat keeps it: the person's words, or a short line for a prompt the harness made. */
+/** What a prompt says in a window chat: the person's words, or a short line of what woke the chat (`turnWords`). */
 export interface TurnWords {
   from: "window" | "harness";
   text: string;
@@ -7297,13 +7515,16 @@ const SEEN_MS = 5 * 60_000;
 
 /**
  * The tags Claude Code wraps what it puts into a prompt in: a background
- * task's notification, a reminder, a slash command's name, message and
- * arguments, a local command's output and a shell command typed with `!`
- * with its output. Their words are never the person's, and output in them
- * never leaves the laptop.
+ * task's notification, a message of a teammate or of another session, a
+ * reminder, a slash command's name, message and arguments, a local command's
+ * output and a shell command typed with `!` with its output. They say what a
+ * prompt is only where Claude Code does not name the person as its sender, who
+ * may type any of them, and only where it begins with one (`firstTag`).
  */
 const HARNESS_TAGS = [
   "task-notification",
+  "teammate-message",
+  "cross-session-message",
   "system-reminder",
   "command-name",
   "command-message",
@@ -7315,10 +7536,6 @@ const HARNESS_TAGS = [
   "bash-stdout",
   "bash-stderr",
 ] as const;
-
-/** One harness tag's block, closed or cut off at the text's end. */
-const harnessBlock = (tag: string) =>
-  new RegExp(`<${tag}>[\\s\\S]*?(?:</${tag}>|$)`, "g");
 
 /** A tag's words, the first block of it; null when the text has none. */
 function tagWords(text: string, tag: string): string | null {
@@ -7339,22 +7556,35 @@ const ORIGIN_LINES: Record<string, string> = {
   "auto-continuation": "Claude Code went on after an action in the window",
 };
 
+/** The line of a prompt Claude Code made that nothing else says what it is. */
+const UNNAMED_LINE = "A message Claude Code made";
+
 /** The line of the turn a session begins by itself as Claude Code brings it back after its process ended unexpectedly. */
 const RESTARTED_LINE = "Claude Code restarted and goes on with the work";
 
 /** Whether the session came back (a `SessionStart` of source `resume`) and no turn began since. */
 let resumed = false;
 
-/** That line for a prompt's origin; null for the person's own (typed, from a phone or the SDK host, a plugin's `asUser`) and for one the engine could not name. */
-function originLine(origin: NonNullable<PromptSeen["origin"]>): string | null {
+/** The senders that are the person: at the window's prompt, from a phone, and through the SDK host. */
+const PERSON_ORIGINS: readonly string[] = ["composer", "bridge", "sdk"];
+
+/** Whether the sender Claude Code names is the person, or a plugin that submitted the prompt as their words (`asUser`). */
+const namesPerson = (origin: PromptSeen["origin"]): boolean =>
+  origin !== null &&
+  (PERSON_ORIGINS.includes(origin.kind) ||
+    (origin.kind === "plugin" && origin.asUser === true));
+
+/** The line of a prompt whose sender Claude Code names as another than the person; null where it names none this plugin knows. */
+function originLine(
+  origin: NonNullable<PromptSeen["origin"]>,
+  text: string,
+): string | null {
   switch (origin.kind) {
-    case "composer":
-    case "bridge":
-    case "sdk":
-    case "unclassified":
-      return null;
+    case "task-notification":
+      return taskLine(text);
+    case "engine":
+      return tagLine(text) ?? UNNAMED_LINE;
     case "plugin":
-      if (origin.asUser === true) return null;
       return origin.name
         ? `A message from the ${origin.name} plugin`
         : "A message from a plugin";
@@ -7363,7 +7593,7 @@ function originLine(origin: NonNullable<PromptSeen["origin"]>): string | null {
         ? `A message from the ${origin.server} channel`
         : "A message from a channel";
     default:
-      return ORIGIN_LINES[origin.kind] ?? "A message Claude Code made";
+      return ORIGIN_LINES[origin.kind] ?? null;
   }
 }
 
@@ -7399,20 +7629,77 @@ function taskLine(text: string): string {
   return "A background task finished";
 }
 
-/** The line a prompt the harness made is kept as, by the first of its tags. */
-function tagLine(text: string): string {
-  const first = HARNESS_TAGS.map((tag) => ({
-    tag,
-    at: text.indexOf(`<${tag}>`),
-  }))
-    .filter((one) => one.at !== -1)
-    .sort((a, b) => a.at - b.at)[0]?.tag;
+/** A message of a teammate in a prompt: its name, and what it wrote. */
+const MATE_MESSAGE =
+  /<teammate-message teammate_id="([^"]*)"[^>]*>\n?([\s\S]*?)(?:<\/teammate-message>|$)/g;
+
+/** What Claude Code itself says of a teammate in such a message, by its JSON's `type`. */
+const MATE_NEWS: Record<string, string> = {
+  idle_notification: "went idle",
+  shutdown_approved: "ended",
+  teammate_terminated: "ended",
+};
+
+/**
+ * What teammates' messages, which Claude Code gives the main conversation
+ * together, are as one line: who wrote, else who ended, else who went idle.
+ * Never what they wrote. That a teammate is gone comes from `system`, which
+ * is none, naming it.
+ */
+function mateLine(text: string): string {
+  const named = new Map<string | null, Set<string>>();
+  for (const [, id, body] of text.matchAll(MATE_MESSAGE)) {
+    const type = /^\{"type":"(\w+)"/.exec(body!)?.[1];
+    const news = (type && MATE_NEWS[type]) ?? null;
+    const mate =
+      id === "system" ? /"message":"(\S+) has shut down/.exec(body!)?.[1] : id;
+    if (mate === undefined) continue;
+    named.set(news, (named.get(news) ?? new Set()).add(withoutPaths(mate)));
+  }
+  for (const news of [null, "ended", "went idle"]) {
+    const mates = named.get(news);
+    if (mates === undefined) continue;
+    const who = `${mates.size === 1 ? "teammate" : "teammates"} ${[...mates].join(", ")}`;
+    return (
+      news === null
+        ? `A message from ${who}`
+        : `${who[0]!.toUpperCase()}${who.slice(1)} ${news}`
+    ).slice(0, MAX_LABEL);
+  }
+  return "A message from a teammate";
+}
+
+/** What Claude Code says before a message of a teammate or of another session. */
+const SESSION_SAID = /^Another Claude session sent a message[^\n]*\n/;
+
+/** The tag of Claude Code's that a prompt begins with; null for none, as where its person's words quote one. */
+const firstTag = (text: string): (typeof HARNESS_TAGS)[number] | null => {
+  const said = text.trimStart().replace(SESSION_SAID, "");
+  return (
+    HARNESS_TAGS.find((tag) => new RegExp(`^<${tag}[ >]`).test(said)) ?? null
+  );
+};
+
+/** The slash command that Claude Code's own block names, which a command's turn begins with; null for any other text. */
+function commandIn(text: string): PromptSeen["command"] {
+  if (!firstTag(text)?.startsWith("command-")) return null;
+  const name = tagWords(text, "command-name");
+  return name === null
+    ? null
+    : { name, args: tagWords(text, "command-args") ?? "" };
+}
+
+/** The line of a prompt whose sender is not named, by the tag it begins with; null for none that says it. */
+function tagLine(text: string): string | null {
+  const first = firstTag(text);
   if (first === "task-notification") return taskLine(text);
+  if (first === "teammate-message") return mateLine(text);
+  if (first === "cross-session-message") return ORIGIN_LINES.peer!;
   if (first === "system-reminder") return "A reminder from Claude Code";
   if (first?.startsWith("bash-")) return "A shell command ran in the window";
   if (first?.startsWith("local-command-"))
     return "A local command ran in the window";
-  return "A message Claude Code made";
+  return null;
 }
 
 /** A slash command as the person typed it: `/review the diff`. */
@@ -7422,45 +7709,37 @@ function slashLine(name: string, args: string): string {
 }
 
 /**
- * What a turn of the window began with, for its window chat: the person's
- * own words, or, for a prompt the harness or another plugin made, a short
- * line of what came, never its paths, ids or output. Read from where the
- * engine says the prompt came from (`seen`, its `prompt.submit`): a slash
- * command is the person's, as typed, and a prompt the person typed is kept
- * as typed, whatever it holds. A turn with no prompt seen is read from the
- * tags Claude Code wraps its own prompts in, and keeps any words besides
- * them as the person's.
+ * Whose a prompt is, for its window chat: the one rule, for a prompt a turn
+ * begins with and for one a running turn is handed. The person's own words,
+ * as typed, whatever they quote, a slash command as its line; or, for a prompt
+ * Claude Code or another plugin made, a short line of what woke the chat,
+ * never its paths, ids or output.
+ *
+ * `said` is what Claude Code says of the prompt (`saidOf`). Its text says what
+ * it is only where that names no sender, as for a shell line. One that nothing
+ * at all says the sender of is the person's: a notice shown as theirs is a
+ * smaller fault than their own words shown nowhere.
  */
-export function turnWords(text: string, seen: PromptSaid | null): TurnWords {
-  const origin = seen?.origin ?? null;
-  if (origin?.kind === "task-notification")
-    return { from: "harness", text: taskLine(text) };
-  const line = origin === null ? null : originLine(origin);
+export function turnWords(
+  text: string,
+  said: Pick<PromptSaid, "origin" | "command" | "meta"> | null,
+): TurnWords {
+  const origin = said?.origin ?? null;
+  const meta = said?.meta === true;
+  // A turn that begins with no prompt at all has no words to hide.
+  const made = meta || (said === null && text.trim() === "");
+  const line =
+    !meta && namesPerson(origin)
+      ? null
+      : ((origin && originLine(origin, text)) ??
+        tagLine(text) ??
+        (made ? UNNAMED_LINE : null));
   if (line !== null) return { from: "harness", text: line };
-  if (seen?.command)
-    return {
-      from: "window",
-      text: slashLine(seen.command.name, seen.command.args),
-    };
-  if (seen !== null)
-    return seen.meta
-      ? { from: "harness", text: tagLine(text) }
-      : { from: "window", text };
-  if (text.trimStart().startsWith("<task-notification>"))
-    return { from: "harness", text: taskLine(text) };
-  const named = tagWords(text, "command-name");
-  if (named)
-    return {
-      from: "window",
-      text: slashLine(named, tagWords(text, "command-args") ?? ""),
-    };
-  const kept = HARNESS_TAGS.reduce(
-    (left, tag) => left.replace(harnessBlock(tag), ""),
-    text,
-  );
-  const words = kept === text ? text : kept.trim();
-  if (words.trim() !== "") return { from: "window", text: words };
-  return { from: "harness", text: tagLine(text) };
+  const command = said === null ? commandIn(text) : said.command;
+  return {
+    from: "window",
+    text: command === null ? text : slashLine(command.name, command.args),
+  };
 }
 
 /** One message a turn of the window began with: what it says, whose it is, the page's keys it takes and the images pasted with it. */
@@ -7572,25 +7851,33 @@ async function keepPrompts($: Engine): Promise<void> {
   );
 }
 
-/** The prompt `text` as the row just added says it. */
+/**
+ * The prompt `text` as the row just added says it. A slash command's (door
+ * `command`) holds Claude Code's own block naming the command, which its turn
+ * begins with.
+ */
 function promptRow(
   text: string,
   origin: unknown,
   isMeta: true | undefined,
   content: readonly { type: string }[],
+  door?: "command",
 ): PromptRow {
   const last = submitted.at(-1);
-  return {
+  const row: PromptRow = {
     text,
     origin: origin as PromptRow["origin"],
-    command: null,
+    command: door === "command" ? commandIn(text) : null,
     meta: isMeta === true,
     attached: content.some((block) => block.type !== "text"),
     images: [],
     after: last?.at ?? 0,
-    // Sent with no turn under way, it was taken back before its row came.
-    back: last?.text === text && last.back === true,
+    back: false,
   };
+  // Sent with no turn under way, it was taken back before its row came.
+  row.back =
+    last !== undefined && last.back === true && submittedAs(last, text, row);
+  return row;
 }
 
 /**
@@ -7606,6 +7893,25 @@ async function wordsHanded($: Engine, row: string): Promise<string | null> {
     if (text.length > (words?.length ?? 0) && lines.includes(`\n${text}\n`))
       words = text;
   return words;
+}
+
+/**
+ * Says in the debug log that the chat is told nothing of a prompt of this
+ * turn, and whose Claude Code says it is, never what it said: so words of the
+ * person's that a later Claude Code gives some other way can be found.
+ */
+async function leftOut($: Engine, row: PromptRow): Promise<void> {
+  const now = await $.clock.now();
+  const seen = seenFor(submitted, row.text, now, row, false);
+  const { kind, name } = (seen ?? row).origin ?? { kind: "none" };
+  $.ui.log(
+    [
+      `devcorner told the chat nothing of a prompt: its sender is ${[kind, name].filter(Boolean).join(" ")}`,
+      ...(seen?.meta || row.meta ? ["Claude Code marks it as its own"] : []),
+      ...(seen === null ? ["it was not seen submitted"] : []),
+    ].join(", "),
+    { to: "debug" },
+  );
 }
 
 /** The group rows are still added to: its turn has made no step and was not stopped. */
@@ -7728,26 +8034,46 @@ const INTERRUPTED = "[Request interrupted by user";
  * The prompts a turn that begins with `text` holds, in order. Claude Code
  * begins what its person sent behind a turn as one turn, whose `turn.start`
  * says the last of them alone; each adds a row just before it. A turn whose
- * text no row says, a command's or a shell line's, begins with that text.
+ * text no row says, a shell line's, begins with that text.
  */
 function openingOf(rows: readonly PromptRow[], text: string): OpeningPrompt[] {
-  // A row Claude Code hides is no message, unless it is what begins the turn.
-  const shown = rows.filter((row) => !row.meta || row.text === text);
+  // A row Claude Code hides is no message, nor is a command's or one it made
+  // itself, unless it is what begins the turn.
+  const shown = rows.filter(
+    (row) =>
+      (!row.meta && row.command === null && row.origin?.kind !== "engine") ||
+      row.text === text,
+  );
   return shown.some((row) => row.text === text)
     ? shown.map((row) => ({ text: row.text, row }))
     : [{ text, row: null }];
 }
 
-/** What each of a turn's prompts was submitted as (`seenFor`), else what its row says. The last is the newest, so of two with the same words each has its own; one submitted after a row came is a later turn's. */
-function seenOf(
+/**
+ * What Claude Code says of a prompt: as it was submitted (`seenFor`), else as
+ * its row says it, and its own by either. The submission goes first, since a
+ * row may name no sender: the SDK host's never does. Both a turn's opening and
+ * words handed to a running turn are asked of here; `take` is false where the
+ * same prompt is asked of again (`tellTyped`, for its images).
+ */
+function saidOf(
+  { text, row }: OpeningPrompt,
+  now: number,
+  take = true,
+): PromptSaid | null {
+  const seen = seenFor(submitted, text, now, row, take);
+  return seen !== null && row?.meta ? { ...seen, meta: true } : (seen ?? row);
+}
+
+/** What Claude Code says of each of a turn's prompts (`saidOf`). The last is the newest, so of two with the same words each has its own; one submitted after a row came is a later turn's. */
+const seenOf = (
   opening: readonly OpeningPrompt[],
   now: number,
-): (PromptSaid | null)[] {
-  return opening
+): (PromptSaid | null)[] =>
+  opening
     .toReversed()
-    .map(({ text, row }) => seenFor(submitted, text, now, row) ?? row)
+    .map((one) => saidOf(one, now))
     .toReversed();
-}
 
 /** Which of a turn's prompts is the page's words typed in (`takesTyped`); -1 for none. */
 const pagePrompt = (opening: readonly OpeningPrompt[]): number =>
@@ -7763,8 +8089,9 @@ const ownPrompt = (opening: readonly OpeningPrompt[], page: number): number =>
     ({ text, row }, at) =>
       at !== page &&
       (row === null
-        ? !HARNESS_TAGS.some((tag) => text.includes(`<${tag}>`))
-        : row.origin?.kind === "plugin" &&
+        ? firstTag(text) === null
+        : row.command === null &&
+          row.origin?.kind === "plugin" &&
           row.origin.name === "devcorner" &&
           row.origin.asUser !== true),
   );
@@ -7787,18 +8114,33 @@ export function noteSubmitted(kept: PromptSeen[], seen: PromptSeen): void {
   }
 }
 
+/** Whether a prompt was submitted as `one`: with its text, which a command's `row` holds too where a person's words begin with a command's tag, or, for such a row, as that command with the same arguments; and from where that row says it came; for a row that names no sender, by whether Claude Code marks both as its own, since a schedule's prompt may say what the SDK host's does. */
+const submittedAs = (
+  one: PromptSeen,
+  text: string,
+  row: PromptRow | null,
+): boolean =>
+  (one.text === text ||
+    (row !== null &&
+      row.command !== null &&
+      one.command !== null &&
+      slashLine(one.command.name, one.command.args) ===
+        slashLine(row.command.name, row.command.args))) &&
+  (row === null ||
+    one.origin?.kind === row.origin?.kind ||
+    (row.origin?.kind === "unclassified" && one.meta === row.meta));
+
 /**
- * The prompt a turn that begins with `text` was submitted as, taken from
- * those kept: the newest with the same text, and where the prompt has a `row`,
- * from where that says it came, and submitted before it. Null when none is, as
- * for a slash command, whose turn begins with the command's own prompt, and
- * the turn is read from its text alone.
+ * The prompt `text` was submitted as, taken from those kept unless `take` is
+ * false: the newest that is that one (`submittedAs`), and where the
+ * prompt has a `row`, submitted before it. Null when none is.
  */
 export function seenFor(
   kept: PromptSeen[],
   text: string,
   now: number,
   row: PromptRow | null = null,
+  take = true,
 ): PromptSeen | null {
   // A prompt known by its row may have waited behind a turn for longer.
   if (row === null)
@@ -7806,11 +8148,10 @@ export function seenFor(
       if (now - kept[at]!.at > SEEN_MS) kept.splice(at, 1);
   const at = kept.findLastIndex(
     (one) =>
-      one.text === text &&
-      (row === null ||
-        (one.origin?.kind === row.origin?.kind && one.at <= row.after)),
+      submittedAs(one, text, row) && (row === null || one.at <= row.after),
   );
-  return at === -1 ? null : kept.splice(at, 1)[0]!;
+  if (at === -1) return null;
+  return take ? kept.splice(at, 1)[0]! : kept[at]!;
 }
 
 /** A tool's short name: its full MCP name, `mcp__<server>__<tool>`, without the prefix; any other name as it is. */
@@ -12470,7 +12811,7 @@ async function typePageWords($: Engine): Promise<void> {
     movedFromPage = null;
     carryingOn = true;
     wokeAt = await $.clock.now();
-    wakingFor = null;
+    waking = null;
     await submitFromPage($, { text: backgroundNote(moved, false) }, () => {
       carryingOn = false;
       movedFromPage ??= moved;
@@ -12555,7 +12896,7 @@ async function typePageWords($: Engine): Promise<void> {
   typedFromPage = typed;
   for (const key of typed.keys) handedFromPage.add(key);
   wokeAt = typed.since;
-  wakingFor = null;
+  waking = null;
   // Kept before Claude Code has them: the turn they begin may begin in a copy
   // a reload loads next. One that loaded already types them itself.
   if (!(await keepOwed($))) {
@@ -14071,7 +14412,7 @@ async function runInWindow(
     // One a newer copy took over from leaves it to that one.
     if (!(await keepOwed($)) || mirror !== from) return "left";
     wokeAt = now;
-    wakingFor = null;
+    waking = null;
     // Claude Code may ask its person to confirm a switch in the window, where
     // no hook of the plugin's sees it: the page is told once it waits.
     const dialog = CONFIRMED_BUILTINS.has(found.name)
@@ -15139,13 +15480,33 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   // copy holds none it has not said.
   if (unseenAsks.size === 0) await sayUnseen($);
   void rejoinMirror($, of, kept).catch(() => {});
-  // The status that refresh reads is the first ask, so it is read once.
+  // The status that refresh reads is the first ask, so it is read once, and
+  // counts what a turn cut off with the window before it left unread.
   // A reload mid-turn keeps the hooks' marker fresh, as the turn's start did.
-  void refresh($, true).then(async (got) => {
+  void leftUnread($, of).then(async () => {
+    const got = await refresh($, true);
     if (of !== stay) return;
     if ((await read($, turn).catch(() => null)) !== null) void keepFresh($);
     return startAsking($, got);
   });
+}
+
+/**
+ * What the conversation of the stay `of` was handed in a turn cut off with
+ * its window before the model's first word (`cutOffIds`) is unread: it came
+ * back idle, with nobody acting on it.
+ */
+async function leftUnread($: Engine, of: Stay): Promise<void> {
+  if (of.reloaded) return;
+  try {
+    const rows = await $.session.messages({ as: "api" });
+    owesUnread(of.conversation ?? (await $.session.id()), cutOffIds(rows));
+  } catch (error) {
+    $.ui.log(
+      `devcorner could not read what this conversation left unread: ${errorText(error)}`,
+      { to: "debug" },
+    );
+  }
 }
 
 /**
@@ -16789,9 +17150,29 @@ export const register: Register = (on) => {
     }
     return toldToolsOut(e.tool_name, await next(e));
   });
-  on("classic.UserPromptSubmit", async ($, e, next) =>
-    toastHandOvers($, await next(e)),
-  );
+  on("classic.UserPromptSubmit", async ($, e, next) => {
+    const ran = await next(e);
+    const given = ran.additionalContext ?? [];
+    // Another hook refused the prompt: no turn begins to read what came with it.
+    if (ran.block !== undefined) {
+      owesUnread(await $.session.id(), given.flatMap(handedIds));
+      againLater($, 0);
+      return ran;
+    }
+    // The messages, or a compaction's briefing told late.
+    const beside = given.some((text) => text.startsWith("devcorner: "));
+    if (isWakePrompt(e.prompt) && !beside && !(await wakeOwed($))) {
+      if (waking !== null) wakeOver($);
+      return { ...ran, block: WAKE_NOT_OWED, suppressOriginalPrompt: true };
+    }
+    // What a hook that gave up was handed goes back before the turn's first
+    // call of devcorner, whose `check` then gives it.
+    void giveBack($);
+    // One queued behind a turn is read after it, not by it.
+    if ((await read($, turn)) === null)
+      promptHanded.push(...given.flatMap(handedIds));
+    return toastHandOvers($, ran);
+  });
   // A window that mirrors a window chat is told again where its replies are
   // read after each compaction, which Claude Code follows with a
   // SessionStart of source `compact`, after what the hook script gives. A
@@ -16869,6 +17250,13 @@ export const register: Register = (on) => {
   // not know.
   on("session.append", { door: ["command", "notice"] }, async ($, e, next) => {
     if (submittedApart(e.message)) await submittedHere($);
+    // A slash command's row says who gave it, as a prompt's does.
+    const { content, isMeta } = e.message;
+    if (e.agentId === undefined && e.door === "command") {
+      const said = String(content[0]?.text ?? "");
+      const row = promptRow(said, e.origin, isMeta, content, "command");
+      if (row.command !== null) await promptsRow($, row);
+    }
     return next(e);
   });
 
@@ -16903,39 +17291,43 @@ export const register: Register = (on) => {
   // after a step's results. A slash command and a shell line it never does.
   // The queue's row of it as it was sent may come once the next step began.
   on("session.append", { door: "delivery" }, async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e);
     const { content, isMeta } = e.message;
-    const text =
-      e.agentId === undefined
-        ? await wordsHanded($, String(content[0]?.text ?? ""))
-        : null;
-    if (text !== null) {
-      const row = {
-        ...promptRow(text, e.origin, isMeta, content),
-        key: e.uuid,
-      };
-      // Only the person's own words, never a task's notice, a schedule's
-      // prompt or another session's message, nor a plugin's, which speaks for
-      // no person into a turn that runs; and none where the session is left,
-      // which puts them back at the prompt.
-      const theirs =
-        e.origin.kind !== "plugin" && turnWords(text, row).from === "window";
-      if (theirs && !(await sentBegins($, sentAs(text))))
-        await promptsJoin($, row);
-    }
+    const text = await wordsHanded($, String(content[0]?.text ?? ""));
+    const row = {
+      ...promptRow(text ?? "", e.origin, isMeta, content),
+      key: e.uuid,
+    };
+    // Only the person's own words, by the rule of a turn's opening (`saidOf`,
+    // `turnWords`), and no plugin's, which speaks for no person into a turn
+    // that runs, `asUser` or not; and none where the session is left, which
+    // puts them back at the prompt.
+    const said =
+      text === null ? null : saidOf({ text, row }, await $.clock.now(), false);
+    if (
+      text === null ||
+      said?.origin?.kind === "plugin" ||
+      turnWords(text, said).from !== "window"
+    )
+      await leftOut($, row);
+    else if (!(await sentBegins($, sentAs(text)))) await promptsJoin($, row);
     return next(e);
   });
 
-  // The row a stopped turn leaves: no plugin's, and no prompt of a command's.
+  // What Claude Code itself says to the main conversation: the row a stopped
+  // turn leaves, and a message no prompt was submitted for and it does not
+  // hide, a teammate's, which begins a turn.
   on("session.append", { door: "note" }, async ($, e, next) => {
-    if (
-      e.agentId === undefined &&
-      e.origin.kind === "engine" &&
-      e.message.content.some(
-        (block) =>
-          block.type === "text" && String(block.text).startsWith(INTERRUPTED),
-      )
-    )
-      await promptsCut($);
+    const { content, isMeta } = e.message;
+    if (e.agentId === undefined && e.origin.kind === "engine") {
+      const said = content.flatMap((block) =>
+        block.type === "text" ? [String(block.text)] : [],
+      );
+      if (said.some((text) => text.startsWith(INTERRUPTED)))
+        await promptsCut($);
+      else if (isMeta !== true && said.length > 0)
+        await promptsRow($, promptRow(said[0]!, e.origin, isMeta, content));
+    }
     return next(e);
   });
 
@@ -17043,6 +17435,7 @@ export const register: Register = (on) => {
       of.along = Promise.resolve(coming.along);
       of.arrived = false;
     } else if (before !== null) {
+      of.reloaded = true;
       of.cameAt = await read($, cameAt).catch(() => null);
       of.openedAt = await read($, openedAt).catch(() => null);
       if (of.cameAt === null) of.openedAt ??= 0;
@@ -17235,7 +17628,11 @@ export const register: Register = (on) => {
       turn: e.turnId,
       elsewhere: new Promise((resolve) => (place = resolve)),
     };
-    const opening = openingOf(await promptsBegin($, e.turnId, e.text), e.text);
+    const rows = await promptsBegin($, e.turnId, e.text);
+    const opening = openingOf(rows, e.text);
+    for (const row of rows)
+      if (row.command === null && !opening.some((one) => one.row === row))
+        await leftOut($, row);
     await (owedTaken ??= takeOwed($));
     const ours = pagePrompt(opening) === -1 ? null : typedFromPage;
     if (await turnTaken($, e.turnId, opening)) unasked = e.turnId;
@@ -17273,15 +17670,18 @@ export const register: Register = (on) => {
       holdFailures = 0;
       holdAfter = 0;
     }
-    // A wake's turn has begun: its prompt hook hands over what waits. One the
-    // person's words went ahead of is still to begin its own.
+    // A turn has begun: its prompt hook hands over what waits. The wake's own
+    // is the one that holds its prompt: another that began first leaves it to
+    // begin later.
     wokeAt = null;
     const pageAt = pagePrompt(opening);
     const ownAt = ownPrompt(opening, pageAt);
-    const woke = ownAt === -1 ? null : wakeBy(wakingFor);
-    if (ownAt !== -1) wakingFor = null;
+    const wakeAt = opening.findIndex(({ text }) => isWakePrompt(text));
+    const by = wakeAt === -1 ? null : wakeBy(waking?.for ?? null);
+    if (wakeAt !== -1 || waking?.entered === true) waking = null;
     try {
       await update($, turn, () => e.turnId);
+      if (by !== null) await update($, woke, () => by.for);
     } catch {
       /* stay silent */
     }
@@ -17330,8 +17730,7 @@ export const register: Register = (on) => {
     const begun = opening.map(({ text }, at): Begun => {
       if (at === pageAt && page !== null)
         return { text: page.text, from: "page", took: page.keys, images: [] };
-      if (at === ownAt && woke !== null)
-        return { text, from: "wake", took: [], images: [] };
+      if (at === wakeAt) return { text, from: "wake", took: [], images: [] };
       const seen = seenAs[at] ?? null;
       const theirs = typedAs(seen);
       if (theirs !== null) sent.push(theirs);
@@ -17362,8 +17761,10 @@ export const register: Register = (on) => {
     void postTurn(
       $,
       e.turnId,
-      woke ?? {
-        by: begun.every((one) => one.from === "harness") ? "harness" : "person",
+      by ?? {
+        by: begun.every(({ from }) => from === "harness" || from === "wake")
+          ? "harness"
+          : "person",
       },
     );
     for (const { from, text } of begun)
@@ -17453,6 +17854,12 @@ export const register: Register = (on) => {
     let answers = false;
     try {
       for await (const chunk of next(e)) {
+        if (
+          e.agentId === undefined &&
+          (chunk.kind === "tool" ||
+            (chunk.kind === "text" && chunk.text.trim() !== ""))
+        )
+          promptHanded = [];
         // Before its first words, so the head names the model they are of.
         const set = !answers && chunk.kind !== "engine" ? await asked : null;
         const m = mirrored();
@@ -17523,6 +17930,10 @@ export const register: Register = (on) => {
       return next(e);
     }
     stopFresh();
+    const unread = promptHanded;
+    promptHanded = [];
+    // Before the window may leave the conversation, at a wait below.
+    owesUnread(await $.session.id(), unread);
     // A subagent call still listed by its own id never came back (the turn
     // was stopped): it runs no more.
     endAgentCalls();
@@ -17537,6 +17948,13 @@ export const register: Register = (on) => {
     await tellTyped($, e.turnId, m);
     try {
       await update($, turn, () => null);
+      // A wake's prompt that waited out this turn goes in now, and no other
+      // goes before its own turn begins.
+      const ended = await $.clock.now();
+      if (waking !== null) {
+        waking.waited = true;
+        wokeAt = ended;
+      }
     } catch {
       /* stay silent */
     }

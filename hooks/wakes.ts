@@ -246,6 +246,25 @@ export function wakePrompt(session: Woken): string {
     : `While ${idle} was idle, ${count} devcorner messages woke it${what}. They come with this prompt as devcorner messages: read them and carry on from them, and if one ends with "…", read it whole with show(its id) first. If they are not there, ${missing}.`;
 }
 
+/** A wake's prompt, as `wakePrompt` writes it: one line. */
+const WAKE_LINE = String.raw`While this (?:session|conversation, which works as no devcorner session,) was idle, (?:a devcorner message|\d+ devcorner messages) woke it.* call (?:start, then )?check\.`;
+
+/**
+ * A wake's prompt and nothing else: as the plugin submits it, or as Claude
+ * Code gives it to the model, between the plugin's name and a line of its
+ * own. One a person quotes with words of theirs is their prompt.
+ */
+const WAKE_PROMPT = new RegExp(
+  String.raw`^(?:${WAKE_LINE}|The \S+ plugin sent a message:\n${WAKE_LINE}(?:\n\nThis is how Claude Code [^\n]*)?)$`,
+);
+
+/**
+ * Whether a prompt is a wake's (`wakePrompt`), whichever copy of the plugin
+ * submitted it.
+ */
+export const isWakePrompt = (text: string): boolean =>
+  WAKE_PROMPT.test(text.trim());
+
 /**
  * The toast for mail the conversation is told of without a turn (dc-t312):
  * the held request's `notice`, which carries the message's id alone. The
@@ -282,6 +301,57 @@ export function isHandOver(text: string): boolean {
 /** Attribute `name` of a fence's head, or "" when it has none. */
 const fenceAttr = (head: string, name: string) =>
   new RegExp(` ${name}="([^"]*)"`).exec(` ${head}`)?.[1] ?? "";
+
+/** What a hand-over's line names, to the end of its first sentence, wherever Claude Code's own words before it end. */
+const HANDED_LINE =
+  /devcorner: (?:\d+ new messages? for |your user sent work to )(.*?)\.(?: |$)/;
+
+/** The ids of the messages a text hands over, each once: whole or as a gist, one a fence, or by id alone in the line that names them all. */
+export function handedIds(text: string): string[] {
+  const named = text.split("\n").flatMap((line) => {
+    const head = FENCE_HEAD.exec(line)?.[1];
+    return head === undefined
+      ? (HANDED_LINE.exec(line)?.[1] ?? "").split(/[\s(),]+/)
+      : [fenceAttr(head, "id")];
+  });
+  return [...new Set(named.filter((id) => MESSAGE.test(id)))];
+}
+
+/**
+ * What Claude Code writes as the model's answer to a turn it finds cut off as
+ * a session starts again, and leaves there: it writes none where it goes on
+ * with that turn itself.
+ */
+const LEFT_THERE = "No response requested.";
+
+/**
+ * The messages a conversation was handed in a turn cut off before its model's
+ * first word, by id, once its session came back idle: those between the
+ * model's last word or tool call in `rows`, the conversation as its next
+ * request sends it, and Claude Code's own (`LEFT_THERE`). What the model
+ * thought is no word. None where that turn goes on.
+ */
+export function cutOffIds(
+  rows: readonly {
+    role: string;
+    content: readonly { type: string; text?: unknown }[];
+  }[],
+): string[] {
+  let left = false;
+  const ids: string[] = [];
+  for (const { role, content } of [...rows].reverse()) {
+    const texts = content.flatMap(({ text }) =>
+      typeof text === "string" ? [text] : [],
+    );
+    if (role === "assistant") {
+      const said = content.filter(({ type }) => !type.includes("thinking"));
+      if (said.length === 0) continue;
+      if (said.length !== 1 || texts[0]?.trim() !== LEFT_THERE) break;
+      left = true;
+    } else if (left) ids.push(...texts.flatMap(handedIds));
+  }
+  return ids;
+}
 
 /**
  * What a hand-over says: its lines that name the messages and the work sent,
@@ -384,8 +454,10 @@ export function handOverLine(text: string): string {
  * wake, or a devcorner too old to say what would wake it. A turn starts the
  * asking again.
  *
- * A delivered message leaves the count, so `wokeFor` matters only when the
- * hook did not hand it over: without it, every ask would wake again.
+ * A delivered message leaves the count, so devcorner alone says whether a
+ * wake is owed. `wokeFor`, the message a wake's turn last began for, matters
+ * only when that turn's hook did not hand it over, as past the hooks' hourly
+ * limit: without it, each turn's end would wake for it again.
  */
 export function nextStep(
   s: WokenStatus,
