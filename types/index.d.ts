@@ -633,13 +633,21 @@ export interface PromptRow {
   back: boolean;
 }
 
-/** The prompts one turn of the main loop begins with, in order. */
+/** Words typed in the window while a turn ran, which that turn was handed after a step's results. */
+export interface JoinedRow extends PromptRow {
+  /** Their row's id in the conversation. */
+  key: string;
+}
+
+/** The prompts one turn of the main loop begins with, in order, and what was typed into it since. */
 export interface PromptGroup {
   /** The turn, once it made a step. */
   turn: string | null;
   /** Whether the turn was stopped before any step, so no later row is its own. */
   cut: boolean;
   rows: PromptRow[];
+  /** What joined it and its page was not told yet, oldest first; absent for none. */
+  joined?: JoinedRow[];
 }
 
 /**

@@ -9989,6 +9989,136 @@ describe("a window chat's mirror", () => {
     });
   });
 
+  /** Claude Code hands the turn that runs `text`, which waited in its queue, as it says it to the model. */
+  const handedOver = (
+    $: Parameters<TestBody>[0],
+    text: string,
+    uuid: string,
+    origin: object = COMPOSER,
+  ) =>
+    $.session.append({
+      door: "delivery",
+      origin,
+      uuid,
+      message: {
+        type: "attachment",
+        name: "queued_command",
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `<system-reminder>\nThe user sent a new message while you were working:\n${text}\n\nThis is how Claude Code surfaces messages the user sends mid-turn.\n</system-reminder>`,
+          },
+        ],
+      },
+    } as never);
+  const typing = ($: Parameters<TestBody>[0], text: string, turnId: string) =>
+    $.prompt.submit({ text, turnId, origin: COMPOSER, wait: false } as never);
+  /** What each post of a turn said, in order: its beginning, the words that joined it and the text it wrote. */
+  const saidIn = (seen: { chats: Record<string, unknown>[] }, turn: string) =>
+    parts(seen)
+      .filter((post) => post.turn === turn)
+      .flatMap(({ begin, parts: wrote, typed }) => [
+        ...(begin ? [`began ${(begin as { text: string }).text}`] : []),
+        ...(wrote as { delta?: string }[]).flatMap((one) => one.delta ?? []),
+        ...(typed ? [`typed ${(typed as { text: string }).text}`] : []),
+      ]);
+
+  test("words typed into a turn that takes them are each told once, where they joined, under their row's id and with their images; no other prompt handed it is", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.files.set("/tmp/red.png", "red");
+    seen.chunks = [{ kind: "text", index: 0, text: "Step one." }];
+    await promptRow($, "work");
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await stream($, { turnId: "t1" });
+    const said = ["go", "go on", "go", "'/tmp/red.png' look", "too late"];
+    for (const text of said) await typing($, text, "t1");
+    // The call that keeps them waiting may run for long.
+    await clock.advance(10 * 60_000);
+    const notice = "<task-notification>go</task-notification>";
+    await $.prompt.submit({
+      text: notice,
+      turnId: "t1",
+      origin: { kind: "task-notification" },
+      wait: false,
+    } as never);
+    for (const [at, text] of said.slice(0, 4).entries())
+      await handedOver($, text, `r${at}`);
+    await handedOver($, notice, "r5", { kind: "task-notification" });
+    await handedOver($, WAKE(), "r6", MAIL);
+    await handedOver($, "go", "r7", { ...PAGE, name: "another" });
+    seen.chunks = [{ kind: "text", index: 0, text: "Step two." }];
+    await stream($, { turnId: "t1" });
+    await $.turn.complete({ ...done("t1"), answer: "Step two." });
+    await flush(clock);
+    expect(saidIn(seen, "t1")).toEqual([
+      "began work",
+      "Step one.",
+      ...said.slice(0, 4).map((text) => `typed ${text}`),
+      "Step two.",
+    ]);
+    const typed = parts(seen).filter((post) => post.typed !== undefined);
+    expect(typed.map((post) => post.typed)).toEqual(
+      said.slice(0, 4).map((text, at) => ({
+        key: `r${at}`,
+        text,
+        images: text.includes("red")
+          ? [{ name: "red.png", type: "image/png", base64: btoa("red") }]
+          : [],
+      })),
+    );
+    // A devcorner from before their images reads them in such a post alone.
+    for (const post of typed) {
+      expect(post).not.toHaveProperty("begin");
+      expect(post).not.toHaveProperty("end");
+    }
+    // What the turn did not take begins the next.
+    await promptRow($, "too late");
+    await $.turn.start({ text: "too late", turnId: "t2" });
+    await flush(clock);
+    expect(saidIn(seen, "t2")).toEqual(["began too late"]);
+    // An opening tells them all as their person's.
+    seen.chatAnswers.push(OPENED);
+    await $.command.run({ command: "dc", args: "chat new" } as never);
+    expect(seen.chats.at(-1)!.history).toEqual([
+      ...["work", ...said.slice(0, 4)].map((text) => ({
+        from: "person",
+        text,
+      })),
+      { from: "window", text: "Step two." },
+      { from: "person", text: "too late" },
+    ]);
+  });
+
+  test("words typed into turns whose beginning is heard late follow the beginning of the turn that took them", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push("held");
+    const ended = $.turn.complete(done("t1"));
+    // A command's turn adds no row that says its text.
+    for (const turnId of ["t2", "/review"]) {
+      if (turnId === "t2") await promptRow($, turnId);
+      await stream($, { turnId });
+      await typing($, `into ${turnId}`, turnId);
+      await handedOver($, `into ${turnId}`, `r-${turnId}`);
+      await stream($, { turnId });
+    }
+    await flush(clock);
+    seen.heldChats.shift()!({ status: 200, body: { ok: true } });
+    await ended;
+    for (const turnId of ["t2", "/review"]) {
+      await $.turn.start({ text: turnId, turnId });
+      await $.turn.complete(done(turnId));
+    }
+    await flush(clock);
+    for (const turnId of ["t2", "/review"])
+      expect(saidIn(seen, turnId)).toEqual([
+        `began ${turnId}`,
+        `typed into ${turnId}`,
+      ]);
+  });
+
   test("a prompt submit heard for the page's words hands them to no turn but their own", async ($, on) => {
     const { clock, seen } = await mirrored($, on);
     const docs = { key: "w1", text: "and the docs" };
@@ -13872,6 +14002,55 @@ describe("a window chat's mirror", () => {
     expect(filled).toEqual([["one more thing", "append"]]);
     expect(seen.aborted).toEqual([]);
     expect(leftSaid(seen)).toEqual([]);
+  });
+
+  test("words a turn took as its chat moved are put back, those devcorner never took and those handed over since", async ($, on) => {
+    ending(on);
+    const { filled, submit, row, answered } = sending($, on);
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await answered("t1");
+    await flush(clock);
+    for (const text of ["one", "two"]) await submit(text, "t1");
+    await row("delivery", "one");
+    seen.chatAnswers.push(STOPPED_CHAT);
+    await answered("t1");
+    await flush(clock);
+    await row("delivery", "two");
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await clock.advance(1_000);
+    await flush(clock);
+    expect(filled).toEqual([["one\ntwo", "append"]]);
+  });
+
+  test("a move puts back what a turn heard late began with and took, and nothing of a turn that ended", async ($, on) => {
+    ending(on);
+    const { filled, submit, row, answered } = sending($, on);
+    const { clock, seen } = await mirrored($, on);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await answered("t1");
+    await submit("read before", "t1");
+    await row("delivery", "read before");
+    seen.chatAnswer = { status: 503, body: {} };
+    await answered("t1");
+    seen.chatAnswers.push("held");
+    const ended = $.turn.complete(done("t1"));
+    await flush(clock);
+    await submit("next");
+    await row("prompt", "next");
+    await answered("t2");
+    await submit("and this", "t2");
+    await row("delivery", "and this");
+    seen.heldChats.shift()!({ status: 503, body: {} });
+    await ended;
+    seen.chatAnswer = STOPPED_CHAT;
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    await $.turn.start({ text: "next", turnId: "t2" });
+    await $.turn.complete({ ...done("t2"), isAborted: true });
+    await clock.advance(1_000);
+    await flush(clock);
+    expect(filled).toEqual([["next\nand this", "append"]]);
   });
 
   test("a turn of several messages whose beginning is refused since the chat moved puts back each", async ($, on) => {

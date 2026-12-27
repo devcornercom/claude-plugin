@@ -2,6 +2,13 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.127.0 — 2026-12-27
+
+- A window chat's page shows the messages you type that Claude takes into the reply it is giving, as when you write while it runs a tool. They were answered and shown nowhere. Each shows once, in order, above that reply, with the images you pasted.
+- If the chat moves during that reply, before devcorner has the message, it is back at this session's prompt.
+- An image pasted with a message that waited more than five minutes is kept. It was left out.
+- With an older devcorner the page shows the words without their images.
+
 ## 0.126.0 — 2026-12-27
 
 - A window chat's page shows every message you typed while Claude was answering, each once, in order and with its own images, with the reply after them. It showed only the last of those Claude Code takes together.

@@ -11,6 +11,7 @@ import type {
 } from "claude-code";
 
 import type {
+  JoinedRow,
   Leaving,
   Owed,
   PromptGroup,
@@ -7530,6 +7531,11 @@ interface OpeningPrompt {
  * step says so in a row of its own (`promptsCut`), and what follows is the
  * next turn's. A group leaves with the one turn it is of (`promptsBegin`).
  *
+ * What its person typed while a turn ran, and Claude Code handed that turn
+ * after a step's results, is tied to it here too, in its group's `joined`
+ * (`promptsJoin`): the turn is the one that made the last step. It stays
+ * there until the turn's beginning was told (`promptsJoined`).
+ *
  * Kept in `$.state` too (`keepPrompts`): the beginnings held back as a reload
  * comes are heard by the next copy, which saw none of their rows.
  */
@@ -7537,9 +7543,16 @@ let prompts: PromptGroup[] = [];
 /** The one read of the groups the copy before this one kept, which every hook that reads or changes them waits for, so that each does in the order the events came. */
 let promptsTaken: Promise<void> | null = null;
 
+const promptsCopy = (groups: readonly PromptGroup[]): PromptGroup[] =>
+  groups.map((group) => ({
+    ...group,
+    rows: [...group.rows],
+    ...(group.joined && { joined: [...group.joined] }),
+  }));
+
 async function takePrompts($: Engine): Promise<void> {
   prompts = await read($, promptsKept)
-    .then((kept) => kept.map((group) => ({ ...group, rows: [...group.rows] })))
+    .then(promptsCopy)
     .catch((error: unknown) => {
       $.ui.log(
         `devcorner could not read the prompts whose turn is still to begin: ${errorText(error)}`,
@@ -7550,14 +7563,49 @@ async function takePrompts($: Engine): Promise<void> {
 }
 
 async function keepPrompts($: Engine): Promise<void> {
-  await update($, promptsKept, () =>
-    prompts.map((group) => ({ ...group, rows: [...group.rows] })),
-  ).catch((error: unknown) =>
-    $.ui.log(
-      `devcorner could not keep the prompts whose turn is still to begin: ${errorText(error)}`,
-      { to: "debug" },
-    ),
+  await update($, promptsKept, () => promptsCopy(prompts)).catch(
+    (error: unknown) =>
+      $.ui.log(
+        `devcorner could not keep the prompts whose turn is still to begin: ${errorText(error)}`,
+        { to: "debug" },
+      ),
   );
+}
+
+/** The prompt `text` as the row just added says it. */
+function promptRow(
+  text: string,
+  origin: unknown,
+  isMeta: true | undefined,
+  content: readonly { type: string }[],
+): PromptRow {
+  const last = submitted.at(-1);
+  return {
+    text,
+    origin: origin as PromptRow["origin"],
+    command: null,
+    meta: isMeta === true,
+    attached: content.some((block) => block.type !== "text"),
+    images: [],
+    after: last?.at ?? 0,
+    // Sent with no turn under way, it was taken back before its row came.
+    back: last?.text === text && last.back === true,
+  };
+}
+
+/**
+ * What was sent here that Claude Code hands the running turn as `row`, which
+ * holds it on lines of its own amid Claude Code's words: the longest of what
+ * waits there (`sentHere`) or was submitted lately. Null for what was not
+ * submitted as a prompt.
+ */
+async function wordsHanded($: Engine, row: string): Promise<string | null> {
+  const lines = `\n${row}\n`;
+  let words: string | null = null;
+  for (const { text } of [...(await read($, sentHere)), ...submitted])
+    if (text.length > (words?.length ?? 0) && lines.includes(`\n${text}\n`))
+      words = text;
+  return words;
 }
 
 /** The group rows are still added to: its turn has made no step and was not stopped. */
@@ -7574,8 +7622,12 @@ async function promptsRow($: Engine, row: PromptRow): Promise<void> {
   void keepPrompts($);
 }
 
+/** The main loop's turn that made the last step; null before this copy saw one. */
+let stepped: string | null = null;
+
 /** The main loop's turn `turnId` made a step: the rows before it are its own. */
 async function promptsStep($: Engine, turnId: string): Promise<void> {
+  stepped = turnId;
   await (promptsTaken ??= takePrompts($));
   const group = gathering();
   if (group === undefined) return;
@@ -7592,6 +7644,29 @@ async function promptsCut($: Engine): Promise<void> {
   void keepPrompts($);
 }
 
+/** Typed words joined the turn that runs (`JoinedRow`). */
+async function promptsJoin($: Engine, row: JoinedRow): Promise<void> {
+  await (promptsTaken ??= takePrompts($));
+  // A copy a reload loaded since that turn's last step knows it by its start.
+  const turnId = stepped ?? (await read($, turn).catch(() => null));
+  if (turnId === null) return;
+  const group = prompts.find((one) => one.turn === turnId);
+  if (group === undefined)
+    prompts.push({ turn: turnId, cut: false, rows: [], joined: [row] });
+  else (group.joined ??= []).push(row);
+  void keepPrompts($);
+}
+
+/** What joined the turn `turnId`, whose beginning was told, since it was last asked. */
+async function promptsJoined($: Engine, turnId: string): Promise<JoinedRow[]> {
+  await (promptsTaken ??= takePrompts($));
+  const group = prompts.find((one) => one.turn === turnId);
+  if (group === undefined) return [];
+  prompts = prompts.filter((one) => one !== group);
+  void keepPrompts($);
+  return group.joined ?? [];
+}
+
 /** The rows of the turn `turnId`, which begins with `text`; no other turn has them any more. One that made no step yet is known by that text. */
 async function promptsBegin(
   $: Engine,
@@ -7605,17 +7680,45 @@ async function promptsBegin(
       (one) => one.turn === null && one.rows.some((row) => row.text === text),
     );
   if (group === undefined) return [];
-  prompts = prompts.filter((one) => one !== group);
+  const { rows } = group;
+  // What joined it already follows its beginning.
+  if (group.joined === undefined)
+    prompts = prompts.filter((one) => one !== group);
+  else group.rows = [];
   void keepPrompts($);
-  return group.rows;
+  return rows;
 }
 
-/** The turn `turnId` ended, and has begun before: rows it was still to have are no message it began with. */
-async function promptsEnd($: Engine, turnId: string): Promise<void> {
-  await (promptsTaken ??= takePrompts($));
-  if (!prompts.some((group) => group.turn === turnId)) return;
-  prompts = prompts.filter((group) => group.turn !== turnId);
-  void keepPrompts($);
+/** Words typed in the window that joined its turn, as that turn's post carries them (`MirrorPayload.typed`): under their row's id, which a post sent again names again, with the images pasted with them. */
+interface TypedWords {
+  key: string;
+  text: string;
+  images: WindowImage[];
+}
+
+/**
+ * Tells what its person typed into the turn `turnId` since it was last asked
+ * (`promptsJoined`): this window's conversation, and its window chat `m`,
+ * null for none, each message in a post of its own that carries what the turn
+ * said before it, so the page draws it where it joined. Never waits for a
+ * post: a turn's step goes on meanwhile.
+ */
+async function tellTyped(
+  $: Engine,
+  turnId: string,
+  m: Mirror | null,
+): Promise<void> {
+  const rows = await promptsJoined($, turnId);
+  if (rows.length === 0) return;
+  const seen = seenOf(
+    rows.map((row) => ({ text: row.text, row })),
+    await $.clock.now(),
+  );
+  const typed = rows.map(({ key, text }, at): TypedWords => {
+    keepExchange(exchanges, "person", text);
+    return { key, text, images: seen[at]?.images ?? [] };
+  });
+  if (m !== null) void mirrorPost($, { of: m, typed }).catch(() => undefined);
 }
 
 /** How the row Claude Code adds as its person or a plugin stops a turn begins. */
@@ -7697,8 +7800,10 @@ export function seenFor(
   now: number,
   row: PromptRow | null = null,
 ): PromptSeen | null {
-  for (let at = kept.length - 1; at >= 0; at--)
-    if (now - kept[at]!.at > SEEN_MS) kept.splice(at, 1);
+  // A prompt known by its row may have waited behind a turn for longer.
+  if (row === null)
+    for (let at = kept.length - 1; at >= 0; at--)
+      if (now - kept[at]!.at > SEEN_MS) kept.splice(at, 1);
   const at = kept.findLastIndex(
     (one) =>
       one.text === text &&
@@ -8265,6 +8370,8 @@ interface MirrorPayload {
   parts: MirrorPart[];
   /** The keys of the page's words joined to the turn since the post before (`Mirror.join`); empty for none. */
   join: string[];
+  /** Words typed in the window that joined the turn after all this post carries (`tellTyped`): one message a post, which begins and ends no turn, as a devcorner from before their images reads them. Absent for none. */
+  typed?: TypedWords;
   /** How long the window held each of the page's messages its beginning took or it joined (`heldFor`), by key; empty for none. */
   held: Record<string, number>;
   /**
@@ -8316,11 +8423,12 @@ interface MirrorFailure {
   said: string;
 }
 
-/** Whether a post carries what devcorner must take: a beginning, parts or an end. A look or a beat carries none, and a failed one is not kept; a look is asked again by itself, bounded (`mirrorPost`). */
+/** Whether a post carries what devcorner must take: a beginning, parts, words that joined or an end. A look or a beat carries none, and a failed one is not kept; a look is asked again by itself, bounded (`mirrorPost`). */
 const carries = (payload: MirrorPayload) =>
   payload.begin !== null ||
   payload.parts.length > 0 ||
   payload.join.length > 0 ||
+  payload.typed !== undefined ||
   payload.end !== null;
 
 /**
@@ -8336,8 +8444,10 @@ const carries = (payload: MirrorPayload) =>
  * and goes before anything after it, with the next post that has something
  * new or at its retry (`retry`): so a turn's posts reach devcorner in their
  * order, each once by its number. With `whole`, it sends that post, a turn
- * begun and ended in one (`commandTurn`), in the same order. With `of`, it is
- * a post of that mirror's, which the window may have left (`leftOwing`).
+ * begun and ended in one (`commandTurn`), in the same order. With `typed`,
+ * it sends words that joined the turn, after all it gathered before them. With
+ * `of`, it is a post of that mirror's, which the window may have left
+ * (`leftOwing`).
  */
 async function mirrorPost(
   $: Engine,
@@ -8353,6 +8463,7 @@ async function mirrorPost(
     /** The model's own reply in that end, where its text holds more (a failure's line). */
     reply?: string;
     whole?: MirrorPayload;
+    typed?: readonly TypedWords[];
     retry?: boolean;
     /** A look only to say the hold (`tellHolds`): none goes once a post before it said it. */
     holds?: boolean;
@@ -8406,6 +8517,12 @@ async function mirrorPost(
     const payload = build();
     ending.push(payload);
     if (payload.end !== null || payload.turn === null) break;
+  }
+  // So are words that joined the turn: what it says from here comes after.
+  for (const typed of what.typed ?? []) {
+    while (m.begin !== null || m.parts.length > MIRROR_POST_PARTS)
+      ending.push(build());
+    ending.push({ ...build(), typed });
   }
   m.unsent.push(...ending);
   // Kept before devcorner has it: a switch or a reload may come next.
@@ -8648,6 +8765,7 @@ async function postMirror(
     kind === "look" ||
     payload.begin !== null ||
     payload.end !== null ||
+    payload.typed !== undefined ||
     payload.join.length > 0;
   const held = await tokenOf($).catch(() => null);
   if (!held) {
@@ -8679,7 +8797,11 @@ async function postMirror(
     const res = await postEvent(
       $,
       held.token,
-      chatPartsEvent(payload, holds, m.generation, { ...says, ...traced }),
+      chatPartsEvent(payload, holds, m.generation, {
+        ...says,
+        ...traced,
+        ...(payload.typed && { typed: payload.typed }),
+      }),
       m.conversation,
     );
     if (res.status !== 200)
@@ -9327,6 +9449,15 @@ function stopForMove(
     under !== null && mirror?.taken !== under && turnSent?.turn === under
       ? turnSent.sent
       : [];
+  // Nor is what was typed into it that devcorner never took.
+  const typed = [
+    ...(mirror?.unsent ?? []).flatMap(({ of, typed: one }) =>
+      one === undefined || of !== under ? [] : [sentAs(one.text, one.images)],
+    ),
+    ...(prompts.find((one) => one.turn === under)?.joined ?? []).map((row) =>
+      sentAs(row.text),
+    ),
+  ];
   // A chat this window no longer mirrors is not rejoined after a restart.
   void nameChat($, mirror?.conversation, null);
   // A session left open still begins the turn of the page's words that
@@ -9340,7 +9471,7 @@ function stopForMove(
         : `this chat moved to ${to}`,
     { thread: chat },
     true,
-    unsaid,
+    [...unsaid, ...typed],
   );
 }
 
@@ -9548,6 +9679,14 @@ interface Sent {
   attached: boolean;
 }
 
+/** Words typed into a turn that ran, with whether an image or a file came with them: `images`, or as they were submitted. */
+const sentAs = (text: string, images: readonly WindowImage[] = []): Sent => ({
+  text,
+  attached:
+    images.length > 0 ||
+    submitted.some((one) => one.text === text && one.attached),
+});
+
 /** What the person typed for a prompt, a slash command by its line; null for one they did not type here. */
 function typedAs(seen: PromptSaid | null): Sent | null {
   if (seen?.origin?.kind !== "composer" || seen.meta) return null;
@@ -9580,13 +9719,20 @@ async function sentBegins($: Engine, sent: Sent): Promise<boolean> {
   return true;
 }
 
+/** Keeps what was typed into the turn `turnId`, which is taken back, after what it began with. */
+async function joinedBack($: Engine, turnId: string): Promise<void> {
+  for (const { text } of await promptsJoined($, turnId))
+    await tookSent($, sentAs(text), true);
+}
+
 /**
- * Whether the turn that begins with `opening` is taken back: every one that
- * begins while this session is left. Its words are kept as they were sent
- * (`sentBegins`), but for those sent before the move was heard.
+ * Whether the turn `turnId`, which begins with `opening`, is taken back: every
+ * one that begins while this session is left. Its words are kept as they were
+ * sent (`sentBegins`), but for those sent before the move was heard.
  */
 async function turnTaken(
   $: Engine,
+  turnId: string,
   opening: readonly OpeningPrompt[],
 ): Promise<boolean> {
   await (leavingTaken ??= takeLeaving($));
@@ -9600,6 +9746,7 @@ async function turnTaken(
     if (sent !== null && !one?.back && !opening[at]!.row?.back)
       await tookSent($, sent, true);
   }
+  await joinedBack($, turnId);
   return true;
 }
 
@@ -16731,19 +16878,7 @@ export const register: Register = (on) => {
       const { content, isMeta } = e.message;
       // The prompt is the row's first text: what a hook adds to it follows.
       const said = content.find((block) => block.type === "text");
-      const text = String(said?.text ?? "");
-      const last = submitted.at(-1);
-      row = {
-        text,
-        origin: e.origin as PromptRow["origin"],
-        command: null,
-        meta: isMeta === true,
-        attached: content.some((block) => block.type !== "text"),
-        images: [],
-        after: last?.at ?? 0,
-        // Sent with no turn under way, it was taken back before its row came.
-        back: last?.text === text && last.back === true,
-      };
+      row = promptRow(String(said?.text ?? ""), e.origin, isMeta, content);
       await promptsRow($, row);
     }
     if (e.agentId === undefined && (await read($, sentHere)).length > 0) {
@@ -16760,6 +16895,32 @@ export const register: Register = (on) => {
           void keepPrompts($);
         }
       }
+    }
+    return next(e);
+  });
+
+  // What Claude Code hands the turn that runs of what waits in its queue,
+  // after a step's results. A slash command and a shell line it never does.
+  // The queue's row of it as it was sent may come once the next step began.
+  on("session.append", { door: "delivery" }, async ($, e, next) => {
+    const { content, isMeta } = e.message;
+    const text =
+      e.agentId === undefined
+        ? await wordsHanded($, String(content[0]?.text ?? ""))
+        : null;
+    if (text !== null) {
+      const row = {
+        ...promptRow(text, e.origin, isMeta, content),
+        key: e.uuid,
+      };
+      // Only the person's own words, never a task's notice, a schedule's
+      // prompt or another session's message, nor a plugin's, which speaks for
+      // no person into a turn that runs; and none where the session is left,
+      // which puts them back at the prompt.
+      const theirs =
+        e.origin.kind !== "plugin" && turnWords(text, row).from === "window";
+      if (theirs && !(await sentBegins($, sentAs(text))))
+        await promptsJoin($, row);
     }
     return next(e);
   });
@@ -17077,7 +17238,7 @@ export const register: Register = (on) => {
     const opening = openingOf(await promptsBegin($, e.turnId, e.text), e.text);
     await (owedTaken ??= takeOwed($));
     const ours = pagePrompt(opening) === -1 ? null : typedFromPage;
-    if (await turnTaken($, opening)) unasked = e.turnId;
+    if (await turnTaken($, e.turnId, opening)) unasked = e.turnId;
     if (ours === null) place(false);
     const of = stay;
     try {
@@ -17193,6 +17354,7 @@ export const register: Register = (on) => {
     if (sent.length > 0 && mirror === null && leaving?.taking === true) {
       unasked = e.turnId;
       for (const one of sent) await tookSent($, one, true);
+      await joinedBack($, e.turnId);
       return next(e);
     }
     // Who started it, for devcorner's count of a chain of wakes (dc-t312):
@@ -17232,6 +17394,8 @@ export const register: Register = (on) => {
       mirrorBeat($);
     }
     if (page !== null) void keepOwed($);
+    // What joined it before its beginning was heard follows that.
+    await tellTyped($, e.turnId, mirror?.turn === e.turnId ? mirror : null);
     return next(e);
   });
 
@@ -17276,7 +17440,11 @@ export const register: Register = (on) => {
       endAgentCalls();
     }
     const going = mirrored();
-    if (going !== null) nextPart($, going);
+    if (going !== null) {
+      nextPart($, going);
+      // What joined after the last step's results comes before this one's words.
+      await tellTyped($, e.turnId, going);
+    }
     // The page's words this request carries, which its answer shows read, and
     // the model the window is set to as it goes: any joined, and any picked,
     // while it is answered belong to the next one.
@@ -17354,7 +17522,6 @@ export const register: Register = (on) => {
       void refresh($);
       return next(e);
     }
-    await promptsEnd($, e.turnId);
     stopFresh();
     // A subagent call still listed by its own id never came back (the turn
     // was stopped): it runs no more.
@@ -17366,6 +17533,8 @@ export const register: Register = (on) => {
     const m =
       mirror?.turn === e.turnId ? mirror : await mirrorOfTurn($, e.turnId);
     if (m !== null) endingTurn = e.turnId;
+    // What no step told: it was stopped first, or its window has no chat.
+    await tellTyped($, e.turnId, m);
     try {
       await update($, turn, () => null);
     } catch {
