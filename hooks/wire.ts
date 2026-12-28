@@ -37,6 +37,17 @@ export function markerFile(id: string, env: StateEnv): string | undefined {
   return base ? `${base}/waiting/${id}.waiting` : undefined;
 }
 
+/**
+ * Where the module says, before each prompt's hooks run, that it runs in
+ * conversation `id`: beside the marker, for the hook script to take (`.here` in
+ * hooks/devcorner.sh). Claude Code unloads a plugin's module for the rest of
+ * a session when it holds the module at fault, its command hooks running on,
+ * so they alone can tell the person.
+ */
+export function hereFile(id: string, env: StateEnv): string | undefined {
+  return markerFile(id, env)?.replace(/waiting$/, "here");
+}
+
 /** How long past its end an ask with no answer is told devcorner again: it may hand over on it still, once it gets to a call the machine gave up (`LOST_TOLD` in hooks/devcorner.sh). */
 const LOST_TOLD_MS = 120_000;
 

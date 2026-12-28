@@ -16,6 +16,8 @@ import {
   sentBefore,
   PASTE_USAGE,
   PASTER,
+  HOOK_WAIT_MS,
+  register,
   RECALL_AFTER_MS,
   RECALL_BACKOFF_MS,
   RECALL_FIELD_MAX,
@@ -935,7 +937,8 @@ function world(
     chatAnswers: [] as ({ status: number; body: unknown } | "down" | "held")[],
     chatAnswer: { status: 200, body: { ok: true } as unknown } as
       | { status: number; body: unknown }
-      | "down",
+      | "down"
+      | ((sent: Record<string, unknown>) => { status: number; body: unknown }),
     /** The window chat events held open, answered by the test. */
     heldChats: [] as ((answer: { status: number; body: unknown }) => void)[],
     /** The chunks the model's response streams at each turn.step. */
@@ -944,6 +947,9 @@ function world(
     answers: null as Promise<void> | null,
     /** Awaited after the step's first chunk, so a test can read what was posted before the rest comes. */
     afterFirst: null as Promise<void> | null,
+    /** While true, no request is answered: each waits until the test lets it go (`unanswered`), its answer lost, or come late. */
+    silent: false,
+    unanswered: [] as ((how: "lost" | "late") => void)[],
     /** Whether a turn was aborted and is not over yet. */
     cutOff: false,
     /** The turns `$.turn.abort` was asked to stop. */
@@ -1017,6 +1023,12 @@ function world(
         text: JSON.stringify(body),
       },
     });
+    if (seen.silent) {
+      const how = await new Promise<"lost" | "late">((resolve) =>
+        seen.unanswered.push(resolve),
+      );
+      if (how === "lost") return { deny: "no complete answer" };
+    }
     if (e.url.endsWith("/auth/device")) {
       seen.deviceAsks.push(sent);
       if (seen.deviceAnswer === "down") return { deny: "unreachable" };
@@ -1175,7 +1187,9 @@ function world(
           ? await new Promise<{ status: number; body: unknown }>((resolve) =>
               seen.heldChats.push(resolve),
             )
-          : next;
+          : typeof next === "function"
+            ? next(sent)
+            : next;
       if (answer === "down") return { deny: "unreachable" };
       return reply(answer.status, answer.body);
     }
@@ -1402,7 +1416,9 @@ function world(
           ? await new Promise<{ status: number; body: unknown }>((resolve) =>
               seen.heldChats.push(resolve),
             )
-          : next;
+          : typeof next === "function"
+            ? next(JSON.parse(e.argv[6]!) as Record<string, unknown>)
+            : next;
       const ran = (exitCode: number, stdout: string, stderr: string) => ({
         value: {
           exitCode,
@@ -6664,6 +6680,17 @@ describe("the window states the session it runs as (dc-t588)", () => {
       harness: "me-h9",
     });
     expect(seen.toolCalls.at(-1)).toMatchObject({ harness: "me-h1" });
+    // With no answer in time, by what devcorner last said of it.
+    seen.silent = true;
+    const slow = $.tool.call({ tool: "mcp__Devcorner__start", goal: "Slow" });
+    await flush(clock);
+    await clock.advance(HOOK_WAIT_MS);
+    await slow;
+    expect(seen.toolCalls.at(-1)).toMatchObject({
+      goal: "Slow",
+      harness: "me-h1",
+    });
+    seen.silent = false;
     // A child's start and a subagent's are sent as they are.
     await $.tool.call({
       tool: "mcp__Devcorner__start",
@@ -16679,15 +16706,877 @@ describe("a window chat's mirror", () => {
     seen.chatAnswer = "down";
     await clear($, "conversation-3");
     await flush(clock);
-    // One typed meanwhile is the window's alone.
+    // One typed meanwhile is the chat's too, and waits for it.
     await $.turn.start({ text: "anyone there", turnId: "t1" });
     await $.turn.complete({ ...done("t1"), answer: "Yes." });
     await flush(clock);
-    seen.chats.length = 0;
+    expect(parts(seen)).toEqual([]);
     seen.chatAnswer = OPENED;
     await $.turn.start({ text: "go on", turnId: "t2" });
     await flush(clock);
-    expect(parts(seen).map((c) => c.turn)).toEqual(["t2"]);
+    expect(ends(seen).map((c) => [c.turn, c.end])).toEqual([
+      ["t1", { text: "Yes.", tools: [], steps: [], outcome: "done" }],
+    ]);
+    expect(begun(seen)).toEqual([
+      ["t1", ["anyone there"]],
+      ["t2", ["go on"]],
+    ]);
+  });
+
+  /** Moves the clock until what was raised has ended: after how long (ms), or null when it has not by `most`. */
+  const endedAfter = async (
+    clock: ReturnType<typeof world>["clock"],
+    raised: Promise<unknown>,
+    most: number,
+  ): Promise<number | null> => {
+    let over = false;
+    const ends = () => void (over = true);
+    raised.then(ends, ends);
+    for (let past = 0; ; past += 500) {
+      await flush(clock);
+      if (over) {
+        await raised;
+        return past;
+      }
+      if (past >= most) return null;
+      await clock.advance(500);
+    }
+  };
+  /** The connection is good again: what was asked on it is lost, and the next is answered. */
+  const answersAgain = async (
+    clock: ReturnType<typeof world>["clock"],
+    seen: ReturnType<typeof world>["seen"],
+  ) => {
+    seen.silent = false;
+    for (const go of seen.unanswered.splice(0)) go("lost");
+    await flush(clock);
+    await clock.advance(8 * MIRROR_RETRY_MS);
+    await flush(clock);
+  };
+
+  /** Each event the module hooks, raised as Claude Code raises it in a turn of a window with a chat; a tool's call once for each tool a hook of its own takes. */
+  type Raised = ($: Parameters<TestBody>[0]) => Promise<unknown>;
+  const call =
+    (tool: string, args: Record<string, unknown> = {}): Raised =>
+    ($) =>
+      $.tool.call({ tool, tool_use_id: `toolu_${tool}`, ...args } as never);
+  const appended =
+    (door: string, kind: string): Raised =>
+    ($) =>
+      promptRow($, "words", { kind }, { door });
+  const RAISED: [event: string, raise: Raised, matched?: string][] = [
+    [
+      "classic.PostToolUse",
+      ($) =>
+        $.classic.PostToolUse({
+          tool_name: "Bash",
+          tool_use_id: "b1",
+          tool_input: {},
+          tool_response: {},
+        } as never),
+    ],
+    [
+      "classic.PostToolUseFailure",
+      ($) =>
+        $.classic.PostToolUseFailure({
+          tool_name: "Bash",
+          tool_use_id: "b1",
+          tool_input: {},
+          error: "no",
+        } as never),
+    ],
+    [
+      "classic.PostToolBatch",
+      ($) => $.classic.PostToolBatch({ tool_calls: [] } as never),
+    ],
+    [
+      "classic.PermissionRequest",
+      ($) =>
+        $.classic.PermissionRequest({
+          tool_name: "Bash",
+          tool_input: { command: "ls" },
+          agent_id: "a1",
+        } as never),
+    ],
+    [
+      "classic.PreModelSwitch",
+      ($) => $.classic.PreModelSwitch({ to_model: "claude-opus-5-5" } as never),
+    ],
+    [
+      "classic.FileChanged",
+      ($) => $.classic.FileChanged({ file_path: "/w/.envrc" } as never),
+    ],
+    [
+      "classic.UserPromptSubmit",
+      ($) => $.classic.UserPromptSubmit({ prompt: WAKE() }),
+    ],
+    ["classic.Stop", ($) => $.classic.Stop({ stop_hook_active: false })],
+    [
+      "classic.SubagentStop",
+      ($) => $.classic.SubagentStop({ agent_id: "a1" } as never),
+    ],
+    [
+      "classic.StopFailure",
+      ($) => $.classic.StopFailure({ error: "overloaded" } as never),
+    ],
+    [
+      "tool.check",
+      ($) =>
+        $.tool.check({ tool: "Bash", input: {}, tool_use_id: "b1" } as never),
+    ],
+    ["tool.call", call("Bash", { command: "ls" }), "Bash"],
+    ["tool.call", call("Agent", { prompt: "look at the cart" }), "Agent"],
+    ["tool.call", call("WebSearch", { query: "cart tax rules" }), "WebSearch"],
+    [
+      "tool.call",
+      call("Read", { file_path: "/Users/ann/.claude/projects/x/memory/a.md" }),
+      "Read",
+    ],
+    ["tool.call", call("TaskCreate", { subject: "one" }), "TaskCreate"],
+    ["tool.call", call("TaskUpdate", { taskId: "1" }), "TaskUpdate"],
+    ["tool.call", call("TodoWrite", { todos: [] }), "TodoWrite"],
+    ...["start", "finish", "paste", "note"].map(
+      (name): [string, Raised, string] => [
+        "tool.call",
+        call(`mcp__devcorner__${name}`),
+        `mcp__devcorner__${name}`,
+      ],
+    ),
+    [
+      "tool.call",
+      call("mcp__devcorner__run", { action: "title", title: "Cart" }),
+      "mcp__devcorner__run",
+    ],
+    ["session.append", appended("prompt", "composer"), "prompt"],
+    ["session.append", appended("queue", "composer"), "queue"],
+    ["session.append", appended("command", "composer"), "command"],
+    ["session.append", appended("notice", "engine"), "notice"],
+    ["session.append", appended("delivery", "composer"), "delivery"],
+    ["session.append", appended("note", "engine"), "note"],
+    [
+      "session.measure",
+      ($) =>
+        $.session.measure({ changed: ["rateLimits"], rateLimits: [] } as never),
+    ],
+    ["session.state", ($) => $.session.state({ status: "busy" })],
+    [
+      "prompt.change",
+      ($) => $.prompt.change({ text: "", origin: { kind: "clear" } } as never),
+      "clear",
+    ],
+    [
+      "prompt.submit",
+      ($) =>
+        $.prompt.submit({
+          text: "more",
+          origin: COMPOSER,
+          wait: false,
+        } as never),
+    ],
+    [
+      "prompt.attachment",
+      ($) => $.prompt.attachment({ text: "more" } as never),
+    ],
+    [
+      "command.run",
+      ($) =>
+        $.command.run({
+          command: "clear",
+          args: "",
+          origin: COMPOSER,
+        } as never),
+      "clear",
+    ],
+    [
+      "command.run",
+      ($) =>
+        $.command.run({
+          command: "resume",
+          args: "",
+          origin: COMPOSER,
+        } as never),
+      "resume",
+    ],
+    [
+      "command.run",
+      ($) =>
+        $.command.run({
+          command: "branch",
+          args: "",
+          origin: COMPOSER,
+        } as never),
+      "branch",
+    ],
+    ["turn.step", ($) => stream($, { turnId: "t1" })],
+    [
+      "turn.complete",
+      ($) => $.turn.complete({ ...done("t1"), answer: "Done." }),
+    ],
+    ["turn.start", ($) => typedTurn($, { text: "go on", turnId: "t2" })],
+    [
+      "session.end",
+      ($) =>
+        $.session.end({
+          sessionId: "conversation-1",
+          reason: "clear",
+        } as never),
+    ],
+    [
+      "classic.SessionStart",
+      ($) =>
+        $.classic.SessionStart({
+          source: "clear",
+          session_id: "conversation-3",
+        } as never),
+    ],
+  ];
+  /** Those of them a test's world answers nothing to beneath the plugin. */
+  const BENEATH = [
+    "classic.PostToolUse",
+    "classic.PostToolUseFailure",
+    "classic.PermissionRequest",
+    "classic.PreModelSwitch",
+    "classic.FileChanged",
+    "classic.UserPromptSubmit",
+    "classic.Stop",
+    "classic.SubagentStop",
+    "classic.StopFailure",
+    "classic.SessionStart",
+  ];
+  /** The hooks no row raises, each with why its wait is no hook's own. */
+  const LEFT_OUT: Record<string, string> = {
+    "classic.PreToolUse": "raised by each tool's call",
+    "session.start": "raised as each world begins, below",
+    "ui.render": "draws what is kept and asks devcorner nothing",
+    "tool.run": "keeps which call runs and asks devcorner nothing",
+    "state.set":
+      "hears the engine's rules and focus, which only a rule kept or an ask held acts on, unawaited",
+    "command.run dc":
+      "its person waits for its answer, in the command's own calls, each ended with its fetch",
+    "tool.call AskUserQuestion":
+      "its dialog is open beneath it for as long as it waits",
+    "tool.call mcp__devcorner__workspace":
+      "its caller waits for the code, in the hook's own call, ended with its fetch",
+    "tool.call mcp__devcorner__subagent":
+      "is the tool itself: its own calls run for as long as the child does",
+    "tool.call mcp__devcorner__canvas":
+      "waits for this machine's browser with a call kept running (`coverWait`)",
+  };
+
+  test("on a connection that never answers every hook ends within its waits on devcorner, and a hook added later is one of these", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { tools: true }, () => {
+      for (const event of BENEATH) (on as Function)(event, async () => ({}));
+      on("tool.check", async () => ({ decision: "allow" }) as never);
+      on("command.run", async () => ({ text: "" }));
+      for (const event of [
+        "session.state",
+        "prompt.change",
+        "prompt.attachment",
+      ])
+        (on as Function)(event, async (_$: unknown, e: unknown) => e);
+    });
+    seen.chatAnswers.push(WORDS);
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.silent = true;
+    const late: string[] = [];
+    // Two waits in a row at most, as a turn that waits for its conversation's
+    // start and then for its chat.
+    for (const [event, raise, matched = ""] of RAISED)
+      if ((await endedAfter(clock, raise($), 2 * HOOK_WAIT_MS)) === null)
+        late.push(`${event} ${matched}`.trim());
+    expect(late).toEqual([]);
+
+    const raised = (event: string, matcher: Record<string, unknown> | null) => {
+      const named = (one: unknown, name: string) =>
+        [one]
+          .flat()
+          .some((m) => (m instanceof RegExp ? m.test(name) : m === name));
+      const by =
+        matcher?.tool ??
+        matcher?.door ??
+        matcher?.command ??
+        (matcher?.origin as { kind?: string } | undefined)?.kind;
+      return (
+        event in LEFT_OUT ||
+        RAISED.some(
+          ([one, , name]) =>
+            one === event &&
+            (by === undefined || (name !== undefined && named(by, name))),
+        ) ||
+        Object.keys(LEFT_OUT).some(
+          (one) =>
+            one.startsWith(`${event} `) &&
+            named(by, one.slice(event.length + 1)),
+        )
+      );
+    };
+    const missed: string[] = [];
+    register(
+      ((event: string, ...rest: unknown[]) => {
+        const matcher =
+          rest.length > 1 ? (rest[0] as Record<string, unknown>) : null;
+        if (!raised(event, matcher))
+          missed.push(`${event} ${JSON.stringify(matcher)}`);
+        return { catch: () => undefined };
+      }) as never,
+      {},
+    );
+    expect(missed).toEqual([]);
+  });
+
+  test("a turn's end nothing draws, as in a plain -p run, waits longer for its post, since the run ends with it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.surfaces = 0;
+    seen.silent = true;
+    const over = $.turn.complete({ ...done("t1"), answer: "Done." });
+    expect(await endedAfter(clock, over, 2 * HOOK_WAIT_MS)).toBeNull();
+    for (const go of seen.unanswered.splice(0)) go("late");
+    await over;
+    expect(ends(seen).map((c) => c.turn)).toEqual(["t1"]);
+  });
+
+  test("a window that opens on a connection that never answers begins within its waits", async ($, on) => {
+    const { clock, seen } = world(on, {
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.silent = true;
+    expect(
+      await endedAfter(clock, $.session.start(START), 2 * HOOK_WAIT_MS),
+    ).not.toBeNull();
+  });
+
+  test("what turns said while devcorner never answered reaches the page once each, in order, once it does, however long that took", async ($, on) => {
+    const { clock, seen, kept } = await chatting($, on);
+    seen.silent = true;
+    seen.chats.length = 0;
+    const turns = ["t1", "t2", "t3"];
+    for (const turnId of turns) {
+      await endedAfter(
+        clock,
+        typedTurn($, { text: `ask ${turnId}`, turnId }),
+        HOOK_WAIT_MS,
+      );
+      const over = $.turn.complete({
+        ...done(turnId),
+        answer: `Said ${turnId}.`,
+      });
+      expect(await endedAfter(clock, over, HOOK_WAIT_MS)).not.toBeNull();
+    }
+    // Each request ends with no answer, as Claude Code's fetch does after 30 s,
+    // more times than a post devcorner answers is tried.
+    for (let tries = 0; tries < 4 * MIRROR_END_TRIES; tries++) {
+      for (const go of seen.unanswered.splice(0)) go("lost");
+      await clock.advance(8 * MIRROR_RETRY_MS);
+      await flush(clock);
+    }
+    expect(seen.chats).toEqual([]);
+    // All that a reload would leave of it.
+    const { posts } = kept("owed") as {
+      posts: { unsent: { turn: string }[] }[];
+    };
+    expect([...new Set(posts[0]!.unsent.map((one) => one.turn))]).toEqual(
+      turns,
+    );
+    await answersAgain(clock, seen);
+    expect(
+      parts(seen).flatMap((c) => [
+        ...(c.begin ? [(c.begin as { text: string }).text] : []),
+        ...(c.end ? [(c.end as { text: string }).text] : []),
+      ]),
+    ).toEqual(turns.flatMap((turn) => [`ask ${turn}`, `Said ${turn}.`]));
+    expect(kept("owed")).toMatchObject({ posts: [] });
+  });
+
+  test("the turns of a /clear whose chat is slow to come back reach its page once it is back, the one under way with all it said", async ($, on) => {
+    const { clock, seen, clear } = await chatting($, on);
+    seen.silent = true;
+    await clear($, "conversation-3");
+    await flush(clock);
+    const said = (text: string) => [{ kind: "text" as const, index: 0, text }];
+    await endedAfter(
+      clock,
+      typedTurn($, { text: "one", turnId: "t1" }),
+      2 * HOOK_WAIT_MS,
+    );
+    seen.chunks = said("First.");
+    await stream($, { turnId: "t1" });
+    await $.turn.complete({ ...done("t1"), answer: "First." });
+    await endedAfter(
+      clock,
+      typedTurn($, { text: "two", turnId: "t2" }),
+      2 * HOOK_WAIT_MS,
+    );
+    seen.chunks = said("Second");
+    await stream($, { turnId: "t2" });
+    seen.chats.length = 0;
+    seen.chatAnswer = OPENED;
+    await answersAgain(clock, seen);
+    seen.chunks = said(", then more.");
+    await stream($, { turnId: "t2" });
+    await $.turn.complete({ ...done("t2"), answer: ", then more." });
+    await flush(clock);
+    const texts = (turn: string) =>
+      parts(seen)
+        .filter((c) => c.turn === turn)
+        .flatMap((c) => c.parts as { type: string; delta?: string }[])
+        .filter((one) => one.type === "text-delta")
+        .map((one) => one.delta);
+    expect(
+      parts(seen).flatMap((c) => [
+        ...(c.begin ? [[c.turn, (c.begin as { text: string }).text]] : []),
+        ...(c.end ? [[c.turn, "ends"]] : []),
+      ]),
+    ).toEqual([
+      ["t1", "one"],
+      ["t1", "ends"],
+      ["t2", "two"],
+      ["t2", "ends"],
+    ]);
+    expect(texts("t1")).toEqual(["First."]);
+    expect(texts("t2")).toEqual(["Second", ", then more."]);
+    expect(new Set(parts(seen).map((c) => c.session_id))).toEqual(
+      new Set(["conversation-3"]),
+    );
+  });
+
+  for (const [when, before] of [
+    ["with a reply before it still owed", true],
+    ["with nothing owed before it", false],
+  ] as const)
+    test(`a chat no answer came for through a long outage and a /clear, ${when}, is asked for soon after devcorner answers, and has each turn once, in order`, async ($, on) => {
+      on("classic.PostToolUse", async () => ({}));
+      const { clock, seen, clear } = await chatting($, on);
+      const lost = async (times: number) => {
+        for (let i = 0; i < times; i++) {
+          for (const go of seen.unanswered.splice(0)) go("lost");
+          await clock.advance(8 * MIRROR_RETRY_MS);
+          await flush(clock);
+        }
+      };
+      const says = async (turnId: string) => {
+        const wait = 2 * HOOK_WAIT_MS;
+        await endedAfter(clock, typedTurn($, { text: turnId, turnId }), wait);
+        const id = `toolu_${turnId}`;
+        seen.chunks = [
+          { kind: "text", index: 0, text: `Looking at ${turnId}.` },
+          { kind: "tool", index: 1, id, name: "Bash" },
+          { kind: "input", index: 1, json: '{"command":"pnpm test"}' },
+          { kind: "stop", stopReason: "tool_use", usage: null },
+        ];
+        await stream($, { turnId });
+        await $.classic.PostToolUse({
+          tool_name: "Bash",
+          tool_use_id: id,
+          tool_input: { command: "pnpm test" },
+          tool_response: { stdout: `ran ${turnId}`, stderr: "" },
+        } as never);
+        const over = $.turn.complete({ ...done(turnId), answer: "Said." });
+        await endedAfter(clock, over, wait);
+      };
+      seen.silent = true;
+      if (before) await says("t1");
+      await clear($, "conversation-3");
+      await says("t2");
+      await lost(4 * MIRROR_END_TRIES);
+      await says("t3");
+      await lost(4 * MIRROR_END_TRIES);
+      seen.chats.length = 0;
+      // The conversation before ended there, so its posts wait for the rejoin,
+      // whose first tries devcorner does not take.
+      let refused = 2 * MIRROR_END_TRIES;
+      let back = false;
+      seen.chatAnswer = (sent) => {
+        if (sent.rejoin === true && refused-- > 0)
+          return { status: 503, body: {} };
+        if (sent.rejoin === true) back = true;
+        if (back) return sent.rejoin === true ? OPENED : TOOK;
+        return refusal("laptop-detached");
+      };
+      seen.silent = false;
+      await lost(1);
+      expect(seen.chats.some((c) => c.rejoin === true)).toBe(true);
+      await lost(2 * MIRROR_END_TRIES);
+      const all = [...(before ? ["t1"] : []), "t2", "t3"];
+      const took = parts(seen).filter((c) => c.session_id === "conversation-3");
+      expect(took.flatMap((c) => (c.begin ? [c.turn] : []))).toEqual(all);
+      expect(took.flatMap((c) => (c.end ? [c.turn] : []))).toEqual(all);
+      // With what each said and ran on the way.
+      expect(
+        took
+          .flatMap((c) => c.parts as { type: string; [key: string]: unknown }[])
+          .flatMap((one) =>
+            one.type === "text-delta"
+              ? [one.delta]
+              : one.type === "tool-output-available"
+                ? [one.output]
+                : [],
+          ),
+      ).toEqual(all.flatMap((one) => [`Looking at ${one}.`, `ran ${one}`]));
+    });
+
+  test("a post that alone has no answer while devcorner answers others is given up after its retries, and what waits behind it goes", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { home: "/home/ann" });
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    // Its end has no answer, each time; the Status of the turn after it has.
+    seen.chatAnswer = (sent) => {
+      if (sent.turn === "t1" && sent.end !== undefined) throw new Error("lost");
+      return TOOK;
+    };
+    await $.turn.complete({ ...done("t1"), answer: "Too big." });
+    await typedTurn($, { text: "more", turnId: "t2" });
+    for (let i = 0; i < 2 * MIRROR_END_TRIES; i++) {
+      await clock.advance(8 * MIRROR_RETRY_MS);
+      await flush(clock);
+    }
+    expect(begun(seen)).toEqual([
+      ["t1", ["work"]],
+      ["t2", ["more"]],
+    ]);
+  });
+
+  test("while a chat is on its way back, an image pasted here is kept for it, and /dc chat off says it is not back yet", async ($, on) => {
+    const { clock, seen, clear } = await chatting($, on);
+    seen.silent = true;
+    await clear($, "conversation-3");
+    await flush(clock);
+    const text = "'/tmp/shot.png' look";
+    seen.files.set("/tmp/shot.png", "red");
+    await $.prompt.submit({ text, origin: COMPOSER, wait: false } as never);
+    await endedAfter(clock, typedTurn($, { text, turnId: "t1" }), HOOK_WAIT_MS);
+    const { text: said } = await $.command.run({
+      command: "dc",
+      args: "chat off",
+    } as never);
+    expect(said).toContain("me-k3 is still on its way back");
+    seen.chats.length = 0;
+    seen.chatAnswer = OPENED;
+    await answersAgain(clock, seen);
+    expect(
+      parts(seen).flatMap(
+        (c) =>
+          (c.begin as { images: { name: string }[] } | undefined)?.images ?? [],
+      ),
+    ).toMatchObject([{ name: "shot.png" }]);
+  });
+
+  test("a chat devcorner gives to another window takes nothing of the turns that waited for it", async ($, on) => {
+    const { clock, seen, clear, kept } = await chatting($, on);
+    seen.chatAnswer = "down";
+    seen.answer = "down";
+    await clear($, "conversation-3");
+    await flush(clock);
+    await typedTurn($, { text: "one", turnId: "t1" });
+    await $.turn.complete({ ...done("t1"), answer: "First." });
+    await flush(clock);
+    seen.chats.length = 0;
+    seen.chatAnswer = refusal("laptop-elsewhere");
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(seen.chats.filter((c) => c.rejoin === true)).toHaveLength(1);
+    expect(parts(seen)).toEqual([]);
+    expect(kept("owed")).toMatchObject({ posts: [] });
+  });
+
+  test("what a turn says while its beginning still waits for the chat of a /clear is on the page whole", async ($, on) => {
+    const { clock, seen, clear } = await chatting($, on);
+    seen.silent = true;
+    await clear($, "conversation-3");
+    await flush(clock);
+    const beginning = typedTurn($, { text: "one", turnId: "t1" });
+    await flush(clock);
+    // Claude Code asks the model once the beginning took it some 3 s.
+    seen.chunks = [
+      { kind: "text", index: 0, text: "Looking." },
+      { kind: "tool", index: 1, id: "toolu_1", name: "Bash" },
+      { kind: "input", index: 1, json: '{"command":"pnpm test"}' },
+      { kind: "stop", stopReason: "tool_use", usage: null },
+    ];
+    await stream($, { turnId: "t1" });
+    expect(
+      await endedAfter(clock, beginning, 2 * HOOK_WAIT_MS),
+    ).toBeGreaterThan(0);
+    seen.chunks = [{ kind: "text", index: 0, text: "All green." }];
+    await stream($, { turnId: "t1" });
+    await $.turn.complete({ ...done("t1"), answer: "All green." });
+    seen.chats.length = 0;
+    seen.chatAnswer = OPENED;
+    await answersAgain(clock, seen);
+    expect(begun(seen)).toEqual([["t1", ["one"]]]);
+    expect(
+      parts(seen)
+        .flatMap((c) => c.parts as { type: string; [key: string]: unknown }[])
+        .flatMap((one) =>
+          one.type === "text-delta"
+            ? [one.delta]
+            : one.type === "tool-input-available"
+              ? [one.input]
+              : [],
+        ),
+    ).toEqual(["Looking.", { label: "pnpm test" }, "All green."]);
+    expect(ends(seen).map((c) => c.turn)).toEqual(["t1"]);
+  });
+
+  test("a turn that begins as devcorner refuses its conversation's own chat is the turn of the one the window took along", async ($, on) => {
+    const { clock, seen, stored, clear } = await chatting($, on);
+    stored.set("laptopChat:conversation-3", "me-k9");
+    seen.chatAnswers.push("held");
+    await clear($, "conversation-3");
+    await flush(clock);
+    const beginning = typedTurn($, { text: "one", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswers.push(OPENED);
+    seen.heldChats.shift()!(refusal("laptop-off"));
+    await flush(clock);
+    await beginning;
+    await $.turn.complete({ ...done("t1"), answer: "First." });
+    await flush(clock);
+    expect(
+      parts(seen).map(({ thread, turn, begin, end }) => [
+        thread,
+        turn,
+        begin !== undefined,
+        end !== undefined,
+      ]),
+    ).toEqual([
+      ["me-k3", "t1", true, false],
+      ["me-k3", "t1", false, true],
+    ]);
+  });
+
+  test("so is one that begins beside posts still owed to that chat, which stay its own", async ($, on) => {
+    const { clock, seen, resume } = await chatting($, on);
+    const opened = (thread: string) => ({
+      status: 200,
+      body: { ...OPENED.body, chat: { thread } },
+    });
+    // Chat me-k3 takes no post, and is over as the window comes back to it.
+    seen.chatAnswer = (sent) => {
+      if (sent.rejoin !== true)
+        return sent.thread === "me-k3" ? { status: 503, body: {} } : TOOK;
+      return sent.thread === "me-k3" ? refusal("laptop-off") : opened("me-k4");
+    };
+    await typedTurn($, { text: "zero", turnId: "t0" });
+    await $.turn.complete({ ...done("t0"), answer: "Owed." });
+    await resume($, "conversation-2");
+    await clock.advance(1_000);
+    await flush(clock);
+    seen.chatAnswers.push("held");
+    await resume($, "conversation-1");
+    await clock.advance(1_000);
+    await flush(clock);
+    const beginning = typedTurn($, { text: "one", turnId: "t1" });
+    await flush(clock);
+    seen.heldChats.shift()!(refusal("laptop-off"));
+    await endedAfter(clock, beginning, 2 * HOOK_WAIT_MS);
+    const over = $.turn.complete({ ...done("t1"), answer: "First." });
+    await endedAfter(clock, over, HOOK_WAIT_MS);
+    const of = (turn: string) =>
+      new Set(parts(seen).flatMap((c) => (c.turn === turn ? [c.thread] : [])));
+    expect(of("t0")).toEqual(new Set(["me-k3"]));
+    expect(of("t1")).toEqual(new Set(["me-k4"]));
+    expect(ends(seen).at(-1)).toMatchObject({ turn: "t1" });
+  });
+
+  describe("on a slow connection", () => {
+    /** The turns `t1` to `t3` begun and over, each of their posts on its way for as long as the test holds it. */
+    const behind = async ($: Parameters<TestBody>[0], on: On) => {
+      const w = await mirrored($, on, { hold: true });
+      const { clock, seen } = w;
+      seen.chats.length = 0;
+      seen.chatAnswers.push(
+        ...Array.from({ length: 40 }, () => "held" as const),
+      );
+      for (const turnId of ["t1", "t2", "t3"]) {
+        await typedTurn($, { text: `ask ${turnId}`, turnId });
+        const answer = `Said ${turnId}.`;
+        seen.chunks = [{ kind: "text", index: 0, text: answer }];
+        await stream($, { turnId });
+        const over = $.turn.complete({ ...done(turnId), answer });
+        await endedAfter(clock, over, HOOK_WAIT_MS);
+      }
+      return w;
+    };
+    /** Each post still held is answered, and each after it. */
+    const catchUp = async ({
+      clock,
+      seen,
+    }: Awaited<ReturnType<typeof behind>>) => {
+      seen.chatAnswers.length = 0;
+      seen.chatAnswer = TOOK;
+      for (const answer of seen.heldChats.splice(0)) answer(TOOK);
+      await flush(clock);
+    };
+
+    test("the page's words go in ahead of the turns still on their way there, marked as said before the newest was read, and their turn follows them", async ($, on) => {
+      const w = await behind($, on);
+      const { clock, seen } = w;
+      const before = seen.chats.length;
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      expect(seen.chats.slice(before)).toMatchObject([
+        { turn: null, post: 0, parts: [] },
+      ]);
+      seen.heldChats.pop()!(WORDS);
+      await flush(clock);
+      expect(seen.submitted).toEqual([
+        expect.stringMatching(/begins "Said t3\."[^]*\n\nand the docs$/),
+      ]);
+      await $.turn.start({ text: seen.submitted[0]!, turnId: "t4" });
+      await flush(clock);
+      await catchUp(w);
+      expect(begun(seen).map(([turn]) => turn)).toEqual([
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+      ]);
+      expect(ends(seen).map((c) => c.turn)).toEqual(["t1", "t2", "t3"]);
+      // Typed once, though the posts on their way then name them still.
+      expect(seen.submitted).toHaveLength(1);
+    });
+
+    test("the page's Stop reaches the turn under way ahead of what is still on its way there, and passes over none of it", async ($, on) => {
+      const w = await behind($, on);
+      const { clock, seen } = w;
+      await typedTurn($, { text: "ask t4", turnId: "t4" });
+      seen.chunks = [{ kind: "text", index: 0, text: "Working." }];
+      await stream($, { turnId: "t4" });
+      await clock.advance(MIRROR_BATCH_MS);
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      // Under no number of the turn's parts, which devcorner would pass over.
+      expect(seen.chats.at(-1)).toMatchObject({
+        turn: "t4",
+        post: 0,
+        parts: [],
+      });
+      seen.heldChats.pop()!({ status: 200, body: { ok: true, stop: true } });
+      await flush(clock);
+      expect(seen.aborted).toEqual(["t4"]);
+      await catchUp(w);
+      expect(begun(seen).at(-1)).toEqual(["t4", ["ask t4"]]);
+      expect(
+        parts(seen).some(
+          (c) => c.turn === "t4" && (c.parts as unknown[]).length > 0,
+        ),
+      ).toBe(true);
+    });
+
+    test("words the next turn took are asked once, though its beginning fails after the turns before it went", async ($, on) => {
+      const w = await behind($, on);
+      const { clock, seen } = w;
+      const frame = async () => {
+        seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+        await flush(clock);
+      };
+      await frame();
+      seen.heldChats.pop()!(WORDS);
+      await flush(clock);
+      await $.turn.start({ text: seen.submitted[0]!, turnId: "t4" });
+      await flush(clock);
+      // devcorner has not heard of that turn, and names its words still.
+      seen.chatAnswers.length = 0;
+      seen.chatAnswer = (sent) =>
+        sent.begin !== undefined && sent.turn === "t4"
+          ? { status: 503, body: {} }
+          : WORDS;
+      for (const answer of seen.heldChats.splice(0)) answer(TOOK);
+      await flush(clock);
+      await frame();
+      expect(await stepDone($, seen)).toBeUndefined();
+      seen.chatAnswer = TOOK;
+      await $.turn.complete({ ...done("t4"), answer: "Done." });
+      await clock.advance(MIRROR_RETRY_MS);
+      await flush(clock);
+      expect(seen.submitted).toHaveLength(1);
+    });
+
+    test("a Stop asked for behind another ask is not taken for answered by an earlier turn's post", async ($, on) => {
+      const { clock, seen } = await behind($, on);
+      await typedTurn($, { text: "ask t4", turnId: "t4" });
+      await flush(clock);
+      const frame = async () => {
+        seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+        await flush(clock);
+      };
+      await frame();
+      await frame();
+      const [first, ask] = seen.heldChats.splice(0);
+      first!(TOOK);
+      await flush(clock);
+      seen.heldChats.shift()!(TOOK);
+      await flush(clock);
+      ask!(TOOK);
+      await flush(clock);
+      expect(seen.chats.at(-1)).toMatchObject({ turn: "t4", post: 0 });
+      seen.heldChats.pop()!({ status: 200, body: { ok: true, stop: true } });
+      await flush(clock);
+      expect(seen.aborted).toEqual(["t4"]);
+    });
+
+    test("words an older answer alone names are asked for again, never passed over", async ($, on) => {
+      const { clock, seen } = await behind($, on);
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      const [first, ask] = seen.heldChats.splice(0);
+      first!(TOOK);
+      await flush(clock);
+      seen.heldChats.shift()!(TOOK);
+      await flush(clock);
+      ask!(WORDS);
+      await flush(clock);
+      expect(seen.submitted).toEqual([]);
+      expect(seen.chats.at(-1)).toMatchObject({ turn: null });
+      seen.heldChats.pop()!(WORDS);
+      await flush(clock);
+      expect(seen.submitted).toHaveLength(1);
+    });
+
+    test("the page's /reload-plugins waits until its page has all it is owed, then runs", async ($, on) => {
+      const ran: string[] = [];
+      on("command.list", async () => ({
+        value: [{ name: "reload-plugins", description: "", source: "builtin" }],
+      }));
+      on("command.run", async (_$, e) => {
+        ran.push(e.command);
+        return {};
+      });
+      const { clock, seen } = await behind($, on);
+      const waits = {
+        status: 200,
+        body: { ok: true, words: [command("c1", "reload-plugins")] },
+      };
+      // The posts fail a while longer, and what is asked ahead of them does not.
+      const failed = { status: 503, body: {} };
+      seen.chatAnswers.length = 0;
+      seen.chatAnswer = (sent) => (sent.turn === null ? waits : failed);
+      for (const answer of seen.heldChats.splice(0)) answer(failed);
+      await flush(clock);
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      expect(ran).toEqual([]);
+      seen.chatAnswer = (sent) =>
+        String(sent.turn).startsWith("page-command") ? TOOK : waits;
+      await clock.advance(MIRROR_RETRY_MS);
+      await flush(clock);
+      expect(ends(seen).at(-1)).toMatchObject({ turn: "page-command-c1" });
+      expect(ran).toEqual(["reload-plugins"]);
+    });
+
+    test("no post goes with nothing to say, however many turns began behind the ones on their way", async ($, on) => {
+      const w = await behind($, on);
+      await catchUp(w);
+      expect(begun(w.seen).map(([turn]) => turn)).toEqual(["t1", "t2", "t3"]);
+      expect(
+        posts(w.seen).filter(
+          (c) => !c.begin && !c.end && (c.parts as unknown[]).length === 0,
+        ),
+      ).toEqual([]);
+    });
   });
 
   /** Turn t1 as the copy before left it in `$.state` as it began. */

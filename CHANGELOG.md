@@ -2,6 +2,13 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.130.0 — 2026-12-28
+
+- A very slow or stalled connection no longer makes Claude Code turn the plugin off. No hook waits on devcorner longer than about 3 seconds, and the prompt is free again as soon.
+- What was said meanwhile reaches the chat's page once the connection is better, once and in order, after a `/clear` too. What a closed window had not sent is lost.
+- Messages from the page, and its Stop, go ahead of what only catches up.
+- If Claude Code turns the plugin off all the same, the window says so at your next message, with how to get it back: `/reload-plugins`.
+
 ## 0.129.0 — 2026-12-28
 
 - After an Esc, a message from the chat's page goes in as soon as you enter anything in the window, a command such as /context or a `!` line too. So does a wake. The window asks devcorner first what still waits, so a message you took back, or one its chat's new window answered, is not sent. Between the Esc and what you enter next, Claude Code itself takes nothing from the page.

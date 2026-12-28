@@ -220,6 +220,15 @@ state="${DEVCORNER_HOOK_STATE:-${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.ca
 # variables (markerFile in register.tsx).
 markers="${DEVCORNER_HOOK_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/devcorner}/waiting"
 
+# Beside them, `<conversation>.here`: the module writes it before each prompt's
+# hooks run (hereFile in wire.ts), and the prompt's hook takes it and notes in
+# `<Claude Code's process>.ran` that a module ran there (by the conversation,
+# where Claude Code does not name its process). A prompt with no such word where
+# one ran has no module any more: Claude Code unloaded it for the rest of the
+# session, a /clear included, while these hooks run on, and says no way back. So
+# the person is told here, at each prompt until it is back.
+STOPPED='devcorner: Claude Code stopped the devcorner plugin in this window, so nothing said here reaches its chat page, and nothing on devcorner wakes it. Type /reload-plugins to bring it back. If you cleared the conversation since, /dc continue with the id of its chat, such as me-k3, takes that up again.'
+
 # The asks of the hooks with no answer yet, one empty file each, beside the
 # markers for the module to read: `<caller>.<id>.ask` while an ask may still
 # be answered, `.lost` once it failed. An id begins with the second by which
@@ -599,6 +608,7 @@ SessionStart)
   find "$state" -maxdepth 1 -type f -name '*.compacted*' -mtime +30 -delete 2>/dev/null
   find "$state" -maxdepth 1 -type d -name '*.asking' -mtime +1 -exec rm -rf {} + 2>/dev/null
   find "$markers" -maxdepth 1 -type f -name '*.waiting' -mtime +1 -delete 2>/dev/null
+  find "$markers" -maxdepth 1 -type f '(' -name '*.here' -o -name '*.ran' ')' -mtime +1 -delete 2>/dev/null
   find "$asks" -maxdepth 1 -type f -mtime +30 -delete 2>/dev/null
   find "$claims" -maxdepth 1 -type f -name '*.claim' -mtime +30 -delete 2>/dev/null
   find "$briefings" -maxdepth 1 -type f -name '*.instructions*' -mtime +1 -delete 2>/dev/null
@@ -683,6 +693,19 @@ asking="$caller.asking"
 # A compaction of the caller's that devcorner has not answered (`start_event`).
 compacted="$caller.compacted"
 
+# Whether the module ran in this Claude Code and does not any more.
+stopped=
+if [ "$event" = UserPromptSubmit ] && [ -z "$agent" ]; then
+  ran=${CLAUDE_PID:-}
+  case $ran in '' | *[!0-9]*) ran=$session ;; esac
+  ran="$markers/$ran.ran"
+  if rm "$markers/$session.here" 2>/dev/null; then
+    { printf '' >"$ran"; } 2>/dev/null
+  elif [ -e "$ran" ]; then
+    stopped=yes
+  fi
+fi
+
 # How devcorner writes a delivery for this event and for PostToolUse, up to
 # the context's text, and the blank line between two deliveries' texts, as
 # JSON writes it.
@@ -761,6 +784,19 @@ wait_asking() {
 # handed over: this needs an answer of an unknown form and a state folder
 # that cannot be written.
 say() {
+  if [ -z "$stopped" ]; then
+    answer "$1"
+    return 0
+  fi
+  out=$(answer "$1")
+  case $out in
+  '{'*) printf '{"systemMessage":"%s",%s\n' "$STOPPED" "${out#?}" ;;
+  *) printf '{"systemMessage":"%s"}\n' "$STOPPED" ;;
+  esac
+}
+
+# `say`'s answer without the person's line.
+answer() {
   take_held
   if [ -z "$kept" ]; then
     [ -n "$1" ] && printf '%s\n' "$1"
