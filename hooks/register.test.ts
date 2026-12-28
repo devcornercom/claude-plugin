@@ -10471,6 +10471,85 @@ describe("a window chat's mirror", () => {
       turn: "t1",
       begin: { text, from: "window" },
     });
+    await $.turn.complete(done("t1"));
+    // Behind a turn, one turn begins with them and what was typed after them,
+    // though the command they name was sent too. A command's own row is none.
+    const block = "<command-name>/foo</command-name>";
+    const command = { command: { name: "foo", args: "" } };
+    await typedTurn($, { text: "work", turnId: "t2" });
+    for (const one of [
+      { text },
+      { text: block },
+      { text: "/foo", ...command },
+      { text: "and this" },
+    ])
+      await $.prompt.submit({
+        ...one,
+        turnId: "t2",
+        origin: COMPOSER,
+        wait: false,
+      } as never);
+    await $.turn.complete(done("t2"));
+    const model = "<command-name>/model</command-name>";
+    for (const one of [text, block, model])
+      await promptRow($, one, COMPOSER, { door: "command" });
+    await promptRow($, "and this");
+    await $.turn.start({ text: "and this", turnId: "t3" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t3",
+      begin: {
+        messages: [text, block, "and this"].map((said) => ({
+          text: said,
+          from: "window",
+        })),
+      },
+    });
+  });
+
+  test("typed words that begin with a tag Claude Code wraps its own lines in are shown among several, and its own lines beside them never", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    // The tags whose words Claude Code gives a command's row.
+    const typed = [
+      "command-name",
+      "command-message",
+      "local-command-stdout",
+      "local-command-stderr",
+      "local-command-caveat",
+      "bash-input",
+      "bash-stdout",
+      "bash-stderr",
+    ].map((tag) => `<${tag}>x</${tag}> is in my log, why?`);
+    await typedTurn($, { text: "work", turnId: "t1" });
+    for (const text of [...typed, "and this"])
+      await $.prompt.submit({
+        text,
+        turnId: "t1",
+        origin: COMPOSER,
+        wait: false,
+      } as never);
+    await $.turn.complete(done("t1"));
+    for (const text of typed)
+      await promptRow($, text, COMPOSER, { door: "command" });
+    const nameless = { kind: "unclassified" };
+    for (const own of [
+      "<bash-input>ls</bash-input>",
+      "<bash-stdout>x</bash-stdout><bash-stderr></bash-stderr>",
+      "<local-command-stdout>Set model to opus</local-command-stdout>",
+    ])
+      await promptRow($, own, nameless, { door: "command" });
+    await promptRow($, "and this");
+    await $.turn.start({ text: "and this", turnId: "t2" });
+    await flush(clock);
+    expect(parts(seen).at(-1)).toMatchObject({
+      turn: "t2",
+      begin: {
+        messages: [...typed, "and this"].map((text) => ({
+          text,
+          from: "window",
+        })),
+      },
+    });
   });
 
   /** Claude Code hands the turn that runs `text`, which waited in its queue, as it says it to the model. */
@@ -10618,6 +10697,38 @@ describe("a window chat's mirror", () => {
       seen.logs.filter((line) => line.startsWith("devcorner told")),
     ).toEqual([
       "devcorner told the chat nothing of a prompt: its sender is scheduled-trigger, Claude Code marks it as its own",
+      "devcorner told the chat nothing of a prompt: its sender is unclassified, it was not seen submitted",
+    ]);
+  });
+
+  test("an image an editor or a desktop client sends alone into a running turn is told once, where it joined, with no words, and nothing else is taken for it", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    const nameless = { kind: "unclassified" };
+    await promptRow($, "work");
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await stream($, { turnId: "t1" });
+    const said = ["", "look", ""];
+    // The kit reads no attachment: an image that cannot be read leaves its
+    // message, as one that begins a turn does.
+    for (const text of said)
+      await $.prompt.submit({
+        text,
+        turnId: "t1",
+        origin: { kind: "sdk" },
+        attachments: [{ type: "image", id: "i1", mediaType: "image/png" }],
+        wait: false,
+      } as never);
+    seen.logs.length = 0;
+    for (const [at, text] of [...said, "never\n\n\nsubmitted"].entries())
+      await handedOver($, text, `r${at}`, nameless);
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(parts(seen).flatMap(({ typed }) => (typed ? [typed] : []))).toEqual(
+      said.map((text, at) => ({ key: `r${at}`, text, images: [] })),
+    );
+    expect(
+      seen.logs.filter((line) => line.startsWith("devcorner told")),
+    ).toEqual([
       "devcorner told the chat nothing of a prompt: its sender is unclassified, it was not seen submitted",
     ]);
   });
@@ -11920,6 +12031,245 @@ describe("a window chat's mirror", () => {
       turn: "t1",
       begin: { from: "page", took: ["w1"] },
     });
+  });
+
+  /** Runs `entry` as a window does what its person enters at the prompt: busy meanwhile, then idle. */
+  const entered = async (
+    $: Parameters<TestBody>[0],
+    entry: () => Promise<unknown>,
+  ) => {
+    await $.session.state({ status: "busy" });
+    await entry();
+    await $.session.state({ status: "idle" });
+  };
+  /** What a person enters in a window that begins no turn of theirs, each way the engine says it, over `entries`. */
+  const beginsNoTurn: Record<
+    string,
+    ($: Parameters<TestBody>[0]) => Promise<unknown>
+  > = {
+    "a command": ($) =>
+      $.command.run({
+        command: "context",
+        args: "",
+        origin: { kind: "composer" },
+      } as never),
+    "a shell line": ($) =>
+      $.session.append({
+        door: "command",
+        origin: { kind: "unclassified" },
+        uuid: "r1",
+        message: {
+          type: "user",
+          role: "user",
+          content: [{ type: "text", text: "<bash-input>ls</bash-input>" }],
+        },
+      } as never),
+    "words that join a turn a background task's end began": async ($) => {
+      await $.turn.start({
+        text: "<task-notification><summary>done</summary></task-notification>",
+        turnId: "t0",
+      });
+      await $.prompt.submit({
+        text: "and the tests",
+        origin: { kind: "composer" },
+        turnId: "t0",
+      } as never);
+      await $.turn.complete(done("t0"));
+    },
+  };
+
+  const entries = (on: On) => {
+    on("session.state", async (_$, e) => ({ status: e.status }));
+    on("command.run", { command: "context" }, async () => ({ text: "" }));
+  };
+
+  for (const [what, enter] of Object.entries(beginsNoTurn))
+    test(`words and a wake Claude Code refused since a Stop in the window go once the person enters ${what}`, async ($, on) => {
+      const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+        entries(on),
+      );
+      seen.submitDropped =
+        "the session was stopped and nobody has sent input since";
+      seen.answer = waiting(1, "dc-m3");
+      seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+      await flush(clock);
+      await clock.advance(WAITING_MS);
+      seen.chatAnswer = {
+        status: 200,
+        body: { ok: true, words: [{ key: "w1", text: "and the docs" }] },
+      };
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      expect(seen.dropped).toEqual([WAKE(), "and the docs"]);
+      // The window falls idle with nothing entered, as after words that waited
+      // in its queue at the Stop: Claude Code refuses still.
+      await entered($, async () => {});
+      await flush(clock);
+      expect(seen.dropped).toHaveLength(2);
+      seen.submitDropped = null;
+      await entered($, () => enter($));
+      await flush(clock);
+      const plugins = () =>
+        seen.submitted.filter((text) => text !== "and the tests");
+      expect(plugins()).toEqual(["and the docs"]);
+      // Its turn's prompt was handed nothing here, so the message still wakes.
+      await $.turn.start({ text: "and the docs", turnId: "t1" });
+      await $.turn.complete(done("t1"));
+      await flush(clock);
+      expect(plugins()).toEqual(["and the docs", WAKE()]);
+    });
+
+  test("words that waited as a turn was stopped in the window stay held when the person enters a command there", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+      entries(on),
+    );
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, words: [{ key: "w1", text: "and the docs" }] },
+    };
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    await entered($, () => beginsNoTurn["a command"]!($));
+    await flush(clock);
+    expect(seen.submitted).toEqual([]);
+  });
+
+  /** A window whose Claude Code refused `docs` from the page since a Stop there, and takes a plugin's prompt again. */
+  const docs = { key: "w1", text: "and the docs" };
+  const refusedDocs = async ($: Parameters<TestBody>[0], on: On) => {
+    const w = await mirrored($, on, { hold: true }, () => entries(on));
+    w.seen.submitDropped =
+      "the session was stopped and nobody has sent input since";
+    w.seen.chatAnswer = { status: 200, body: { ok: true, words: [docs] } };
+    w.seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(w.clock);
+    expect(w.seen.dropped).toEqual(["and the docs"]);
+    w.seen.submitDropped = null;
+    return w;
+  };
+
+  test("refused words whose chat moved to another window meanwhile are not typed in the one it left", async ($, on) => {
+    const { clock, seen } = await refusedDocs($, on);
+    seen.chatAnswer = {
+      status: 409,
+      body: { error: "me-k3 moved.", code: "laptop-detached" },
+    };
+    await entered($, () => beginsNoTurn["a command"]!($));
+    await flush(clock);
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.submitted).toEqual([]);
+  });
+
+  test("refused words their person took back on the page meanwhile are not typed", async ($, on) => {
+    const { clock, seen } = await refusedDocs($, on);
+    const tests = { key: "w2", text: "and the tests" };
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [tests] } };
+    await entered($, () => beginsNoTurn["a command"]!($));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the tests"]);
+  });
+
+  for (const [what, enter] of Object.entries({
+    ...beginsNoTurn,
+    "a prompt": async ($: Parameters<TestBody>[0]) => {
+      await typedTurn($, { text: "go on", turnId: "t0" });
+      await $.turn.complete(done("t0"));
+    },
+  }))
+    test(`refused words wait while devcorner does not say they still do, and go once when it does, after ${what}`, async ($, on) => {
+      const { clock, seen } = await refusedDocs($, on);
+      const went = () =>
+        seen.submitted.filter((text) => text === "and the docs");
+      const answer = seen.chatAnswer;
+      seen.chatAnswer = { status: 503, body: {} };
+      await entered($, () => enter($));
+      await flush(clock);
+      // Past the tries a look the page asked for is given, and a turn's end.
+      for (let at = 0; at < 40; at++) {
+        await clock.advance(MIRROR_RETRY_MS);
+        await flush(clock);
+      }
+      expect(went()).toEqual([]);
+      seen.chatAnswer = answer;
+      for (let at = 0; at < 8; at++) {
+        await clock.advance(MIRROR_RETRY_MS);
+        await flush(clock);
+      }
+      expect(went()).toEqual(["and the docs"]);
+    });
+
+  test("an answer on its way since before the entry types no refused words: the look after it says which still wait", async ($, on) => {
+    const { clock, seen } = await refusedDocs($, on);
+    const before = seen.chatAnswer;
+    seen.chatAnswers.push("held");
+    await clock.advance(WAITING_MS);
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.heldChats).toHaveLength(1);
+    await entered($, () => beginsNoTurn["a command"]!($));
+    await flush(clock);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    seen.heldChats.pop()!(before as { status: number; body: unknown });
+    await flush(clock);
+    expect(seen.submitted).toEqual([]);
+  });
+
+  test("an answer to a post sent before the window's last hold ended lets nothing join: only one sent since says what still waits", async ($, on) => {
+    const { clock, seen } = await refusedDocs($, on);
+    const before = seen.chatAnswer as { status: number; body: unknown };
+    // The beginning of the turn that ends the first hold is on its way while
+    // the person stops that turn, takes the words back and begins another.
+    seen.chatAnswers.push("held");
+    await typedTurn($, { text: "one", turnId: "t1" });
+    await flush(clock);
+    void $.turn.complete({ ...done("t1"), isAborted: true });
+    await flush(clock);
+    await typedTurn($, { text: "two", turnId: "t2" });
+    await flush(clock);
+    seen.chatAnswer = { status: 503, body: {} };
+    seen.heldChats.pop()!(before);
+    await flush(clock);
+    await stepDone($, seen);
+    await flush(clock);
+    expect(JSON.stringify(seen.request)).not.toContain("and the docs");
+  });
+
+  test("words a hold kept go though devcorner refuses the next turn's own posts", async ($, on) => {
+    const { clock, seen } = await refusedDocs($, on);
+    const large = { status: 413, body: {} };
+    seen.chatAnswers.push(large, large);
+    await typedTurn($, { text: "a large paste", turnId: "t1" });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the docs"]);
+  });
+
+  test("a wake that entered since one was refused is the last: its message wakes the window once", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    seen.submitDropped =
+      "the session was stopped and nobody has sent input since";
+    seen.answer = waiting(1, "dc-m3");
+    seen.held.pop()!(JSON.stringify({ wake: "dc-s7", id: "dc-m3" }));
+    await flush(clock);
+    expect(seen.dropped).toEqual([WAKE()]);
+    // Another message comes before the window falls idle after an entry, as
+    // while it compacts.
+    seen.submitDropped = null;
+    seen.answer = waiting(1, "dc-m4");
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.submitted).toEqual([WAKE()]);
+    // Its turn's prompt was handed nothing here, so the message still waits.
+    await $.turn.start({ text: WAKE(), turnId: "t1" });
+    await flush(clock);
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.submitted).toEqual([WAKE()]);
   });
 
   test("the window tells devcorner while a Stop there holds the page's words, and how long it held each message its turn took", async ($, on) => {

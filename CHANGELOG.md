@@ -2,6 +2,12 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.129.0 — 2026-12-28
+
+- After an Esc, a message from the chat's page goes in as soon as you enter anything in the window, a command such as /context or a `!` line too. So does a wake. The window asks devcorner first what still waits, so a message you took back, or one its chat's new window answered, is not sent. Between the Esc and what you enter next, Claude Code itself takes nothing from the page.
+- A picture sent alone into a running reply, from an editor or a desktop client, shows on the chat's page.
+- Words that begin with a tag Claude Code uses for its own lines show on the chat's page when another message waits after them.
+
 ## 0.128.0 — 2026-12-27
 
 - A window wakes once for one message, such as a run that finished. Where another turn took the message first, the wake begins no turn: the window shows a short notice and Claude is not asked.
