@@ -3360,10 +3360,14 @@ async function draftHere($: Engine): Promise<RestartAnswer["draft"]> {
 const SUBMIT_HEARD_MS = 500;
 
 /** How soon before or after the prompt was emptied the session turns busy with what was submitted there. */
-const SUBMIT_BUSY_MS = 250;
+export const SUBMIT_BUSY_MS = 250;
 
 /** Since when the session is busy, as Claude Code says it (`session.state`); null while it is not, and where this copy has not heard. */
 let busySince: number | null = null;
+/** When the prompt was last emptied by no edit (`prompt.change`), as this copy heard it. */
+let emptiedAt: number | null = null;
+/** Whether the session waits on its person at a dialog, as Claude Code last said it (`session.state`). */
+let dialogOpen = false;
 
 /**
  * Something typed at the prompt was submitted, which emptied it. Heard at
@@ -3870,7 +3874,7 @@ let askAfter = 0;
  * `/dc`'s ask; null once it has (`WAKE_SETTLE_MS`).
  */
 let wokeAt: number | null = null;
-/** The one timer that types the page's words once a prompt the window holds has begun its turn. */
+/** The one timer that looks again at what holds the page's words (`typePageWords`), however quietly it ends. */
 let typedWait: Timer | undefined;
 /**
  * The message a wake's prompt was submitted for, until its turn begins
@@ -6601,6 +6605,8 @@ const exchanges: { from: "person" | "window"; text: string }[] = [];
  * rather than hold them for the window's life.
  */
 let typedFromPage: TypedPageWords | null = null;
+/** Gives back all that typing the last of them took, the words too where they still wait. Null in a copy a reload loaded since. */
+let putTypedBack: ((waits: boolean) => void) | null = null;
 
 /**
  * Whether the turn a prompt began is the one the page's words were submitted
@@ -6686,16 +6692,28 @@ function holdPageWords(refused: boolean): void {
 }
 
 /**
- * The end of the window's last hold (`pageHeld`), a value of its own each time,
- * until devcorner said which of the words held still wait; null once it did.
- * While they were held their person may have taken one back on the page, or
- * moved the chat to a window that answered it, and an idle window is told of
- * neither: none is typed or joined until a post sent since is answered.
+ * Set while the page's words the window keeps (`pageWords`) are a copy that
+ * waited, a value of its own each time something held them: a draft, a dialog,
+ * a turn, a Stop, the message before them. Their person may have taken one
+ * back on the page meanwhile, or moved the chat to a window that answered it,
+ * and this window is told of neither. None is typed or joined until a post
+ * sent since is answered: only what that answer names goes in. Null once one
+ * is, so words that waited for nothing cost no request of their own.
  */
 let pageUnasked: symbol | null = null;
+/** The hold devcorner was asked about already (`pageUnasked`), once each: its answer types what still waits. */
+let pageAsked: symbol | null = null;
+/** The keys of all devcorner named as waiting in its last answer, those handed to Claude Code already among them (`handedFromPage`). */
+let pageNamed: ReadonlySet<string> = new Set();
+/** Something held the page's words: what the window keeps of them goes nowhere until devcorner is asked (`pageUnasked`). */
+function pageWaited(): void {
+  pageUnasked = Symbol();
+}
+/** Whether words of the page wait on devcorner's answer (`pageUnasked`). */
+const pageWaits = () => pageUnasked !== null && pageWords.length > 0;
 /** Lets go of the page's words the window held, once its person entered something there: what devcorner names next goes in (`pageUnasked`). */
 function letGoHeld(): void {
-  if (pageHeld !== null) pageUnasked = Symbol();
+  if (pageHeld !== null) pageWaited();
   pageHeld = null;
 }
 
@@ -6705,6 +6723,17 @@ function letGoHeld(): void {
  * plugin submits from a Stop pressed there until they do.
  */
 let enteredHere = false;
+/**
+ * When the person entered something at the window's prompt whose turn has not
+ * begun yet: a prompt whose hooks still run, a command, a shell line, which
+ * Claude Code turns busy with as the prompt is emptied (`SUBMIT_BUSY_MS`). It
+ * goes before the page's words. Null once its turn began or the window fell
+ * idle.
+ */
+let enteredAt: number | null = null;
+/** Whether what the person entered still waits for its turn (`enteredAt`), bounded as a wake's is (`WAKE_SETTLE_MS`). */
+const entering = (now: number) =>
+  enteredAt !== null && now - enteredAt < WAKE_SETTLE_MS;
 /** The turn the page's Stop aborted, whose end holds nothing here: devcorner holds the words that waited then until the person says more or sends them now, so any the window is handed came after the Stop or were sent now. */
 let stoppedFromPage: string | null = null;
 /** The turn whose reply the model last streamed here: one that then ends done says Claude Code is signed in (`answered`), where a page command's end, with no reply streamed, says nothing of it. */
@@ -7358,6 +7387,14 @@ let newestAsk: string | null | undefined = undefined;
  */
 let standardTold: number | null = null;
 
+/**
+ * The count of speed asks (`speedAsks`) at which the window's own `/fast off`
+ * last ended or was left waiting without being its newest ask. A look carries no
+ * turn, so its answer tells the same Standard again at once: it runs again only
+ * as a later turn's post is told it. Null before any.
+ */
+let standardTried: number | null = null;
+
 /** Whether the window runs `/fast off` of its own now (`runStandardTold`), which holds the page's words meanwhile. */
 let standardRuns = false;
 
@@ -7396,8 +7433,8 @@ function speedTold(told: unknown, sent: number): void {
  * ask is Standard already. What ran is kept as the window's own ask, which
  * its next post says (`chosenSpeed`), and posted on the chat as a turn the
  * harness began (`STANDARD_TOLD_LINE`). One that fails, or that Claude Code
- * did not apply, is tried again only once a later post's answer tells it
- * again.
+ * did not apply, is tried again only once a later turn's post is told it again
+ * (`standardTried`).
  */
 async function runStandardTold($: Engine): Promise<void> {
   const told = standardTold;
@@ -9183,10 +9220,10 @@ async function mirrorPost(
       else if (
         mirror === m &&
         (asked || what.retry === true) &&
-        (m.lookTries < MIRROR_TRIES || pageUnasked !== null)
+        (m.lookTries < MIRROR_TRIES || pageWaits())
       ) {
         const wait = mirrorRetryMs(
-          pageUnasked !== null ? { tries: m.lookTries } : undefined,
+          pageWaits() ? { tries: m.lookTries } : undefined,
         );
         m.lookTries += 1;
         noteTrail(
@@ -9283,6 +9320,7 @@ async function sendUnsent(
       payload.tries += 1;
       if (payload.unjudged === undefined) payload.failed += 1;
       if (payload.failed >= MIRROR_END_TRIES) {
+        pageWaited();
         m.unsent.shift();
         went = false;
       }
@@ -9295,7 +9333,7 @@ async function sendUnsent(
     // A look the page asked for, or the window's own (`pageUnasked`), waited
     // behind the post given up (`mirrorPost`), and nothing sends it now.
     if (!waits && mirror === m) {
-      if (pageUnasked !== null) void mirrorPost($, { look: true });
+      if (pageWaits()) void mirrorPost($, { look: true });
       else await leaveSockets($);
     }
     if (!waits) break;
@@ -9485,8 +9523,7 @@ async function postMirror(
     // after it. A turn's end lost so is said on the page (`mirrorSaid`). It
     // named no words, so a look asks for those the window held.
     if (res.status === 400 || res.status === 413) {
-      if (pageUnasked !== null && carries(payload))
-        void mirrorPost($, { look: true });
+      if (pageWaits() && carries(payload)) void mirrorPost($, { look: true });
       return true;
     }
     if (res.status !== 200 && res.status !== 409) {
@@ -9632,12 +9669,13 @@ async function postMirror(
     // A turn that says how the window's own `/fast off` goes is answered with
     // Standard while it has not taken: acting on that would run it again at
     // once, and again with the turn that says so.
-    // An ask that went ahead of the post saying the window's newest choice is
-    // answered by the one before it.
+    // A post sent before devcorner heard the window's newest choice, as an ask
+    // that went ahead or a look, is answered by the one before it.
     if (
       newest &&
       !payload.turn?.startsWith(OWN_ACT) &&
-      (!payload.ahead || m.speedHeard === asksSent)
+      m.speedHeard === asksSent &&
+      (payload.turn !== null || standardTried !== asksSent)
     )
       speedTold(body.speed, asksSent);
     if (Array.isArray(body.words)) {
@@ -9645,16 +9683,18 @@ async function postMirror(
       const now = await $.clock.now();
       // One the window took alone, or joined to its turn, is never taken
       // again, though an answer sent before devcorner heard of it names it.
-      const named = [
+      const waits = [
         ...pageWordsOf(body.words),
         ...pageRefusalsOf(body.refused),
-      ].filter(
+      ];
+      const named = waits.filter(
         (w) =>
           !takenAlone.has(w.key) &&
           !handedFromPage.has(w.key) &&
           !shellsRun.has(w.key),
       );
       if (newest) {
+        pageNamed = new Set(waits.map((w) => w.key));
         pageWords = named;
         // An answer to a post sent before the hold ended may name words from
         // before that: a post sent since says.
@@ -10111,6 +10151,7 @@ function leaveMirror(): void {
   waitedAtStart = new Set();
   pageHeld = null;
   pageUnasked = null;
+  pageNamed = new Set();
   stoppedFromPage = null;
   stoppedInWindow = null;
   failedTurn = null;
@@ -13092,76 +13133,94 @@ async function pageText(
 /**
  * Types the person's words from devcorner's page in as their own prompt, one
  * message at a time, the oldest first, once the window is idle and nothing is
- * drafted: never over what the person is typing, never mid-turn, whose end
- * types the next (and nothing else while that end is posted, `endingTurn`),
- * and never while a stop holds them (`pageHeld`), devcorner has yet to say
- * which of them still wait (`pageUnasked`) or the window goes to another
- * conversation (`switching`). Each
- * message is a turn of its own, as the page drew it a bubble of its own:
- * typed together, a burst said while the window answered would reach the
- * model as one prompt. The files it sent are fetched first and named by path,
- * the words held as typed (`typedFromPage`) meanwhile, so no other call types
- * them. A slash command from the page waits in its place among them and runs
- * alone when its turn comes (`runPageCommand`), never typed in. After a
- * move to the background from the page (`backgroundFromPage`), its note
- * (`backgroundNote`) goes first: before the next message's words, or alone
- * when none waits or a command is next, so the model carries on. Words never
- * go in behind a prompt the window is already holding for its turn (a wake, a
- * command, `/dc`'s ask): that prompt's turn comes first, and words typed now
- * would wait behind it while the words said after them joined it, out of the
- * order they were said.
+ * drafted: the one way any of them, a command or a shell line too, goes into
+ * the window but for those that join a turn (`joinPageWords`). Each message is
+ * a turn of its own, as the page drew it a bubble of its own: typed together, a
+ * burst said while the window answered would reach the model as one prompt.
+ *
+ * Words that waited for nothing go in as devcorner's answer names them. Any
+ * that something held (`pageUnasked`) are asked for once it ends, and only what
+ * that answer names goes in, so a message taken back meanwhile never does. What
+ * holds them, and what ends it:
+ * - A turn: its end, whose post asks (`endingTurn`).
+ * - A Stop in the window (`pageHeld`): whatever its person enters there next
+ *   (`takesAgain`), or more words from the page.
+ * - A draft in the prompt box, never typed over: the edit that empties it.
+ * - A dialog open in the window, as `/config` or `/model`: its closing. Claude
+ *   Code would keep the words, and type them as it closes.
+ * - A prompt that has not begun its turn yet, which goes first: one the window
+ *   submitted (a wake, `/dc`'s ask, the message before) or something its person
+ *   entered (`enteredAt`). Each is bounded (`WAKE_SETTLE_MS`), so one that
+ *   never begins its turn does not hold them for the window's life.
+ * - A command or a shell line from the page, which runs alone, and the window
+ *   going to another conversation (`switching`): their own end.
+ *
+ * Claude Code tells the plugin as each ends. A draft and a dialog are looked at
+ * again every `WAITING_MS` all the same, with no request, since a read of
+ * either may fail and tell nothing as it recovers.
+ *
+ * The files a message carries are fetched first and named by path
+ * (`pageTextReady`). A slash command runs alone in its place among them
+ * (`runPageCommand`), never typed in. After a move to the background from the
+ * page (`backgroundFromPage`), its note (`backgroundNote`) goes first: before
+ * the next message's words, or alone when none waits or a command is next, so
+ * the model carries on.
  */
 async function typePageWords($: Engine): Promise<void> {
   const waiting = () =>
     (pageWords.length > 0 || movedFromPage !== null || standardTold !== null) &&
     backgroundedFromPage === null &&
-    commandFromPage === null &&
-    shellFromPage === null &&
-    !standardRuns &&
     pageHeld === null &&
-    pageUnasked === null &&
     endingTurn === null &&
-    switching === 0 &&
     !fetchingPage;
+  const acting = () =>
+    commandFromPage !== null ||
+    shellFromPage !== null ||
+    standardRuns ||
+    switching > 0;
   if (!waiting()) return;
-  // A prompt the window submitted has not begun its turn yet, or the page's
-  // words it typed in wait for theirs: it goes first. Each wait is bounded, so
-  // a turn that never begins lets the words go after `WAKE_SETTLE_MS` rather
-  // than hold them for the window's life.
+  if (acting()) return pageWaited();
+  if ((await read($, turn)) !== null || (await superseded($))) return;
+  const held = (why: string, ms: number) => {
+    pageWaited();
+    if (typedWait === undefined)
+      noteTrail($, "words", `${pageWords.length} wait for ${why}`);
+    typedWait?.cancel();
+    typedWait = $.clock.after(ms, () => {
+      typedWait = undefined;
+      void typePageWords($);
+    });
+  };
   const now = await $.clock.now();
   const until = Math.max(
     settling(now) ? wokeAt! + WAKE_SETTLE_MS : 0,
     typedHolding(now) ? typedFromPage!.since + WAKE_SETTLE_MS : 0,
+    entering(now) ? enteredAt! + WAKE_SETTLE_MS : 0,
   );
-  if (until > now) {
-    if (typedWait === undefined)
-      noteTrail(
-        $,
-        "words",
-        `${pageWords.length} wait ${until - now} ms for a prompt the window submitted to begin`,
-      );
-    typedWait ??= $.clock.after(until - now, () => {
-      typedWait = undefined;
-      void typePageWords($);
-    });
-    return;
-  }
+  if (until > now)
+    return held(
+      `a prompt in the window to begin, ${until - now} ms at most`,
+      until - now,
+    );
+  const draft = await $.prompt.read().catch(() => null);
+  if (draft === null || draft.text.trim() !== "")
+    return held("a draft in the prompt", WAITING_MS);
+  const info = await $.session.info().catch(() => null);
+  if (info === null || info.state?.status === "waiting")
+    return held("a dialog open in the window", WAITING_MS);
   typedWait?.cancel();
   typedWait = undefined;
-  if ((await read($, turn)) !== null || (await superseded($))) return;
-  const draft = await $.prompt.read().catch(() => ({ text: "x" }));
-  if (draft.text.trim() !== "") {
-    noteTrail($, "words", `${pageWords.length} wait for a draft in the prompt`);
-    $.clock.after(WAITING_MS, () => void typePageWords($));
-    return;
-  }
   // Two calls may wait above at once (a post's answer and a turn's end both
   // type the words in): the check and the take go together, with no wait
   // between, so only one takes them and the other submits nothing. The words
-  // the one before it typed in hold the next until their turn begins, as they
-  // do after the settle (`typedHolding`): a second call that passed the check
-  // before them must not take another message meanwhile.
-  if (!waiting() || typedHolding(now)) return;
+  // the one before it typed in hold the next until their turn begins
+  // (`typedHolding`): a second call that passed the check before them must not
+  // take another message meanwhile.
+  if (!waiting() || acting() || typedHolding(now) || entering(now)) {
+    // What holds them since then ends later. A turn's end asks by itself.
+    if (endingTurn === null) pageWaited();
+    return;
+  }
   // A Standard devcorner told goes before the page's words its answer
   // carried, so none of them runs at Fast.
   if (standardTold !== null) {
@@ -13171,7 +13230,15 @@ async function typePageWords($: Engine): Promise<void> {
     } finally {
       standardRuns = false;
     }
+    if (newestAsk !== "standard") standardTried = speedAsks;
+    pageWaited();
     void typePageWords($);
+    return;
+  }
+  if (pageWaits()) {
+    if (pageAsked === pageUnasked) return;
+    pageAsked = pageUnasked;
+    await mirrorPost($, { look: true }).catch(() => undefined);
     return;
   }
   // After a move to the background from the page, the note goes with the
@@ -13183,8 +13250,9 @@ async function typePageWords($: Engine): Promise<void> {
     const moved = movedFromPage;
     movedFromPage = null;
     carryingOn = true;
-    wokeAt = await $.clock.now();
+    wokeAt = now;
     waking = null;
+    pageWaited();
     await submitFromPage($, { text: backgroundNote(moved, false) }, () => {
       carryingOn = false;
       movedFromPage ??= moved;
@@ -13197,64 +13265,39 @@ async function typePageWords($: Engine): Promise<void> {
   if (reloads(pageWords[0]!.command) && mirror?.unsent.length) return;
   if (takesAlone(pageWords[0]!)) {
     const alone = pageWords.shift()!;
+    pageWaited();
     await (alone.shell !== null || alone.refused !== null
       ? runPageShell($, alone)
       : runPageCommand($, alone));
     return;
   }
-  const message = pageWords.shift()!;
-  // Read before any wait, while the message is still this window's to type.
-  // The model's newest reply still on its way to the page is one nobody there
-  // has read, whatever these were said during.
-  const unread = mirror?.unsent.findLast((one) => one.end?.answered);
-  const during = unread?.reply || (replyDuring.get(message.key) ?? null);
+  const message = pageWords[0]!;
   // Files fetched while the turn before ran (`readyPageFiles`) are not
   // fetched again.
   const ready = pageTextReady.get(message.key);
-  pageTextReady.delete(message.key);
-  let text = ready ?? message.text;
   if (message.files.length > 0 && ready === undefined) {
     const from = mirror;
     fetchingPage = true;
     try {
-      text = await pageText($, from?.thread ?? "", message);
-      // A turn begun in the window meanwhile, or one whose end is being
-      // posted, which types them, words drafted meanwhile, or a stop that
-      // holds them, leaves them waiting as ever; a post's answer meanwhile
-      // named them again among those waiting. No other call takes a message
-      // while these are read (`fetchingPage`), so the oldest goes in first.
-      const running = (await read($, turn)) !== null;
-      const drafted =
-        !running &&
-        (await $.prompt.read().catch(() => ({ text: "x" }))).text.trim() !== "";
-      // Mirroring that stopped or moved to another chat meanwhile (`/dc chat
-      // off`, a takeover, a detach) dropped its chat's words (`leaveMirror`):
-      // these belong to a chat the window no longer mirrors. Words a chat
-      // opened since was given meanwhile found this fetch under way, so they
-      // are typed now.
-      if (mirror !== from) {
-        fetchingPage = false;
-        if (pageWords.length > 0) void typePageWords($);
-        return;
-      }
-      const since = pageWords.filter((w) => w.key !== message.key);
-      if (
-        running ||
-        drafted ||
-        pageHeld !== null ||
-        pageUnasked !== null ||
-        endingTurn !== null ||
-        switching > 0
-      ) {
-        pageWords = [message, ...since];
-        if (drafted) $.clock.after(WAITING_MS, () => void typePageWords($));
-        return;
-      }
-      pageWords = since;
+      const text = await pageText($, from?.thread ?? "", message);
+      // Mirroring that stopped or moved to another chat meanwhile dropped its
+      // chat's words (`leaveMirror`).
+      if (mirror === from) pageTextReady.set(message.key, text);
     } finally {
       fetchingPage = false;
     }
+    if ((await $.clock.now()) - now > WORDS_WAITED_MS) pageWaited();
+    void typePageWords($);
+    return;
   }
+  pageWords.shift();
+  pageWaited();
+  pageTextReady.delete(message.key);
+  const text = ready ?? message.text;
+  // The model's newest reply still on its way to the page is one nobody there
+  // has read, whatever these were said during.
+  const unread = mirror?.unsent.findLast((one) => one.end?.answered);
+  const during = unread?.reply || (replyDuring.get(message.key) ?? null);
   replyDuring.delete(message.key);
   // The note of a move to the background goes before the words, never into
   // what devcorner keeps of them (`typedFromPage`). It says the person ended
@@ -13274,6 +13317,18 @@ async function typePageWords($: Engine): Promise<void> {
     since: now,
   };
   typedFromPage = typed;
+  const putBack = (waits: boolean) => {
+    if (waits)
+      pageWords = [message, ...pageWords.filter((w) => w.key !== message.key)];
+    pageWaited();
+    for (const key of typed.keys) handedFromPage.delete(key);
+    if (waits && during !== null && !replyDuring.has(message.key))
+      replyDuring.set(message.key, during);
+    if (typedFromPage === typed) typedFromPage = null;
+    movedFromPage ??= moved;
+    wokeAt = null;
+  };
+  putTypedBack = putBack;
   for (const key of typed.keys) handedFromPage.add(key);
   wokeAt = typed.since;
   waking = null;
@@ -13284,30 +13339,85 @@ async function typePageWords($: Engine): Promise<void> {
     return;
   }
   noteTrail($, "words", `typed one in, ${pageWords.length} more wait`);
-  await submitFromPage($, { text: typed.prompt, asUser: true }, () => {
-    pageWords = [message, ...pageWords.filter((w) => w.key !== message.key)];
-    for (const key of typed.keys) handedFromPage.delete(key);
-    if (during !== null && !replyDuring.has(message.key))
-      replyDuring.set(message.key, during);
-    if (typedFromPage === typed) typedFromPage = null;
-    movedFromPage ??= moved;
-    wokeAt = null;
-  });
+  await submitFromPage($, { text: typed.prompt, asUser: true }, () =>
+    putBack(true),
+  );
+}
+
+/** Why the window drops the page's words typed in that wait there no more (`droppedAtTurn`). */
+const WAITS_NO_MORE =
+  "devcorner: your words from its page do not wait there any more, so they were not sent.";
+/** Why it drops them where devcorner does not say in time: they come again once it does. */
+const NOT_SAID_YET =
+  "devcorner: your words from its page go in once devcorner says they still wait there.";
+
+/**
+ * Why the page's words typed in begin no turn, as Claude Code is about to begin
+ * one with them (`prompt`); null when they do. Claude Code keeps a prompt it
+ * cannot take yet, behind a shell line, a dialog or a turn that began in the
+ * same moment, for as long as that lasts, and gives it back to nobody. So words
+ * it kept past `WORDS_WAITED_MS` are asked for once more, and go no further
+ * unless devcorner's answer still names them.
+ */
+async function droppedAtTurn(
+  $: Engine,
+  prompt: string,
+): Promise<string | null> {
+  await (owedTaken ??= takeOwed($));
+  const typed = typedFromPage;
+  const m = mirror;
+  if (
+    typed === null ||
+    typed.command !== null ||
+    typed.prompt !== prompt ||
+    m === null ||
+    m.thread !== typed.thread ||
+    (await $.clock.now()) - typed.since <= WORDS_WAITED_MS
+  )
+    return null;
+  const answered = answersSince(m, false);
+  await answerOf(
+    $,
+    mirrorPost($, { look: true }).then(
+      () => null,
+      () => null,
+    ),
+    HOOK_WAIT_MS,
+  );
+  if (
+    mirror === m &&
+    answered() &&
+    typed.keys.every((key) => pageNamed.has(key))
+  ) {
+    // Asked just now: their turn asks no more (`turn.start`).
+    typed.since = await $.clock.now();
+    return null;
+  }
+  if (mirror !== m) {
+    letGoTyped($);
+    return OTHER_CHAT;
+  }
+  const why = answered() ? WAITS_NO_MORE : NOT_SAID_YET;
+  for (const key of typed.keys) handedFromPage.delete(key);
+  putTypedBack?.(why === NOT_SAID_YET);
+  letGoTyped($);
+  return why;
 }
 
 /**
  * The window fell idle after its person entered something there, so Claude Code
  * takes a plugin's prompt again: what it refused since a Stop goes now, though
  * what was entered began no turn, whose end would send it (`/context`, a `!`
- * line). Only what devcorner says still waits goes: the page's words its answer
- * to a look names, then a wake its Status still owes. To Claude Code, words
+ * line). Only what devcorner says still waits goes: the page's words
+ * (`typePageWords`), then a wake its Status still owes. To Claude Code, words
  * sent into its queue before the Stop are nothing entered since: it then
  * refuses the page's once more, which holds them again.
  */
 async function takesAgain($: Engine): Promise<void> {
   if (pageHeld?.refused) {
     letGoHeld();
-    await mirrorPost($, { look: true }).catch(() => undefined);
+    await typePageWords($);
+    tellHolds($);
   }
   if (wakeRefused === null) return;
   wakeRefused = null;
@@ -13341,6 +13451,12 @@ async function submitFromPage(
   const from = mirror;
   const entered = await $.prompt.submit(prompt).catch(() => null);
   if (entered !== null && entered.drop === undefined) return;
+  // Let go of as their turn began (`droppedAtTurn`), which said why.
+  if (
+    entered?.drop?.includes(WAITS_NO_MORE) ||
+    entered?.drop?.includes(NOT_SAID_YET)
+  )
+    return;
   // The window left the conversation they were for (`forAnotherChat`): they
   // wait with their chat, which hands them to the one that shows it.
   if (mirror !== from || entered?.drop === OTHER_CHAT) {
@@ -13665,7 +13781,6 @@ async function joinPageWords($: Engine): Promise<string | null> {
       mirror !== m ||
       m.turn !== at ||
       pageHeld !== null ||
-      pageUnasked !== null ||
       stoppedFromPage === at ||
       backgroundedFromPage === at ||
       typedHolding(now) ||
@@ -13684,9 +13799,9 @@ async function joinPageWords($: Engine): Promise<string | null> {
   };
   if (ready(await $.clock.now()).length === 0 || (await read($, turn)) !== at)
     return null;
-  // A post that fails is kept and sent again by the mirror itself; the words
-  // then join as the last answer left them. With no answer in time they wait
-  // for the next step, or for a turn of their own.
+  // With no answer in time they wait for the next step, or for a turn of their
+  // own. A post that fails is kept and sent again by the mirror itself.
+  pageWaited();
   const asked = await answerOf(
     $,
     mirrorPost($, { told: true }).then(
@@ -13695,7 +13810,7 @@ async function joinPageWords($: Engine): Promise<string | null> {
     ),
     HOOK_WAIT_MS,
   );
-  if (asked === null) return null;
+  if (asked === null || pageUnasked !== null) return null;
   const now = await $.clock.now();
   const joining = ready(now);
   if (joining.length === 0) return null;
@@ -13994,6 +14109,7 @@ async function runPageCommand($: Engine, words: PageWords): Promise<void> {
     if (mirror === from) {
       takenAlone.delete(words.key);
       pageWords = [words, ...pageWords.filter((w) => w.key !== words.key)];
+      pageWaited();
     }
     void typePageWords($);
     return;
@@ -17568,6 +17684,9 @@ export const register: Register = (on) => {
   });
   on("classic.UserPromptSubmit", async ($, e, next) => {
     await sayHere($, e.session_id);
+    const dropped = await droppedAtTurn($, e.prompt);
+    if (dropped !== null)
+      return { block: dropped, suppressOriginalPrompt: true };
     const ran = await next(e);
     const given = ran.additionalContext ?? [];
     // Another hook refused the prompt: no turn begins to read what came with it.
@@ -17647,6 +17766,10 @@ export const register: Register = (on) => {
   on("prompt.change", { origin: { kind: "clear" } }, async ($, e, next) => {
     const at = await $.clock.now();
     const during = busySince !== null && at - busySince > SUBMIT_BUSY_MS;
+    emptiedAt = at;
+    if (busySince !== null && !during) enteredAt = at;
+    // Once it is known whether something was entered (`enteredAt`).
+    $.clock.after(SUBMIT_BUSY_MS, () => void typePageWords($));
     await update($, setAside, (was) => ({
       ...was,
       times: was.times + 1,
@@ -17655,16 +17778,42 @@ export const register: Register = (on) => {
     }));
     return next(e);
   });
+  // An undo, a recall stepped out of, or any other change that left the prompt
+  // empty.
+  on("prompt.change", async ($, e, next) => {
+    if (e.origin.kind !== "clear" && e.text.trim() === "")
+      void typePageWords($);
+    return next(e);
+  });
+  // The person's own deletion that leaves it empty, heard as the box holds it.
+  // No other edit is asked for, since the prompt waits on this hook.
+  on("prompt.edit", { inputText: "" }, async ($, e, next) => {
+    const box = await next(e);
+    if (box.text.trim() === "") $.clock.after(0, () => void typePageWords($));
+    return box;
+  });
 
   on("session.state", async ($, e, next) => {
-    if (e.status !== "idle") busySince ??= await $.clock.now();
-    else {
+    const closed = dialogOpen && e.status !== "waiting";
+    dialogOpen = e.status === "waiting";
+    if (e.status !== "idle") {
+      const now = await $.clock.now();
+      if (
+        busySince === null &&
+        emptiedAt !== null &&
+        now - emptiedAt <= SUBMIT_BUSY_MS
+      )
+        enteredAt = now;
+      busySince ??= now;
+    } else {
       busySince = null;
+      enteredAt = null;
       if (enteredHere) {
         enteredHere = false;
         void takesAgain($);
       }
     }
+    if (e.status === "idle" || closed) void typePageWords($);
     return next(e);
   });
 
@@ -18058,6 +18207,7 @@ export const register: Register = (on) => {
     // call's, and its run is a part of the turn under way.
     if (e.agentId !== undefined) return next(e);
     stopAsking();
+    enteredAt = null;
     let place = (_elsewhere: boolean) => {};
     placed = {
       turn: e.turnId,
@@ -18415,6 +18565,8 @@ export const register: Register = (on) => {
     const m =
       mirror?.turn === e.turnId ? mirror : await mirrorOfTurn($, e.turnId);
     if (m !== null) endingTurn = e.turnId;
+    // Its end's answer names what still waits of the words it held.
+    pageWaited();
     // What no step told: it was stopped first, or its window has no chat.
     await tellTyped($, e.turnId, m);
     /** The turn's end on its way to its chat, with what follows it there. */

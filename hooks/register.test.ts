@@ -17,6 +17,7 @@ import {
   PASTE_USAGE,
   PASTER,
   HOOK_WAIT_MS,
+  SUBMIT_BUSY_MS,
   register,
   RECALL_AFTER_MS,
   RECALL_BACKOFF_MS,
@@ -939,6 +940,8 @@ function world(
       | { status: number; body: unknown }
       | "down"
       | ((sent: Record<string, unknown>) => { status: number; body: unknown }),
+    /** The page's words devcorner holds for the window, by chat: those an answer named last, until a post takes them. Every answer that says nothing of words names these, as devcorner's do. */
+    pageWaits: new Map<unknown, { key: string }[]>(),
     /** The window chat events held open, answered by the test. */
     heldChats: [] as ((answer: { status: number; body: unknown }) => void)[],
     /** The chunks the model's response streams at each turn.step. */
@@ -1191,7 +1194,16 @@ function world(
             ? next(sent)
             : next;
       if (answer === "down") return { deny: "unreachable" };
-      return reply(answer.status, answer.body);
+      if (sent.hook_event_name !== "ChatParts" || answer.status !== 200)
+        return reply(answer.status, answer.body);
+      const took = new Set([...(sent.begin?.took ?? []), ...(sent.join ?? [])]);
+      const waits = seen.pageWaits.get(sent.thread) ?? [];
+      const body = {
+        words: waits.filter(({ key }) => !took.has(key)),
+        ...(answer.body as object),
+      };
+      seen.pageWaits.set(sent.thread, body.words);
+      return reply(200, body);
     }
     if (sent.hook_event_name === "SessionStart") {
       seen.startsTold.push({
@@ -12274,6 +12286,263 @@ describe("a window chat's mirror", () => {
     expect(seen.submitted).toEqual(["and the docs"]);
   });
 
+  /** The prompt and the dialogs of a window, as Claude Code tells the plugin of each. */
+  const prompting = (on: On) => {
+    entries(on);
+    on("prompt.change", async (_$, e) => ({ text: e.text }));
+    on("prompt.edit", async () => ({ text: "", cursor: 0 }));
+  };
+  const emptied = (kind: string) =>
+    ({ text: "", cursor: 0, origin: { kind } }) as never;
+  /** What holds the page's words in a window, each begun and ended as Claude Code says it. */
+  type Window = {
+    $: Parameters<TestBody>[0];
+    seen: ReturnType<typeof world>["seen"];
+  };
+  const HOLDS: Record<
+    string,
+    { begins: (w: Window) => unknown; ends: (w: Window) => unknown }
+  > = {
+    "a draft the person deletes": {
+      begins: ({ seen }) => (seen.draft = "half typed"),
+      ends: ({ $, seen }) => {
+        seen.draft = "";
+        return $.prompt.edit({
+          origin: COMPOSER,
+          text: "half typed",
+          cursor: 10,
+          start: 0,
+          end: 10,
+          inputText: "",
+        } as never);
+      },
+    },
+    "a draft the person clears": {
+      begins: ({ seen }) => (seen.draft = "half typed"),
+      ends: ({ $, seen }) => {
+        seen.draft = "";
+        return $.prompt.change(emptied("clear"));
+      },
+    },
+    "a draft the person undoes": {
+      begins: ({ seen }) => (seen.draft = "half typed"),
+      ends: ({ $, seen }) => {
+        seen.draft = "";
+        return $.prompt.change(emptied("undo"));
+      },
+    },
+    "a dialog": {
+      begins: async ({ $, seen }) => {
+        const open = { status: "waiting", waitingFor: "dialog open" } as const;
+        seen.state = open;
+        await $.session.state(open);
+      },
+      ends: ({ $, seen }) => {
+        seen.state = { status: "idle" };
+        return $.session.state({ status: "idle" });
+      },
+    },
+    "a dialog over a background agent": {
+      begins: async ({ $, seen }) => {
+        const open = { status: "waiting", waitingFor: "dialog open" } as const;
+        seen.state = open;
+        await $.session.state(open);
+      },
+      ends: ({ $, seen }) => {
+        seen.state = { status: "busy" };
+        return $.session.state({ status: "busy" });
+      },
+    },
+  };
+  for (const [what, { begins, ends }] of Object.entries(HOLDS))
+    test(`the page's words wait behind ${what}, and as that ends only those devcorner says still wait go in, at once`, async ($, on) => {
+      const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+        prompting(on),
+      );
+      const back = { key: "w1", text: "and the docs" };
+      const kept = { key: "w2", text: "and the tests" };
+      await begins({ $, seen });
+      seen.chatAnswer = {
+        status: 200,
+        body: { ok: true, words: [back, kept] },
+      };
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      expect(seen.submitted).toEqual([]);
+      // Taken back on the page, which tells an idle window nothing.
+      seen.chatAnswer = { status: 200, body: { ok: true, words: [kept] } };
+      const looks = seen.chats.length;
+      await ends({ $, seen });
+      await clock.advance(SUBMIT_BUSY_MS);
+      await flush(clock);
+      expect(seen.submitted).toEqual(["and the tests"]);
+      expect(seen.chats).toHaveLength(looks + 1);
+    });
+
+  test("the page's words that nothing holds go in from the answer that names them, and the next as their turn ends, with no request of their own", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true });
+    const words = [
+      { key: "w1", text: "and the docs" },
+      { key: "w2", text: "and the tests" },
+    ];
+    seen.chatAnswers.push({ status: 200, body: { ok: true, words } });
+    const before = seen.chats.length;
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the docs"]);
+    expect(seen.chats).toHaveLength(before + 1);
+    await $.turn.start({ text: "and the docs", turnId: "t1" });
+    await $.turn.complete(done("t1"));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the docs", "and the tests"]);
+    expect(posts(seen).filter((post) => post.turn === null)).toHaveLength(2);
+  });
+
+  test("the page's words wait for what the person entered to end, a shell line too, and are asked for then", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+      prompting(on),
+    );
+    seen.draft = "sleep 60";
+    seen.chatAnswer = WORDS;
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    const looks = seen.chats.length;
+    seen.draft = "";
+    await $.prompt.change(emptied("clear"));
+    seen.state = { status: "busy" };
+    await $.session.state({ status: "busy" });
+    await clock.advance(WAITING_MS);
+    await flush(clock);
+    expect(seen.chats).toHaveLength(looks);
+    seen.state = { status: "idle" };
+    await $.session.state({ status: "idle" });
+    await flush(clock);
+    expect(seen.submitted).toEqual(["and the docs"]);
+  });
+
+  for (const [what, answer, begins] of [
+    ["still wait begin their turn", null, true],
+    [
+      "were taken back meanwhile begin none",
+      { status: 200, body: { ok: true, words: [] } },
+      false,
+    ],
+    [
+      "are another window's by now begin none",
+      {
+        status: 409,
+        body: { error: "me-k3 moved.", code: "laptop-detached" },
+      },
+      false,
+    ],
+  ] as const)
+    test(`the page's words Claude Code kept behind something else that ${what}`, async ($, on) => {
+      const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+        on("classic.UserPromptSubmit", async () => ({})),
+      );
+      seen.chatAnswer = WORDS;
+      seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+      await flush(clock);
+      expect(seen.submitted).toEqual(["and the docs"]);
+      await clock.advance(WAITING_MS);
+      seen.chatAnswer = answer ?? WORDS;
+      const { block } = await $.classic.UserPromptSubmit({
+        prompt: "and the docs",
+      } as never);
+      expect(block === undefined).toBe(begins);
+    });
+
+  test("the page's words Claude Code kept begin no turn while devcorner does not say they still wait, and go in as they were once it does", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+      on("classic.UserPromptSubmit", async () => ({})),
+    );
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswer = WORDS;
+    await $.turn.complete({ ...done("t1"), answer: "Shall I deploy?" });
+    await flush(clock);
+    const [typed] = seen.submitted;
+    expect(typed).toMatch(/begins "Shall I deploy\?"[^]*\n\nand the docs$/);
+    await clock.advance(WAITING_MS);
+    seen.chatAnswer = { status: 503, body: {} };
+    const { block } = await $.classic.UserPromptSubmit({
+      prompt: typed,
+    } as never);
+    expect(block).toMatch(/once devcorner says/);
+    // Past the tries a look the page asked for is given.
+    for (let at = 0; at < 40; at++) {
+      await clock.advance(MIRROR_RETRY_MS);
+      await flush(clock);
+    }
+    expect(seen.submitted).toEqual([typed]);
+    seen.chatAnswer = WORDS;
+    for (let at = 0; at < 8; at++) {
+      await clock.advance(MIRROR_RETRY_MS);
+      await flush(clock);
+    }
+    expect(seen.submitted).toEqual([typed, typed]);
+  });
+
+  test("a shell line entered while the window looks for a draft holds the page's words as any other: taken back behind it, they never go in", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, { hold: true }, () =>
+      prompting(on),
+    );
+    seen.holdDraft = true;
+    seen.chatAnswer = WORDS;
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    // A shell line is entered there meanwhile.
+    await $.prompt.change(emptied("clear"));
+    await $.session.state({ status: "busy" });
+    seen.holdDraft = false;
+    seen.heldDraft.shift()!();
+    await flush(clock);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    await $.session.state({ status: "idle" });
+    await flush(clock);
+    expect(seen.submitted).toEqual([]);
+  });
+
+  test("the page's words join no turn from what the window kept of them: only from devcorner's answer to the ask at that step", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    seen.chatAnswers.push(WORDS);
+    await $.turn.start({ text: "work", turnId: "t1" });
+    await flush(clock);
+    const answer = seen.chatAnswer;
+    seen.chatAnswer = { status: 503, body: {} };
+    expect(await stepDone($, seen)).toBeUndefined();
+    seen.chatAnswer = answer;
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    expect(joinedWords(await stepDone($, seen))).toEqual([
+      expect.stringContaining("and the docs"),
+    ]);
+  });
+
+  test("a message taken back while its file is fetched is not typed", async ($, on) => {
+    const { clock, seen } = await mirrored($, on, {
+      hold: true,
+      home: "/Users/ann",
+    });
+    const files = [
+      { id: "dc-k3-a1", name: "shot.png", type: "image/png", size: 7 },
+    ];
+    seen.chatAnswers.push(
+      {
+        status: 200,
+        body: { ok: true, words: [{ key: "w1", text: "Fix that", files }] },
+      },
+      "held",
+    );
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    await clock.advance(WAITING_MS);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    seen.heldChats.shift()!({ status: 200, body: "PNG bytes" });
+    await flush(clock);
+    expect(seen.submitted).toEqual([]);
+  });
+
   test("a wake that entered since one was refused is the last: its message wakes the window once", async ($, on) => {
     const { clock, seen } = await mirrored($, on, { hold: true });
     seen.submitDropped =
@@ -12987,7 +13256,7 @@ describe("a window chat's mirror", () => {
     expect(liveText(line()).endsWith("✓ Authentication complete.\n\n```")).toBe(
       true,
     );
-    expect(seen.submitted).toEqual(["after"]);
+    expect(seen.submitted).toEqual([expect.stringMatching(/\n\nafter$/)]);
   });
 
   test("the page's Stop ends a running line at its next beat, with what it printed", async ($, on) => {
@@ -13776,9 +14045,14 @@ describe("a window chat's mirror", () => {
     );
 
   /** A window chat launched at Fast whose last reply was served at it. */
-  const atFast = async ($: Parameters<TestBody>[0], on: On) => {
+  const atFast = async (
+    $: Parameters<TestBody>[0],
+    on: On,
+    options: { hold?: boolean } = {},
+  ) => {
     const window = commands(on);
     const w = await mirrored($, on, {
+      ...options,
       env: {
         DEVCORNER_LAUNCH_SPEED: "fast",
         DEVCORNER_LAUNCH_SPEED_AT: "990000",
@@ -13789,6 +14063,7 @@ describe("a window chat's mirror", () => {
     w.seen.files.set(path, replyLine("fast", { timestamp: BEFORE }));
     return { ...w, window, path };
   };
+  const PUSH = { key: "w1", text: "push it" };
   /** The turns the window began of its own, as the chat keeps them. */
   const ownActs = (seen: { chats: Record<string, unknown>[] }) =>
     parts(seen).filter(
@@ -13917,6 +14192,40 @@ describe("a window chat's mirror", () => {
     expect(ownActs(seen)).toHaveLength(1);
   });
 
+  test("the page's words go in once after a /fast off that did not take, which runs again only after a later turn", async ($, on) => {
+    const { clock, seen, window } = await atFast($, on, { hold: true });
+    window.answers.fast = { text: "Couldn't change fast mode. Try again." };
+    // Every post is answered with Standard, as while the choice is Standard.
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, speed: "standard", words: [PUSH] },
+    };
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["push it"]);
+    expect(window.ran).toHaveLength(1);
+  });
+
+  test("a Fast typed in the window outlasts the Standard its page's words come with", async ($, on) => {
+    const { clock, seen, window, path } = await atFast($, on, { hold: true });
+    seen.files.set(
+      path,
+      [
+        replyLine("fast", { timestamp: BEFORE }),
+        fastLine("on", 1_000_000),
+        outLine("Fast mode ON", 1_000_000),
+      ].join("\n"),
+    );
+    seen.chatAnswer = {
+      status: 200,
+      body: { ok: true, speed: "standard", words: [PUSH] },
+    };
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.submitted).toEqual(["push it"]);
+    expect(window.ran).toEqual([]);
+  });
+
   test("a /fast off Claude Code did not do is no ask: it runs again at a later post's answer, never at once", async ($, on) => {
     const { clock, seen, stored, window } = await atFast($, on);
     window.answers.fast = { text: "Couldn't change fast mode. Try again." };
@@ -13991,6 +14300,33 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     expect(window.ran).toEqual([]);
     expect(ownActs(seen)).toEqual([]);
+  });
+
+  test("a Standard told to an ask that went ahead of the post saying a Fast typed in the window is not run", async ($, on) => {
+    const { clock, seen, window, path } = await atFast($, on, { hold: true });
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    seen.files.set(
+      path,
+      [
+        replyLine("fast", { timestamp: BEFORE }),
+        fastLine("on", 1_000_000),
+        outLine("Fast mode ON", 1_000_000),
+      ].join("\n"),
+    );
+    // The turn's end, which says it, does not get through.
+    seen.chatAnswers.push({ status: 503, body: {} });
+    await $.turn.complete({ ...done("t1"), answer: "Done." });
+    await flush(clock);
+    const before = seen.chats.length;
+    seen.chatAnswers.push({
+      status: 200,
+      body: { ok: true, speed: "standard" },
+    });
+    seen.held.pop()!(JSON.stringify({ chat: "me-k3" }));
+    await flush(clock);
+    expect(seen.chats.slice(before)).toMatchObject([{ turn: null, post: 0 }]);
+    expect(window.ran).toEqual([]);
   });
 
   test("a marketplace's update from the page runs only for a marketplace the window has, and says what Claude Code answered", async ($, on) => {
@@ -16865,6 +17201,22 @@ describe("a window chat's mirror", () => {
       "clear",
     ],
     [
+      "prompt.change",
+      ($) => $.prompt.change({ text: "", origin: { kind: "undo" } } as never),
+    ],
+    [
+      "prompt.edit",
+      ($) =>
+        $.prompt.edit({
+          origin: COMPOSER,
+          text: "a",
+          cursor: 1,
+          start: 0,
+          end: 1,
+          inputText: "",
+        } as never),
+    ],
+    [
       "prompt.submit",
       ($) =>
         $.prompt.submit({
@@ -16971,6 +17323,7 @@ describe("a window chat's mirror", () => {
       for (const event of [
         "session.state",
         "prompt.change",
+        "prompt.edit",
         "prompt.attachment",
       ])
         (on as Function)(event, async (_$: unknown, e: unknown) => e);
@@ -17261,6 +17614,33 @@ describe("a window chat's mirror", () => {
           (c.begin as { images: { name: string }[] } | undefined)?.images ?? [],
       ),
     ).toMatchObject([{ name: "shot.png" }]);
+  });
+
+  test("a prompt whose chat moved as its turn began is put back once", async ($, on) => {
+    ending(on);
+    const { filled } = sending($, on);
+    const { clock, seen, clear } = await chatting($, on);
+    // The conversation's own ask for its chat, and the turn's, which waits on it.
+    seen.chatAnswers.push("held", "held");
+    await clear($, "conversation-3");
+    await flush(clock);
+    const text = "one more thing";
+    await $.prompt.submit({ text, origin: COMPOSER, wait: false } as never);
+    // The chat is back while the turn waits for it, and its first post is
+    // refused: its person moved the chat meanwhile.
+    const begun = typedTurn($, { text, turnId: "t1" });
+    await flush(clock);
+    seen.chatAnswer = STOPPED_CHAT;
+    seen.heldChats.shift()!(OPENED);
+    await flush(clock);
+    expect(seen.toasts.at(-1)).toContain("moved to Studio");
+    seen.heldChats.shift()!(STOPPED_CHAT);
+    await begun;
+    await flush(clock);
+    await $.turn.complete({ ...done("t1"), isAborted: true });
+    await clock.advance(1_000);
+    await flush(clock);
+    expect(filled).toEqual([[text, "append"]]);
   });
 
   test("a chat devcorner gives to another window takes nothing of the turns that waited for it", async ($, on) => {
@@ -17644,7 +18024,9 @@ describe("a window chat's mirror", () => {
       await $.turn.start({ text: "go on", turnId: "t2" });
       await $.turn.complete({ ...done("t2"), answer: "Done." });
       await flush(clock);
-      expect(seen.submitted).toEqual(["and the tests"]);
+      expect(seen.submitted).toEqual([
+        expect.stringMatching(/begins "Done\."[^]*\n\nand the tests$/),
+      ]);
     });
 
   test("a turn that ends as the copy a reload loads begins leaves the posts an earlier one could not send ahead of it", async ($, on) => {
@@ -21880,6 +22262,35 @@ describe("a window chat's mirror", () => {
     });
     await batch();
     expect(replies("t3")).toEqual([]);
+  });
+
+  test("a message taken back behind the note of a move leaves the note, which goes alone", async ($, on) => {
+    on("classic.UserPromptSubmit", async () => ({}));
+    const { seen, clock } = await heldTurn($, on);
+    seen.chatAnswers.push({
+      status: 200,
+      body: {
+        ok: true,
+        background: "toolu_1",
+        words: [{ key: "w1", text: "and add a health check" }],
+      },
+    });
+    await clock.advance(MIRROR_BEAT_MS);
+    await flush(clock);
+    await $.turn.complete({
+      ...done("t1"),
+      isAborted: true,
+      reason: "aborted",
+    });
+    await flush(clock);
+    expect(seen.submitted).toHaveLength(1);
+    await clock.advance(WAITING_MS);
+    seen.chatAnswer = { status: 200, body: { ok: true, words: [] } };
+    await $.classic.UserPromptSubmit({ prompt: seen.submitted[0]! } as never);
+    await flush(clock);
+    expect(seen.submitted.slice(1)).toEqual([
+      backgroundNote({ labels: ["pnpm dev"], tasks: [] }, false),
+    ]);
   });
 
   test("with no words waiting, the note alone tells the model to carry on, kept on the page as the harness's line", async ($, on) => {

@@ -2,6 +2,11 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.131.0 — 2026-12-28
+
+- A message you take back on a chat's page no longer reaches Claude after it waited in the window, behind a draft, a dialog such as /config, a shell line or a reply. The window asks devcorner what still waits, and types only that. One taken back just as it is on its way there can still go in.
+- A message still waiting goes in as soon as you clear the prompt or close the dialog, not up to 15 seconds later.
+
 ## 0.130.0 — 2026-12-28
 
 - A very slow or stalled connection no longer makes Claude Code turn the plugin off. No hook waits on devcorner longer than about 3 seconds, and the prompt is free again as soon.
