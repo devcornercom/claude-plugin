@@ -157,6 +157,7 @@ import {
   cutOffIds,
   handOverToast,
   isWakePrompt,
+  leftThere,
   nextStep,
   noticeToast,
   wakePrompt,
@@ -5671,6 +5672,31 @@ describe("a wake is owed by its message's delivery alone", () => {
     '<task-notification><summary>Background command "Wait" completed</summary></task-notification>';
   const STEP = { index: 0, model: "claude-opus-5-5", messageCount: 1 };
 
+  test("a message handed over again after Claude Code was killed in the turn that had it, and left it, says so to the model, whatever prompt it comes with", async ($, on) => {
+    const { clock, seen } = world(on);
+    const hook = handing(on);
+    hook.hands = "dc-m3";
+    const [handed] = (await $.classic.UserPromptSubmit({ prompt: WAKE() }))
+      .additionalContext!;
+    seen.rows = [
+      { role: "user", text: `${handed}\n${WAKE()}` },
+      { role: "assistant", text: "No response requested." },
+    ];
+    await $.session.start(START);
+    await flush(clock);
+    const again = await $.classic.UserPromptSubmit({ prompt: "Go on" });
+    expect(again.additionalContext).toEqual([
+      handed,
+      expect.stringMatching(
+        /^\[Claude Code ended unexpectedly in a turn that was handed dc-m3 before.* check whether it was done\.\]$/,
+      ),
+    ]);
+    hook.hands = "dc-m4";
+    expect(
+      (await $.classic.UserPromptSubmit({ prompt: "Go on" })).additionalContext,
+    ).toHaveLength(1);
+  });
+
   test("one whose message went to the turn that began before it begins none of its own", async ($, on) => {
     const { clock, seen } = world(on, { hold: true });
     const hook = handing(on);
@@ -5936,6 +5962,35 @@ describe("a wake is owed by its message's delivery alone", () => {
         },
       ]),
     ).toEqual(["dc-m3", "dc-m4"]);
+  });
+
+  test("a session killed as it answered a message handed over at a turn's end gives it back once it came back idle, and not while it goes on by itself", async ($, on) => {
+    on("classic.SessionStart", async () => ({}));
+    const { clock, seen } = world(on);
+    seen.rows = [
+      { role: "user", text: "earlier" },
+      { role: "assistant", text: "Done." },
+      {
+        role: "user",
+        text: `<system-reminder>\ndevcorner: 1 new message for dc-s7 (dc-m3).\n<devcorner-message id="dc-m3" kind="chat" from="dc-s4" sent="just now" reply="none">\nRebase.\n</devcorner-message>\n</system-reminder>`,
+      },
+    ];
+    await $.classic.SessionStart({ source: "resume" } as never);
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.unread).toEqual([]);
+    await clock.advance(20_000);
+    await flush(clock);
+    expect(seen.unread).toEqual([
+      { session: "conversation-1", messages: ["dc-m3"], asks: [] },
+    ]);
+    seen.unread = [];
+    await $.classic.SessionStart({ source: "resume" } as never);
+    await $.session.start(START);
+    await $.turn.start({ text: "", turnId: "t2" });
+    await clock.advance(20_000);
+    await flush(clock);
+    expect(seen.unread).toEqual([]);
   });
 });
 
@@ -11182,6 +11237,7 @@ describe("a window chat's mirror", () => {
       begin: {
         from: "harness",
         text: "Claude Code restarted and goes on with the work",
+        goesOn: true,
       },
     });
     seen.chunks = [{ kind: "text", index: 0, text: "Going on." }];
@@ -11190,6 +11246,63 @@ describe("a window chat's mirror", () => {
     // Left out for good once a request went without them.
     expect(stored.has(joined)).toBe(false);
     expect(await row()).toBeNull();
+  });
+
+  test("a window whose Claude Code restarted and left the turn it was killed in says so as it takes its chat back, and one whose last turn was answered does not", async ($, on) => {
+    on("classic.SessionStart", async () => ({}));
+    const { clock, seen } = world(on, {
+      store: { "laptopChat:conversation-1": "me-k3" },
+    });
+    seen.rows = [
+      { role: "user", text: "Fix the cart" },
+      { role: "assistant", text: "No response requested." },
+      {
+        role: "user",
+        text: "<system-reminder>\nNote from the devcorner plugin\n</system-reminder>",
+      },
+      { role: "user", text: "SessionStart hook additional context: devcorner" },
+    ];
+    seen.chatAnswers.push(OPENED);
+    await $.classic.SessionStart({ source: "resume" } as never);
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.chats[0]).toMatchObject({
+      hook_event_name: "ChatOpen",
+      thread: "me-k3",
+      rejoin: true,
+      left: true,
+    });
+    expect(
+      leftThere([
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "No response requested." }],
+        },
+        { role: "user", content: [{ type: "text", text: "Fix the cart" }] },
+        { role: "assistant", content: [{ type: "text", text: "Fixed." }] },
+      ]),
+    ).toBe(false);
+    // Left once, handed its message again and killed again: Claude Code goes
+    // on with that turn, so nothing of either is left there.
+    const fence = `<system-reminder>\ndevcorner: 1 new message for dc-s7 (dc-m3).\n</system-reminder>`;
+    const again = [
+      { role: "user", content: [{ type: "text", text: `${fence}\nRebase` }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "No response requested." }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: fence },
+          { type: "text", text: "Rebase" },
+          { type: "text", text: "Continue from where you left off." },
+        ],
+      },
+    ];
+    expect(leftThere(again)).toBe(false);
+    expect(cutOffIds(again)).toEqual([]);
+    expect(cutOffIds(again.slice(0, 2))).toEqual(["dc-m3"]);
   });
 
   test("a message sent before the reply it came during is typed in marked as such, quoting it", async ($, on) => {

@@ -352,6 +352,8 @@ export function chatRejoinEvent(e: {
   thread: string;
   bound: ChatBound;
   windowKept: boolean;
+  /** Whether Claude Code restarted and left its last turn where it was cut off (`leftThere`), whose words from the page devcorner sends again. */
+  left: boolean;
   runsOn: unknown;
   commands: unknown;
   where: ChatWhere;
@@ -367,6 +369,7 @@ export function chatRejoinEvent(e: {
     // Named by this window's own memory, not this session's store: a chat
     // an older plugin bound with no window key is still this window's.
     ...(e.windowKept ? { windowKept: true } : {}),
+    ...(e.left ? { left: true } : {}),
     runsOn: e.runsOn,
     commands: e.commands,
     ...e.where,

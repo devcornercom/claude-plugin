@@ -2,6 +2,12 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.132.0 — 2026-12-29
+
+- A message sent from a chat's page is answered though Claude Code crashes, or is killed for memory, while it answers. A window that comes back and leaves the turn says so, and devcorner hands it the message again, once, with a line telling Claude that it was cut off.
+- A message from another session or chat that was cut off so wakes the window again.
+- It works with the devcorner program 0.6.29 on the machine.
+
 ## 0.131.0 — 2026-12-28
 
 - A message you take back on a chat's page no longer reaches Claude after it waited in the window, behind a draft, a dialog such as /config, a shell line or a reply. The window asks devcorner what still waits, and types only that. One taken back just as it is on its way there can still go in.

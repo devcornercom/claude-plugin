@@ -140,7 +140,9 @@ import type { WokenStatus } from "./wakes";
 import {
   IDLE_MS,
   WAITING_MS,
+  cutMailLine,
   cutOffIds,
+  leftThere,
   handOverLine,
   handOverToast,
   handedIds,
@@ -2155,6 +2157,9 @@ let untold = 0;
 const askTaken = new Set<string>();
 /** The most messages, and the most asks, one `Unread` names, as devcorner reads them (`MAX_LOST_ASKS` in src/mcp/handler.ts). */
 const UNREAD_TOLD = 20;
+
+/** The messages this window's Claude Code was handed in a turn it was killed in and left (`leftUnread`): handed over again, the model is told so (`cutMailLine`). */
+const cutMail = new Set<string>();
 
 /** The messages a turn of `conversation` was handed and its model never read, given back before the next Status. */
 function owesUnread(conversation: string, messages: readonly string[]): void {
@@ -6065,6 +6070,8 @@ interface Mirror {
     took: string[];
     /** The images pasted with words typed in the window (`pastedImages`); none for any other beginning. */
     images: WindowImage[];
+    /** That it is no message's: Claude Code goes on by itself with the turn its process was cut off in (`RESTARTED_LINE`). */
+    goesOn?: true;
     /**
      * Each message, in order, where the turn began with several (`beginOf`).
      * The fields beside it say them all as one, for a devcorner that knows
@@ -8002,6 +8009,7 @@ interface Begun {
   from: "window" | "page" | "wake" | "harness";
   took: string[];
   images: WindowImage[];
+  goesOn?: true;
 }
 
 /** One of several messages of a turn's beginning as its post says it (`Mirror.begin`): `images` is how many of the beginning's are its own, the next ones in the messages' order. */
@@ -15648,6 +15656,26 @@ async function passedOn(
 }
 
 /**
+ * Whether Claude Code came back and left the conversation's last turn where
+ * it was cut off (`leftThere`), with none begun since. Its chat's rejoin says
+ * so, before any later turn can be told to that chat, so devcorner never
+ * takes another turn for it.
+ */
+async function leftHere($: Engine, of: Stay): Promise<boolean> {
+  if (of.reloaded) return false;
+  try {
+    const rows = await $.session.messages({ as: "api" });
+    return leftThere(rows) && (await read($, turn)) === null;
+  } catch (error) {
+    $.ui.log(
+      `devcorner could not read whether this conversation left its last turn: ${errorText(error)}`,
+      { to: "debug" },
+    );
+    return false;
+  }
+}
+
+/**
  * What a rejoin of chat `thread` says, with what its opening then keeps:
  * what the window runs on and where it works now, which a resume may have
  * changed (`--model`, a worktree), so the chat's head says them from the
@@ -15670,6 +15698,7 @@ async function rejoinAsk(
     runsOn: await windowModel($),
     commands,
     where: await windowWhere($),
+    left: await leftHere($, of),
   };
   const { background, agent } = await reading;
   return {
@@ -16022,16 +16051,34 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   });
 }
 
+/** How long a session that came back is left to go on with a turn by itself before it counts as idle: Claude Code begins that turn about 2 s after the start's hooks. */
+const COMES_BACK_MS = 20_000;
+
 /**
  * What the conversation of the stay `of` was handed in a turn cut off with
  * its window before the model's first word (`cutOffIds`) is unread: it came
- * back idle, with nobody acting on it.
+ * back idle, with nobody acting on it. What the page's words began so, its
+ * chat's rejoin says (`leftHere`).
  */
 async function leftUnread($: Engine, of: Stay): Promise<void> {
   if (of.reloaded) return;
   try {
     const rows = await $.session.messages({ as: "api" });
-    owesUnread(of.conversation ?? (await $.session.id()), cutOffIds(rows));
+    const conversation = of.conversation ?? (await $.session.id());
+    const left = (ids: readonly string[]) => {
+      for (const id of ids) cutMail.add(id);
+      owesUnread(conversation, ids);
+    };
+    left(cutOffIds(rows));
+    // A turn a message handed over at its end carried on is left without a
+    // word of Claude Code's: only that none begins says so.
+    const carried = cutOffIds(rows, true);
+    if (carried.length > 0 && !leftThere(rows))
+      $.clock.after(COMES_BACK_MS, async () => {
+        if (of !== stay || !resumed || (await superseded($))) return;
+        left(carried);
+        if (await giveBack($)) void ask($, undefined, true);
+      });
   } catch (error) {
     $.ui.log(
       `devcorner could not read what this conversation left unread: ${errorText(error)}`,
@@ -17705,9 +17752,13 @@ export const register: Register = (on) => {
     // call of devcorner, whose `check` then gives it.
     void giveBack($);
     // One queued behind a turn is read after it, not by it.
-    if ((await read($, turn)) === null)
-      promptHanded.push(...given.flatMap(handedIds));
-    return toastHandOvers($, ran);
+    const handed = given.flatMap(handedIds);
+    if ((await read($, turn)) === null) promptHanded.push(...handed);
+    toastHandOvers($, ran);
+    const cut = handed.filter((id) => cutMail.has(id));
+    return cut.length === 0
+      ? ran
+      : { ...ran, additionalContext: [...given, cutMailLine(cut)] };
   });
   // A window that mirrors a window chat is told again where its replies are
   // read after each compaction, which Claude Code follows with a
@@ -18277,7 +18328,7 @@ export const register: Register = (on) => {
               : turnWords(text, seen);
         // Only the person's own words typed here carry what they pasted.
         const images = words.from === "window" ? (seen?.images ?? []) : [];
-        return { ...words, took: [], images };
+        return { ...words, took: [], images, ...(goesOn && { goesOn }) };
       });
       resumed = false;
       turnSent = sent.length === 0 ? null : { turn: e.turnId, sent };

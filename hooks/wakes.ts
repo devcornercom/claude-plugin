@@ -324,34 +324,79 @@ export function handedIds(text: string): string[] {
  */
 const LEFT_THERE = "No response requested.";
 
+/** A conversation as its next request sends it (`$.session.messages`). */
+type Rows = readonly {
+  role: string;
+  content: readonly { type: string; text?: unknown }[];
+}[];
+
+/** What a row of the model's says or calls; what it thought is no word. */
+const wordsIn = ({ content }: Rows[number]) =>
+  content.filter(({ type }) => !type.includes("thinking"));
+
+/** Whether a row's words are Claude Code's own of a turn it leaves (`LEFT_THERE`). */
+const leaves = (said: Rows[number]["content"]): boolean =>
+  said.length === 1 && String(said[0]!.text ?? "").trim() === LEFT_THERE;
+
+/** What Claude Code writes beside a prompt or with none, whole: a hook's context and a plugin's note between its tags, and a start's own context, which stands alone. */
+const BESIDE =
+  /<system-reminder>.*?<\/system-reminder>|^\s*SessionStart hook additional context:.*/gs;
+
+/**
+ * Whether Claude Code left the last turn of `rows` where it was cut off, as a
+ * session started again (`LEFT_THERE`). Not one a prompt follows, as the
+ * message sent again after such a turn does: that is of the turn before, and
+ * where the later one is cut off too, Claude Code goes on with it by itself.
+ */
+export function leftThere(rows: Rows): boolean {
+  const at = rows.findLastIndex(
+    (row) => row.role === "assistant" && wordsIn(row).length > 0,
+  );
+  const besides = ({ role, content }: Rows[number]) =>
+    role === "system" ||
+    content.every(
+      ({ text }) =>
+        String(text ?? "")
+          .replace(BESIDE, "")
+          .trim() === "",
+    );
+  return (
+    at !== -1 && leaves(wordsIn(rows[at]!)) && rows.slice(at + 1).every(besides)
+  );
+}
+
 /**
  * The messages a conversation was handed in a turn cut off before its model's
  * first word, by id, once its session came back idle: those between the
- * model's last word or tool call in `rows`, the conversation as its next
- * request sends it, and Claude Code's own (`LEFT_THERE`). What the model
- * thought is no word. None where that turn goes on.
+ * model's last word or tool call in `rows` and Claude Code's own
+ * (`LEFT_THERE`). None where that turn goes on. Claude Code writes no word
+ * of one cut off behind a turn's end, as a message handed over there begins
+ * no prompt: with `idle`, the session known to have come back so, those
+ * after the model's last word are such a turn's too.
  */
-export function cutOffIds(
-  rows: readonly {
-    role: string;
-    content: readonly { type: string; text?: unknown }[];
-  }[],
-): string[] {
-  let left = false;
+export function cutOffIds(rows: Rows, idle = false): string[] {
+  if (!idle && !leftThere(rows)) return [];
+  let left = idle;
   const ids: string[] = [];
-  for (const { role, content } of [...rows].reverse()) {
-    const texts = content.flatMap(({ text }) =>
-      typeof text === "string" ? [text] : [],
-    );
-    if (role === "assistant") {
-      const said = content.filter(({ type }) => !type.includes("thinking"));
+  for (const row of [...rows].reverse()) {
+    if (row.role === "assistant") {
+      const said = wordsIn(row);
       if (said.length === 0) continue;
-      if (said.length !== 1 || texts[0]?.trim() !== LEFT_THERE) break;
+      if (!leaves(said)) break;
       left = true;
-    } else if (left) ids.push(...texts.flatMap(handedIds));
+    } else if (left)
+      ids.push(
+        ...row.content.flatMap(({ text }) =>
+          typeof text === "string" ? handedIds(text) : [],
+        ),
+      );
   }
   return ids;
 }
+
+/** What the model reads beside messages handed over again whose turn before was cut off with its Claude Code (`cutOffIds`), as beside a page message sent again so (`CUT_LINE`, src/hub/cut-turns.ts). */
+export const cutMailLine = (ids: readonly string[]): string =>
+  `[Claude Code ended unexpectedly in a turn that was handed ${ids.join(", ")} before, and restarted. Commands it ran then may have finished or may still be running, and may not show in this conversation. Before you repeat one that changes something, check whether it was done.]`;
 
 /**
  * What a hand-over says: its lines that name the messages and the work sent,
