@@ -25,6 +25,9 @@
 //
 // Lines it prints:
 //   {"connected": 2}              its sockets are open
+//   {"connected": 1, "missing": 1}  one was refused as it opened: the others
+//                                 hear, and it asks for them all again, a
+//                                 few times (MISSING_TRIES)
 //   {"frame": {"wake": ..., ...}} a frame a socket was sent
 //   {"down": "closed", "retry": ms}  it lost them, and tries again in ms
 //   {"end": "refused"}            it stops (refused, gone, unsupported, or
@@ -44,6 +47,15 @@ const FIRST_RETRY_MS = 1_000;
  * bounds how late a wake is told once devcorner is back.
  */
 const MAX_RETRY_MS = 60_000;
+/**
+ * How many times in a row the sockets are asked for again because one was
+ * refused while the others hear, each after twice the wait before, half a
+ * minute in all: long enough for a store that restarts. After that a refused
+ * one costs nothing more. The sockets are asked for again when the others
+ * close or a `{claim}` comes, which the first wake that finds no socket sends
+ * (`Hub.tellUnheard`).
+ */
+const MISSING_TRIES = 5;
 /** A connection that stayed up this long resets the wait. */
 const STEADY_MS = 30_000;
 /** How long devcorner may take to answer `Listen` or open a socket. */
@@ -154,6 +166,8 @@ async function main() {
       if (!over()) process.exit(0);
     }, 100);
   let failures = 0;
+  /** How many times the sockets were asked for again for one that was missing, since all of them last opened (`hold`). */
+  let missed = 0;
 
   for (;;) {
     // Before each Listen too: one posted for a window that is gone would
@@ -167,8 +181,9 @@ async function main() {
     if (typeof why === "number") {
       // devcorner is updating: as long as it said.
       wait = why;
-    } else if (why === "claim") {
-      // The session the window works as changed: its sockets, at once.
+    } else if (why === "claim" || why === "missing") {
+      // The session the window works as changed, or a socket that was
+      // missing has had its wait while the others heard: at once.
       wait = 0;
     } else {
       failures += 1;
@@ -222,7 +237,7 @@ async function main() {
   /**
    * Asks for tickets, opens a socket with each, and holds them until one
    * closes or falls silent: answers why it stopped ("closed", "silent",
-   * "claim", "failed"), or how long devcorner asked to be left (updating).
+   * "claim", "missing", "failed"), or how long devcorner asked to be left (updating).
    * Ends the helper where devcorner refuses it.
    */
   async function connectOnce() {
@@ -273,10 +288,14 @@ async function main() {
 
   /**
    * Holds a socket with each address until one that opened closes or falls
-   * silent. One refused as it opens (a session that is not live) is left
-   * out, as a held request leaves it, and the others hold; none opened is a
-   * failure, and so is the first alone, the conversation's, while the window
-   * mirrors a chat: only that one keeps the chat online and hears its page.
+   * silent. While one is missing, refused as it opened, the others hear, and
+   * all are asked for again after a wait that doubles each time ("missing"),
+   * MISSING_TRIES times until all open: devcorner gives no address for a
+   * session nothing would wake, so one it gave and refused was refused for a
+   * moment, as by a store that restarts, and its mail would find no window
+   * until something else closed the others. None opened is a failure, and so is the first refused, the
+   * conversation's, while the window mirrors a chat: only that one keeps the
+   * chat online and hears its page.
    */
   function hold(urls) {
     return new Promise((done) => {
@@ -288,11 +307,13 @@ async function main() {
       const made = [];
       let settled = 0;
       let over = false;
+      let again;
       const finish = (why) => {
         if (over) return;
         over = true;
         clearInterval(ticker);
         clearTimeout(opening);
+        clearTimeout(again);
         for (const ws of made) {
           try {
             ws.close(1000, "done");
@@ -307,8 +328,17 @@ async function main() {
       const opened = () => {
         if (++settled < urls.length) return;
         clearTimeout(opening);
-        if (sockets.size === 0) finish("failed");
-        else print({ connected: sockets.size });
+        if (sockets.size === 0) return finish("failed");
+        const missing = urls.length - sockets.size;
+        print({ connected: sockets.size, ...(missing > 0 ? { missing } : {}) });
+        if (missing === 0) {
+          missed = 0;
+          return;
+        }
+        if (missed === MISSING_TRIES) return;
+        const wait = FIRST_RETRY_MS * 2 ** missed;
+        missed += 1;
+        again = setTimeout(() => finish("missing"), spread(wait));
       };
       const opening = setTimeout(() => finish("failed"), ASK_MS);
       const ticker = setInterval(() => {

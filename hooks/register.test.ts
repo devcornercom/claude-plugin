@@ -42,6 +42,8 @@ import {
   pasteWritten,
   pastesText,
   HOLD_MS,
+  LISTEN_READY_MS,
+  LISTEN_SILENT_MS,
   QUICK_MAX,
   SEND_USAGE,
   ASK_USAGE,
@@ -607,6 +609,8 @@ function world(
      * token it begins a sign-in itself. Unless told, it ran before.
      */
     firstRun?: boolean;
+    /** A key of the plugin's store whose first read fails. */
+    unread?: string;
     /**
      * What `node --version` prints on Claude Code's PATH: with
      * one, the window's helper is spawned (`seen.listens`) and prints the
@@ -645,7 +649,14 @@ function world(
       ...options.store,
     }),
   );
-  on("store.get", async (_$, e) => ({ value: stored.get(e.key) }));
+  let unread = options.unread;
+  on("store.get", async (_$, e) => {
+    if (unread !== undefined && e.key === unread) {
+      unread = undefined;
+      throw new Error("the store could not be read");
+    }
+    return { value: stored.get(e.key) };
+  });
   on("store.set", async (_$, e) => {
     await seen.storing?.(e.key);
     stored.set(e.key, e.value);
@@ -674,6 +685,7 @@ function world(
       seen.envFails.splice(at, 1);
       throw new Error(`${e.name} was not read`);
     }
+    if (seen.envHangs.has(e.name)) await new Promise<void>(() => {});
     return { value: variables[e.name] };
   });
   const seen = {
@@ -683,6 +695,8 @@ function world(
     rows: null as { role: "user" | "assistant"; text: string }[] | null,
     /** Variables whose next read fails, once each (dc-t577). */
     envFails: [] as string[],
+    /** Variables whose reads never end while they are named here. */
+    envHangs: new Set<string>(),
     asks: 0,
     /** The id of the conversation the window runs, which a `/clear` changes. */
     conversation: "conversation-1",
@@ -2897,9 +2911,20 @@ describe("the window's own sockets", () => {
       kind: "end",
       why: "refused",
     });
-    expect(readListenLine('{"connected":2}')).toEqual({ kind: "connected" });
+    expect(readListenLine('{"connected":2}')).toEqual({
+      kind: "connected",
+      open: 2,
+      missing: 0,
+    });
+    expect(readListenLine('{"connected":1,"missing":1}')).toEqual({
+      kind: "connected",
+      open: 1,
+      missing: 1,
+    });
     expect(readListenLine('{"down":"closed","retry":1000}')).toEqual({
       kind: "down",
+      why: "closed",
+      retry: 1_000,
     });
     expect(readListenLine('{"frame":{"wake":"me-h1","id":"me-m7"}}')).toEqual({
       kind: "frame",
@@ -2950,6 +2975,84 @@ describe("the window's own sockets", () => {
       expect.objectContaining({ delivery: "no-node" }),
     ]);
   });
+
+  for (const [how, breaks] of [
+    ["fails", "HOME"],
+    ["never ends", null],
+  ] as const)
+    test(`a read the helper's start waits on that ${how} leaves the window to the held request, which starts one again later`, async ($, on) => {
+      let broken = true;
+      const { clock, seen } = world(on, {
+        node: "v24.7.0",
+        hold: true,
+        home: "/home/ann",
+        beforeVersion: () => {
+          if (!broken) return undefined;
+          if (breaks === null) return new Promise<void>(() => {});
+          // The next read of it is the one of this computer's id.
+          seen.envFails.push(breaks);
+          return undefined;
+        },
+      });
+      seen.listenSays = () => {};
+      await $.session.start(START);
+      await flush(clock);
+      await clock.advance(LISTEN_READY_MS);
+      await flush(clock);
+      expect(seen.listens).toHaveLength(0);
+      expect(seen.waitBodies).toHaveLength(1);
+      broken = false;
+      await clock.advance(WAIT_RETRY_MS);
+      seen.held.shift()!("{}");
+      await flush(clock);
+      expect(seen.listens).toHaveLength(1);
+      expect(seen.waitBodies).toHaveLength(1);
+    });
+
+  test("a read the held request waits on that never ends is given up, and the next one hears", async ($, on) => {
+    const { clock, seen } = world(on, {
+      node: "v24.7.0",
+      hold: true,
+      // Read by the helper's start after the token, which the held request
+      // then reads again.
+      beforeVersion: () => {
+        seen.envHangs.add("DEVCORNER_TOKEN");
+        return new Promise<void>(() => {});
+      },
+    });
+    await $.session.start(START);
+    await flush(clock);
+    await clock.advance(LISTEN_READY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(0);
+    seen.envHangs.clear();
+    await clock.advance(LISTEN_READY_MS);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(1);
+  });
+
+  for (const [when, lines, silent] of [
+    ["as it starts", [], LISTEN_SILENT_MS],
+    [
+      "after it lost its sockets",
+      [{ connected: 2 }, { down: "closed", retry: 60_000 }],
+      60_000 + LISTEN_SILENT_MS,
+    ],
+  ] as const)
+    test(`a helper that says nothing ${when} is taken as stuck within two minutes, and the held request hears`, async ($, on) => {
+      expect(silent).toBeLessThan(2 * 60_000);
+      const { clock, seen } = world(on, { node: "v24.7.0", hold: true });
+      seen.listenLines = [...lines];
+      seen.listenSays = () => {};
+      await $.session.start(START);
+      await flush(clock);
+      await clock.advance(silent - 1);
+      await flush(clock);
+      expect(seen.waitBodies).toHaveLength(0);
+      await clock.advance(1);
+      await flush(clock);
+      expect(seen.waitBodies).toHaveLength(1);
+    });
 
   test("a node older than 22 is no node for the helper", async ($, on) => {
     const { clock, seen } = world(on, { node: "v20.11.0", hold: true });
@@ -8202,6 +8305,8 @@ describe("a window chat's mirror", () => {
       background?: boolean;
       terminal?: Record<string, string>;
       env?: Record<string, string>;
+      store?: Record<string, unknown>;
+      unread?: string;
     } = {},
     // What else a test registers beneath the plugin, before it starts.
     beneath: (seen: ReturnType<typeof world>["seen"]) => void = () => {},
@@ -18613,11 +18718,16 @@ describe("a window chat's mirror", () => {
   });
 
   /** A window back in its chat, mirroring it on its own sockets, which stay open and print what `say` gives. */
-  const listening = async ($: Parameters<TestBody>[0], on: On) => {
+  const listening = async (
+    $: Parameters<TestBody>[0],
+    on: On,
+    options: { home?: string } = {},
+  ) => {
     const { clock, seen } = world(on, {
       node: "v24.7.0",
       hold: true,
       store: { "laptopChat:conversation-1": "me-k3" },
+      ...options,
     });
     seen.listenLines = [{ connected: 1 }];
     seen.listenSays = () => {};
@@ -18695,6 +18805,33 @@ describe("a window chat's mirror", () => {
     await clock.advance(40_000);
     await flush(clock);
     expect(seen.waitBodies).toHaveLength(1);
+  });
+
+  test("the trail keeps each change of the window's sockets and each frame they are sent, a wake and a claim too", async ($, on) => {
+    const { clock, seen, say } = await listening($, on, {
+      home: "/Users/ann",
+    });
+    await say({ frame: { wake: "dc-s7", id: "dc-m1" } });
+    await say({ frame: { claim: "me-h3" } });
+    await say({ down: "claim", retry: 0 });
+    await say({ connected: 1, missing: 1 });
+    await say({ end: "refused" });
+    await clock.advance(1_000);
+    await flush(clock);
+    const file = "/Users/ann/.cache/devcorner/delivery/conversation-1.log";
+    const trail = seen.writes.filter((w) => w.path === file).at(-1)!.text;
+    expect(
+      trail
+        .split("\n")
+        .flatMap((line) => /^\S+ socket (.*)$/.exec(line)?.[1] ?? []),
+    ).toEqual([
+      "1 open",
+      "wake dc-m1",
+      "claim",
+      "lost (claim), again in 0 ms",
+      "1 open, 1 refused",
+      "helper ended: refused",
+    ]);
   });
 
   test("a helper that ends in a turn is started again in it once it may be", async ($, on) => {
@@ -19147,6 +19284,7 @@ describe("a window chat's mirror", () => {
       agent?: string;
     },
     before: (seen: ReturnType<typeof world>["seen"]) => void = () => {},
+    options: Parameters<typeof mirrored>[2] = {},
   ) => {
     let ends!: (result: object) => void;
     let says: object = { decision: "allow" };
@@ -19158,7 +19296,7 @@ describe("a window chat's mirror", () => {
       return {};
     });
     let switches!: ReturnType<typeof clearing>;
-    const { clock, seen, stored } = await mirrored($, on, {}, (seen) => {
+    const { clock, seen, stored } = await mirrored($, on, options, (seen) => {
       under = seen;
       switches = clearing(on, seen);
     });
@@ -19167,38 +19305,44 @@ describe("a window chat's mirror", () => {
     const input = ask.input ?? { command: "git push origin main" };
     await $.turn.start({ text: "push it", turnId: "t1" });
     await flush(clock);
-    $.tool
-      .call({
-        tool,
-        ...input,
-        tool_use_id: "toolu_1",
-        ...(ask.agent && { agentId: ask.agent }),
-      } as never)
-      .catch(() => undefined);
-    await flush(clock);
-    says = {
-      decision: "ask",
-      reason: ask.reason ?? "This command requires approval",
+    /** The call `id`, up to what its ask is answered. */
+    const asksOf = async (id: string) => {
+      says = { decision: "allow" };
+      $.tool
+        .call({
+          tool,
+          ...input,
+          tool_use_id: id,
+          ...(ask.agent && { agentId: ask.agent }),
+        } as never)
+        .catch(() => undefined);
+      await flush(clock);
+      says = {
+        decision: "ask",
+        reason: ask.reason ?? "This command requires approval",
+      };
+      await $.tool.check({ tool, input, tool_use_id: id } as never);
+      const answer: { of?: { decision?: unknown } } = {};
+      void $.classic
+        .PermissionRequest({
+          cwd: seen.cwd,
+          tool_name: tool,
+          tool_input: input,
+          permission_mode: "default",
+          permission_suggestions: ask.suggestions,
+          ...(ask.server && { mcp_server: ask.server }),
+          ...(ask.agent && { agent_id: ask.agent }),
+        } as never)
+        .then((of) => (answer.of = of as never));
+      await flush(clock);
+      return answer;
     };
-    await $.tool.check({ tool, input, tool_use_id: "toolu_1" } as never);
-    const answer: { of?: { decision?: unknown } } = {};
-    void $.classic
-      .PermissionRequest({
-        cwd: seen.cwd,
-        tool_name: tool,
-        tool_input: input,
-        permission_mode: "default",
-        permission_suggestions: ask.suggestions,
-        ...(ask.server && { mcp_server: ask.server }),
-        ...(ask.agent && { agent_id: ask.agent }),
-      } as never)
-      .then((of) => (answer.of = of as never));
-    await flush(clock);
     return {
       clock,
       seen,
       stored,
-      answer,
+      answer: await asksOf("toolu_1"),
+      asksOf,
       ends: (result: object) => ends(result),
       ...switches,
     };
@@ -19298,6 +19442,25 @@ describe("a window chat's mirror", () => {
         ".claude/a.json (named /work/shop/docs/link/a.json, which is a link)",
     });
     // It is a tool's own settings there, so it always asks.
+    expect(seen.arrived).toEqual([]);
+  });
+
+  test("a file where a tool's own settings lead through a link and then .. always asks", async ($, on) => {
+    const { seen } = await ordinaryAsk(
+      $,
+      on,
+      {
+        tool: "Write",
+        input: { file_path: "/work/shop/set/config.toml", content: "" },
+        reason:
+          "Claude requested permissions to write to /work/shop/set/config.toml, but you haven't granted it yet.",
+      },
+      (seen) => {
+        seen.leads["/home/ann/deep"] = "/work/shop/deep";
+        seen.leads["/work/shop/set"] = "/work/shop/set";
+      },
+      { env: { CODEX_HOME: "/home/ann/deep/../set" } },
+    );
     expect(seen.arrived).toEqual([]);
   });
 
@@ -19458,16 +19621,21 @@ describe("a window chat's mirror", () => {
     expect(stored.has("heldRules:conversation-1:me-k3")).toBe(false);
   });
 
-  /** The page's press of the lasting Allow an ask of `seen` offers, as devcorner answers a post with it: the rule's id is `r1`. */
-  const pressedLasting = (seen: ReturnType<typeof world>["seen"]) => {
-    const { choices } = asksTold(seen)[0]!.ask as { choices: { id: string }[] };
+  /** The page's press of the lasting Allow ask `id` of `seen` offers, as devcorner answers a post with it: the rule's id is `r1`. */
+  const pressedLasting = (
+    seen: ReturnType<typeof world>["seen"],
+    id = "toolu_1",
+  ) => {
+    const { choices } = asksTold(seen).find(
+      (one) => one.id === id && one.state === "open",
+    )!.ask as { choices: { id: string }[] };
     return {
       status: 200,
       body: {
         ok: true,
         answers: [
           {
-            id: "toolu_1",
+            id,
             answer: { allow: true, choice: { id: choices[0]!.id, rule: "r1" } },
           },
         ],
@@ -19568,6 +19736,136 @@ describe("a window chat's mirror", () => {
     expect(seen.rulesSaid).toEqual([{ kept: [], lost: ["r1"], gone: [] }]);
     expect(stored.has("heldRules:conversation-1:me-k3")).toBe(false);
     expect(seen.rulesSaidOf).toEqual([["me-k3", "conversation-1"]]);
+  });
+
+  test("a second press of a rule the window leaves its chat with leaves the first press's rule held, and it is said kept once that chat shows again", async ($, on) => {
+    const asked = await ordinaryAsk($, on, { suggestions: [PUSH_RULE] });
+    const { clock, seen, stored, resume, asksOf, ends } = asked;
+    stored.set("laptopChat:conversation-2", "me-k4");
+    seen.chatAnswers.push(pressedLasting(seen));
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect(asked.answer.of).toMatchObject({
+      decision: { updatedPermissions: [PUSH_RULE] },
+    });
+    ends({ result: "ok" });
+    await flush(clock);
+    // Asked again before Claude Code's list has it.
+    const second = await asksOf("toolu_2");
+    let write = () => {};
+    const wrote = new Promise<void>((done) => (write = done));
+    seen.storing = (key) =>
+      key.startsWith("heldRules:") ? wrote : Promise.resolve();
+    seen.chatAnswers.push(pressedLasting(seen, "toolu_2"));
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    await switchTo($, resume, asked, "conversation-2", "me-k4");
+    write();
+    await flush(clock);
+    expect(second.of).toEqual({});
+    expect(stored.get("heldRules:conversation-1:me-k3")).toEqual(HELD_PUSH);
+    seen.rules = [PUSH_KEPT];
+    await switchTo($, resume, asked, "conversation-1", "me-k3");
+    expect(seen.rulesSaid).toEqual([{ kept: ["r1"], lost: [], gone: [] }]);
+  });
+
+  test("a press the window leaves its chat with leaves the rule a later press holds, which Claude Code was given first", async ($, on) => {
+    const asked = await ordinaryAsk($, on, { suggestions: [PUSH_RULE] });
+    const { clock, seen, stored, resume, asksOf } = asked;
+    stored.set("laptopChat:conversation-2", "me-k4");
+    const second = await asksOf("toolu_2");
+    // Both pressed at once, the write of the second landing before the first's.
+    const writes: (() => void)[] = [];
+    seen.storing = (key) =>
+      key.startsWith("heldRules:")
+        ? new Promise((done) => writes.push(done))
+        : Promise.resolve();
+    const both = pressedLasting(seen);
+    both.body.answers.push(...pressedLasting(seen, "toolu_2").body.answers);
+    seen.chatAnswers.push(both);
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect(writes).toHaveLength(2);
+    writes[1]!();
+    await flush(clock);
+    expect(second.of).toMatchObject({
+      decision: { updatedPermissions: [PUSH_RULE] },
+    });
+    seen.storing = null;
+    await switchTo($, resume, asked, "conversation-2", "me-k4");
+    writes[0]!();
+    await flush(clock);
+    expect(asked.answer.of).toEqual({});
+    expect(stored.get("heldRules:conversation-1:me-k3")).toEqual(HELD_PUSH);
+    seen.rules = [PUSH_KEPT];
+    await switchTo($, resume, asked, "conversation-1", "me-k3");
+    expect(seen.rulesSaid).toEqual([{ kept: ["r1"], lost: [], gone: [] }]);
+  });
+
+  test("a press the window leaves its chat with leaves a rule held that this copy had not read from the store yet", async ($, on) => {
+    const key = "heldRules:conversation-1:me-k3";
+    const asked = await ordinaryAsk(
+      $,
+      on,
+      { suggestions: [PUSH_RULE] },
+      undefined,
+      { store: { [key]: HELD_PUSH }, unread: key },
+    );
+    const { clock, seen, stored, resume } = asked;
+    stored.set("laptopChat:conversation-2", "me-k4");
+    let write = () => {};
+    const wrote = new Promise<void>((done) => (write = done));
+    seen.storing = (key) =>
+      key.startsWith("heldRules:") ? wrote : Promise.resolve();
+    seen.chatAnswers.push(pressedLasting(seen));
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    await switchTo($, resume, asked, "conversation-2", "me-k4");
+    write();
+    await flush(clock);
+    expect(asked.answer.of).toEqual({});
+    expect(stored.get(key)).toEqual(HELD_PUSH);
+  });
+
+  test("a press of a rule while an earlier one of it is said not kept is held through its own write, and said kept", async ($, on) => {
+    const asked = await ordinaryAsk($, on, { suggestions: [PUSH_RULE] });
+    const { clock, seen, stored } = asked;
+    // An earlier press, whose ask waits here no more.
+    const late = pressedLasting(seen);
+    late.body.answers[0]!.id = "toolu_0";
+    seen.rulesHeld = [];
+    seen.chatAnswers.push(late);
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect(seen.rulesHeld).toHaveLength(1);
+    let write = () => {};
+    const wrote = new Promise<void>((done) => (write = done));
+    seen.storing = (key) =>
+      key.startsWith("heldRules:") ? wrote : Promise.resolve();
+    seen.chatAnswers.push(pressedLasting(seen));
+    // The next look comes half as long again after the one before.
+    await clock.advance(2 * ASK_LOOK_MS);
+    await flush(clock);
+    // devcorner hears of the first while the second is written down.
+    seen.rulesHeld.shift()!();
+    seen.rulesHeld = null;
+    await flush(clock);
+    write();
+    await flush(clock);
+    expect(asked.answer.of).toMatchObject({
+      decision: { updatedPermissions: [PUSH_RULE] },
+    });
+    seen.rules = [PUSH_KEPT];
+    await clock.advance(RULE_SEEN_MS);
+    await flush(clock);
+    expect(seen.rulesSaid).toEqual([
+      { kept: [], lost: ["r1"], gone: [] },
+      { kept: ["r1"], lost: [], gone: [] },
+    ]);
+    expect(stored.get("heldRules:conversation-1:me-k3")).toMatchObject({
+      held: { r1: { kept: true } },
+      lost: [],
+    });
   });
 
   test("a press whose answer comes once the window left its chat, or was answered itself, keeps no rule and is said so to its own chat", async ($, on) => {
@@ -19747,6 +20045,134 @@ describe("a window chat's mirror", () => {
       ["r1"],
     ]);
     expect(seen.writes.filter((one) => one.path === file)).toEqual([]);
+  });
+
+  test("of a press of two rules devcorner lists nowhere, the one another chat of the window holds stays and the other is taken out", async ($, on) => {
+    const file = "/work/shop/.claude/settings.local.json";
+    const { clock, seen } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "laptopChat:conversation-2": "me-k4",
+        "heldRules:conversation-1:me-k3": {
+          held: {
+            r1: {
+              ...HELD_PUSH.held.r1,
+              rules: ["Bash(curl *)", "Bash(git push *)"],
+            },
+          },
+          lost: [],
+        },
+        "heldRules:conversation-2:me-k4": {
+          held: { r2: HELD_PUSH.held.r1 },
+          lost: [],
+        },
+      },
+      files: [
+        [
+          file,
+          `{"permissions":{"allow":["Bash(curl *)", "Bash(git push *)"]}}`,
+        ],
+      ],
+    });
+    seen.conversation = "conversation-2";
+    const { resume } = clearing(on, seen);
+    seen.rules = [PUSH_KEPT, { ...PUSH_KEPT, rule: "Bash(curl *)" }];
+    seen.chatAnswers.push(opening("me-k4"));
+    await $.session.start(START);
+    await flush(clock);
+    seen.unlisted = ["r1"];
+    await switchTo($, resume, { clock, seen }, "conversation-1", "me-k3");
+    // The other's is asked of again: it is on the list, so it stays.
+    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([
+      ["r2"],
+      ["r1"],
+      ["r2"],
+    ]);
+    expect(
+      seen.writes.filter((one) => one.path === file).map((one) => one.text),
+    ).toEqual([`{"permissions":{"allow":["Bash(git push *)"]}}`]);
+  });
+
+  test("a rule taken back as it is pressed anew in another chat of the window goes from the settings, unless the one its first chat had is still on the list", async ($, on) => {
+    const file = "/work/shop/.claude/settings.local.json";
+    const { clock, seen, stored } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "laptopChat:conversation-2": "me-k4",
+        "heldRules:conversation-1:me-k3": HELD_PUSH,
+        "heldRules:conversation-2:me-k4": {
+          held: { r2: HELD_PUSH.held.r1 },
+          lost: [],
+        },
+      },
+      files: [[file, `{"permissions":{"allow":["Bash(git push *)", "Read"]}}`]],
+    });
+    const { resume } = clearing(on, seen);
+    const wrote = () =>
+      seen.writes.filter((one) => one.path === file).map((one) => one.text);
+    seen.rules = [PUSH_KEPT];
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    // Said kept, and its chat away, as the second's row is gone: on the list
+    // by the first, it stays.
+    seen.unlisted = ["r2"];
+    await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
+    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([
+      ["r1"],
+      ["r2"],
+      ["r1"],
+    ]);
+    expect(wrote()).toEqual([]);
+    // Pressed there once more, with the first's row gone too, no page lists it.
+    stored.set("heldRules:conversation-2:me-k4", {
+      held: { r2: HELD_PUSH.held.r1 },
+      lost: [],
+    });
+    await switchTo($, resume, { clock, seen }, "conversation-1", "me-k3");
+    seen.unlisted = ["r1", "r2"];
+    seen.rulesRefused.push({
+      status: 200,
+      body: { ok: true, unlisted: ["r2"] },
+    });
+    seen.rulesRefused.push({ status: 500, body: {} });
+    await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
+    // Held until devcorner said of the first's too.
+    expect(wrote()).toEqual([]);
+    expect(stored.get("heldRules:conversation-2:me-k4")).toMatchObject({
+      held: { r2: { kept: false } },
+    });
+    await clock.advance(15_000);
+    await flush(clock);
+    // Written again at each look, since a write changes no file here.
+    expect(new Set(wrote())).toEqual(
+      new Set([`{"permissions":{"allow":["Read"]}}`]),
+    );
+  });
+
+  test("a rule taken back while its chat was away and allowed again in another window stays in the settings as the chat comes back", async ($, on) => {
+    const file = "/work/shop/.claude/settings.local.json";
+    const { clock, seen, stored } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "heldRules:conversation-1:me-k3": {
+          held: { r1: { ...HELD_PUSH.held.r1, kept: true } },
+          lost: [],
+        },
+      },
+      files: [[file, `{"permissions":{"allow":["Bash(git push *)"]}}`]],
+    });
+    seen.rules = [PUSH_KEPT];
+    seen.unlisted = ["r1"];
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    await clock.advance(ASK_LOOK_MS);
+    await flush(clock);
+    expect(seen.rulesSaid).toEqual([{ kept: ["r1"], lost: [], gone: [] }]);
+    expect(seen.writes.filter((one) => one.path === file)).toEqual([]);
+    // Held here no more: it is the other window's.
+    expect(stored.has("heldRules:conversation-1:me-k3")).toBe(false);
   });
 
   test("a command asked is said with every line of it, and one too long with a mark that it was cut", async ($, on) => {

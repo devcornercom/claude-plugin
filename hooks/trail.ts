@@ -1,7 +1,8 @@
 // A window's delivery trail: a small rolling record, on the machine alone, of
 // how the page's words of the window chat it mirrors reach it: each held
-// request and what it answered, each look and post and what its answer
-// carried, each failure and when the window tries again. It holds when, what
+// request and what it answered, its own sockets as they open and are lost and
+// each frame they are sent (a wake, a notice, a claim), each look and post and
+// what its answer carried, each failure and when the window tries again. It holds when, what
 // and how many, never a message's words, a path or a token, so it can be read or
 // handed on as it is. register.tsx writes it (`noteTrail`); these are its
 // pure parts.
@@ -26,7 +27,7 @@ export function trailFile(
   return `${base}/${TRAIL_FOLDER}/${id}.log`;
 }
 
-/** One line: when (UTC, to the millisecond), what (`hold`, `look`, `post`, `poll`, `words`), and what it came to, on one line and cut short. */
+/** One line: when (UTC, to the millisecond), what (`hold`, `socket`, `look`, `post`, `poll`, `words`), and what it came to, on one line and cut short. */
 export function trailLine(at: number, what: string, said: string): string {
   const line = `${new Date(at).toISOString()} ${what} ${said}`
     .replace(/\s+/g, " ")

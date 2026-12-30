@@ -39,9 +39,14 @@ export const RULE_SEEN_MS = 10_000;
 
 const SEPARATOR = /[\\/]+/;
 
-/** A path's names. */
-const namesOf = (path: string): string[] =>
-  path.split(SEPARATOR).filter((name) => name !== "" && name !== ".");
+/** A path's names, each `..` taken by its text, as a tool that opens the path so does: where the disk takes one is `Placed`'s `real`. */
+const namesOf = (path: string): string[] => {
+  const names: string[] = [];
+  for (const name of path.split(SEPARATOR))
+    if (name === "..") names.pop();
+    else if (name !== "" && name !== ".") names.push(name);
+  return names;
+};
 
 /** Whether `path` is `folder` or in it, its names exactly so: one that differs in case alone may be another folder. */
 export function within(path: string, folder: string): boolean {
@@ -61,20 +66,24 @@ export const folded = (path: string): string =>
     .normalize("NFKC")
     .toLowerCase();
 
-/** `within`, each `folded`. */
-const withinFolded = (path: string, folder: string): boolean =>
-  within(folded(path), folded(folder));
+/** `path` as every writing of it on macOS comes to: `folded`, and without the folder its disk's data is also reached by, which names nothing of its own. */
+const written = (path: string): string =>
+  folded(path).replace(/^\/system\/volumes\/data(?=\/|$)/, "");
 
-/** The folders an agent tool or devcorner keeps its own settings in, wherever one stands, and may keep worktrees in, each a project like any. */
-const KEEPS_WORKTREES: ReadonlySet<string> = new Set([
-  ".claude",
-  ".codex",
-  ".opencode",
-  ".devcorner",
+/** `within`, each as `written`. */
+const withinWritten = (path: string, folder: string): boolean =>
+  within(written(path), written(folder));
+
+/** The folders an agent tool or devcorner keeps its own settings in, wherever one stands, each with the folders in it that hold projects like any: worktrees, and those of devcorner's chats that start in no repo. */
+const KEEPS_PROJECTS: ReadonlyMap<string, readonly string[]> = new Map([
+  [".claude", ["worktrees"]],
+  [".codex", ["worktrees"]],
+  [".opencode", ["worktrees"]],
+  [".devcorner", ["worktrees", "chats"]],
 ]);
 /** Every folder that holds settings by which an agent may do more, wherever one stands: `.agents` has the skills and plugins several tools read, and Codex holds it, `.aws` and `.git` read-only in a project it may write in. */
 const OWN_FOLDERS: ReadonlySet<string> = new Set([
-  ...KEEPS_WORKTREES,
+  ...KEEPS_PROJECTS.keys(),
   ".agents",
   ".aws",
   ".git",
@@ -88,10 +97,20 @@ const OWN_FILES: ReadonlySet<string> = new Set([
   "opencode.jsonc",
 ]);
 
-/** Where each tool, git and devcorner keep their own settings on this machine, from its environment: each a home that may be a link, so where it leads is one too. */
+/** The folders of the settings folder named `name` that hold projects like any. */
+const projectsIn = (name: string | undefined): readonly string[] =>
+  KEEPS_PROJECTS.get(name ?? "") ?? ["worktrees"];
+
+/** A folder or a file a tool, git or devcorner keeps its own settings in, and the folders in it that hold projects like any, by the name it is known by: where a link takes it, it may have another. */
+export interface OwnHome {
+  path: string;
+  projects: readonly string[];
+}
+
+/** Where each tool, git and devcorner keep their own settings on this machine, from its environment: each a home that may be a link, so where it leads is one too, with the same `projects`. */
 export function ownHomes(
   env: Readonly<Record<string, string | undefined>>,
-): string[] {
+): OwnHome[] {
   const home = env.HOME ?? env.USERPROFILE;
   return [
     ...(home
@@ -122,34 +141,43 @@ export function ownHomes(
       env.XDG_STATE_HOME,
     ].flatMap((base) => (base ? [`${base}/opencode`] : [])),
     ...(env.XDG_CONFIG_HOME ? [`${env.XDG_CONFIG_HOME}/git`] : []),
-  ].filter((path): path is string => Boolean(path));
+  ]
+    .filter((path): path is string => Boolean(path))
+    .map((path) => ({
+      path,
+      projects: projectsIn(namesOf(written(path)).at(-1)),
+    }));
 }
 
 /**
  * Whether `path` is where a tool, git or devcorner keeps its own settings, by
  * which it asks: a write there could widen what an agent may do, so it always
- * asks. A worktree a tool or devcorner keeps under its own folder
- * (`worktrees`) is a project like any (`KEEPS_WORKTREES`), but git's own of one
- * is not.
+ * asks. A project a tool or devcorner keeps under its own folder is one like
+ * any (`KEEPS_PROJECTS`), but git's own folder of a worktree is not.
  */
-function isOwn(path: string, homes: readonly string[]): boolean {
-  const names = namesOf(folded(path));
+function isOwn(path: string, homes: readonly OwnHome[]): boolean {
+  const names = namesOf(written(path));
   return (
     names.some(
       (name, at) =>
         OWN_FOLDERS.has(name) &&
-        !(KEEPS_WORKTREES.has(name) && names[at + 1] === "worktrees"),
+        !(
+          KEEPS_PROJECTS.has(name) &&
+          projectsIn(name).includes(names[at + 1] ?? "")
+        ),
     ) ||
     OWN_FILES.has(names.at(-1) ?? "") ||
     homes.some(
       (home) =>
-        withinFolded(path, home) &&
-        names[namesOf(folded(home)).length] !== "worktrees",
+        withinWritten(path, home.path) &&
+        !home.projects.includes(
+          names[namesOf(written(home.path)).length] ?? "",
+        ),
     )
   );
 }
 
-/** A path as its tool names it, whole, and where it leads on the disk, null where that is not known. */
+/** A path as its tool names it, whole, and where it leads on the disk, a `..` after a link from where the link leads; null where that is not known. */
 export interface Placed {
   said: string;
   real: string | null;
@@ -165,7 +193,7 @@ export interface Placed {
 export function filesKind(
   paths: readonly Placed[],
   root: string,
-  homes: readonly string[],
+  homes: readonly OwnHome[],
 ): "file" | "folder" | null {
   if (
     paths.length === 0 ||
@@ -185,13 +213,13 @@ export function filesKind(
  */
 export function foldersKind(
   paths: readonly Placed[],
-  homes: readonly string[],
+  homes: readonly OwnHome[],
   holds: (folder: string) => boolean,
 ): "folder" | null {
   return filesKind(paths, "/", homes) === null ||
     paths.some(
       ({ real }) =>
-        homes.some((home) => withinFolded(home, real!)) || holds(real!),
+        homes.some((home) => withinWritten(home.path, real!)) || holds(real!),
     )
     ? null
     : "folder";
@@ -216,32 +244,46 @@ const linkedNames = (path: string): string => {
 };
 
 /**
- * Where `place` leads, for one that a link takes elsewhere than its path says:
- * from the project's folder `root` for one in it, else whole. Null for one
- * that leads where it is named, whatever leads to the project itself; and
- * undefined where it leads nowhere known, as a link to a file not there yet.
+ * Where `place` leads, for one whose place on the disk is not as its path says
+ * it: from the project's folder `root` for one in it, else whole (`to`), and
+ * whether a link takes it there, or its path is only another writing of that
+ * place's (`written`). Null for one that leads where it is named, whatever
+ * leads to the project itself; and undefined where it leads nowhere known, as
+ * a link to a file not there yet.
  */
-function leadsTo(place: Placed, root: Placed): string | null | undefined {
+function leadsTo(
+  place: Placed,
+  root: Placed,
+): { to: string; link: boolean } | null | undefined {
   if (place.real === null) return undefined;
-  const inside = root.real !== null && within(place.said, root.said);
-  const named = inside
-    ? `${root.real}/${namesOf(place.said).slice(namesOf(root.said).length).join("/")}`
-    : place.said;
-  return linkedNames(place.real) === linkedNames(named)
-    ? null
-    : fromRoot(place.real, root.real);
+  // Its path by where the project's folder leads, for one `inside` it.
+  const named = (inside: boolean) =>
+    root.real !== null && inside
+      ? `${root.real}/${namesOf(place.said).slice(namesOf(root.said).length).join("/")}`
+      : place.said;
+  const exactly = named(within(place.said, root.said));
+  if (linkedNames(place.real) === linkedNames(exactly)) return null;
+  const folding = named(within(folded(place.said), folded(root.said)));
+  return {
+    to: fromRoot(place.real, root.real),
+    link: linkedNames(written(place.real)) !== linkedNames(written(folding)),
+  };
 }
 
-/** `path` from the folder `root` for one in it, else whole. */
+/** `path` from the folder `root` for one in it, else whole, as is one with a `..`, which its names alone do not say. */
 export const fromRoot = (path: string, root: string | null): string =>
-  root !== null && path !== root && within(path, root)
+  root !== null &&
+  path !== root &&
+  within(path, root) &&
+  !path.split(SEPARATOR).includes("..")
     ? namesOf(path).slice(namesOf(root).length).join("/")
     : path;
 
 /**
  * A file or a folder an ask is of, which its tool names `named`, as its card
  * says it: where a link takes it elsewhere, that place first, so no name a
- * repo gives a link hides what the call would touch.
+ * repo gives a link hides what the call would touch; and one named in another
+ * writing, as in other letters, as the disk has it, which is no link.
  */
 export function placeSaid(named: string, place: Placed, root: Placed): string {
   const leads = leadsTo(place, root);
@@ -249,7 +291,9 @@ export function placeSaid(named: string, place: Placed, root: Placed): string {
     ? named
     : leads === undefined
       ? `${named} (where it leads is not known)`
-      : `${leads} (named ${named}, which is a link)`;
+      : leads.link
+        ? `${leads.to} (named ${named}, which is a link)`
+        : leads.to;
 }
 
 /** The same as what a lasting Allow covers says it, its paths as code; null for one that leads nowhere known, which no words say whole. */
@@ -259,7 +303,7 @@ export function placeCovered(place: Placed): string | null {
     ? null
     : leads === null
       ? code(place.said)
-      : `${code(place.said)} (which leads to ${code(leads)})`;
+      : `${code(place.said)} (which leads to ${code(leads.to)})`;
 }
 
 /**

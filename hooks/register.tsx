@@ -79,7 +79,7 @@ import {
 } from "./events";
 import { MESSAGE, PASTE_ID } from "./ids";
 import { projectFolders, withoutAllowed } from "./allowed-rules";
-import type { Arrived, AskKind, Placed } from "./lasting";
+import type { Arrived, AskKind, OwnHome, Placed } from "./lasting";
 import {
   ASKS,
   ASK_ARRIVES_MS,
@@ -3965,7 +3965,9 @@ let sessionNo = 0;
  * whether its child was started (`running`), from when the asking leaves
  * the window to it (`listen` answered true). `mirrors` is whether its sockets
  * say this window mirrors a chat, and `open` is there while they are open:
- * what waits on them (`deaf`) is told as they are lost or let go.
+ * what waits on them (`deaf`) is told as they are lost or let go. `due` is
+ * there while they are not: when the helper is taken as stuck unless it says
+ * a line (`awaitLine`).
  */
 let listener: {
   stop: () => void;
@@ -3974,7 +3976,17 @@ let listener: {
   lost?: boolean;
   running?: boolean;
   open?: { deaf: Promise<void>; close: () => void };
+  due?: Timer;
 } | null = null;
+/** How long what the helper is started with, or a held request is sent with, may take to read (`readied`), before the window goes on without it. */
+export const LISTEN_READY_MS = 30_000;
+/**
+ * How long the helper may say nothing while its sockets are not open, past
+ * the wait it said (`retry`, a minute at most): it says `connected` or `down`
+ * within twice its `ASK_MS` (hooks/listen.mjs), 40 s. So a window that hears
+ * nothing for a stuck helper hears by its held request within two minutes.
+ */
+export const LISTEN_SILENT_MS = 45_000;
 /** The earliest time a helper may be started again after one ended. */
 let listenAfter = 0;
 /** Why the window falls back to the held request, said in the next Status; null when it was said or none. */
@@ -4190,19 +4202,26 @@ function launchListener($: Engine, ready: boolean): void {
   );
 }
 
-/** Holds devcorner's request once, past the messages this window has woken for, or those `past` names. */
-async function waitOnce($: Engine, past?: string[]): Promise<Held> {
-  let url: string;
-  let init: { method: string; headers: Record<string, string>; body: string };
-  try {
-    const token = (await tokenOf($))?.token;
-    if (!token) return { kind: "failed", why: "no token" };
-    const base = await baseOf($);
-    const from = (await wokenFor($)) ?? undefined;
-    const each = past ?? (await read($, cursors));
-    const said = mirrorSaid();
-    url = `${base}/mcp/hooks/claude-code`;
-    init = {
+/** The held request `waitOnce` sends, or why there is none to send. */
+async function waitWith(
+  $: Engine,
+  past?: string[],
+): Promise<
+  | {
+      url: string;
+      init: { method: string; headers: Record<string, string>; body: string };
+    }
+  | { failed: string }
+> {
+  const token = (await tokenOf($))?.token;
+  if (!token) return { failed: "no token" };
+  const base = await baseOf($);
+  const from = (await wokenFor($)) ?? undefined;
+  const each = past ?? (await read($, cursors));
+  const said = mirrorSaid();
+  return {
+    url: `${base}/mcp/hooks/claude-code`,
+    init: {
       method: "POST",
       headers: hookHeaders(token),
       body: JSON.stringify({
@@ -4217,15 +4236,23 @@ async function waitOnce($: Engine, past?: string[]): Promise<Held> {
           readsUnopened: true,
         }),
       }),
-    };
-  } catch (error) {
-    return { kind: "failed", why: trailWhy(error) };
-  }
+    },
+  };
+}
+
+/**
+ * Holds devcorner's request once, past the messages this window has woken
+ * for, or those `past` names. A read it is made of that never ends is a
+ * failed hold (`readied`), so the caller holds again.
+ */
+async function waitOnce($: Engine, past?: string[]): Promise<Held> {
+  const asked = await readied($, waitWith($, past));
+  if ("failed" in asked) return { kind: "failed", why: asked.failed };
   // Only the request itself failing on its way is `lost`: one this window
   // never sent leaves nothing for devcorner to hold.
   let res: Awaited<ReturnType<typeof $.http.fetch>>;
   try {
-    res = await $.http.fetch(url, init);
+    res = await $.http.fetch(asked.url, asked.init);
   } catch (error) {
     return { kind: "failed", why: trailWhy(error), lost: true };
   }
@@ -4572,7 +4599,10 @@ async function listenNodeOf($: Engine): Promise<string | null> {
  * that runs it. True while one runs, its own or one just started; false where
  * the held request goes on, with why kept to say once (`listenFellBack`).
  * One whose sockets say another state of the mirror than the window's is
- * started again, since a socket says it only as it opens.
+ * started again, since a socket says it only as it opens. While it starts,
+ * every other ask leaves the hearing to it, so whatever keeps it from
+ * starting, a read that fails or never ends among them, lets go of it and
+ * leaves the window to the held request.
  */
 async function listen($: Engine, now: number): Promise<boolean> {
   const mirrors = mirror !== null;
@@ -4596,63 +4626,38 @@ async function listen($: Engine, now: number): Promise<boolean> {
     if (listener === mine) listener = null;
     return why === undefined ? false : fellBack(why);
   };
-  const token = (await tokenOf($))?.token;
-  const root: unknown = $.plugin.root;
-  if (!token || typeof root !== "string" || root === "") return none();
-  const node = await listenNodeOf($);
-  if (node === null) return none("no-node");
-  const conversation = await $.session.id();
-  const computer = await computerOn($);
-  const input = JSON.stringify({
-    base: await baseOf($),
-    token,
-    conversation,
-    cursors: await read($, cursors),
-    ...(computer !== null ? { computer } : {}),
-    ...(mirrors ? { mirror: { generation: GENERATION } } : {}),
-  });
+  const ready = await readied($, listenWith($, mirrors));
   // Stopped meanwhile (the session ended, a newer copy, a mirror).
   if (listener !== mine) return false;
+  if ("failed" in ready) {
+    noteTrail($, "socket", `helper not started: ${ready.failed}`);
+    listenAfter = now + WAIT_RETRY_MS;
+    return none();
+  }
+  if ("why" in ready) return none(ready.why);
   try {
     run = $.process.spawn({
-      argv: [node, `${root}/hooks/listen.mjs`],
+      argv: [ready.node, `${ready.root}/hooks/listen.mjs`],
       // Laid over the session's environment: the helper has the token on
       // standard input alone.
       env: {
         DEVCORNER_TOKEN: "",
         ...(directed && { DEVCORNER_LAUNCH: directed.header }),
       },
-      input,
+      input: ready.input,
     });
   } catch {
     return none("no-process");
   }
   mine.running = true;
   const stream = run;
-  void (async () => {
-    let pending = "";
-    let ended: string | null = null;
-    try {
-      // `return()` on the stream kills the child (the runtime's contract
-      // for `$.process.spawn`); leaving this loop does too, so one stopped
-      // whose `return()` waited behind a pending read ends at its next line.
-      for await (const chunk of stream) {
-        if (listener !== mine) break;
-        if (chunk.stream !== "stdout") continue;
-        pending += chunk.text;
-        let at: number;
-        while ((at = pending.indexOf("\n")) >= 0) {
-          const line = pending.slice(0, at);
-          pending = pending.slice(at + 1);
-          ended = (await heardListen($, line, mine)) ?? ended;
-        }
-      }
-    } catch {
-      // It could not start: the held request takes over below.
-    }
+  /** The helper is over, `ended` as it said why, or null: the held request takes over. */
+  const over = async (ended: string | null): Promise<void> => {
     if (listener !== mine) return;
     listener = null;
+    mine.due?.cancel();
     mine.open?.close();
+    noteTrail($, "socket", `helper ended: ${ended ?? "it stopped"}`);
     launchListener($, false);
     // devcorner counts no chat by its sockets: the chat's held request keeps
     // it online, or, with the chat let go since, sockets that say none hear.
@@ -4677,8 +4682,83 @@ async function listen($: Engine, now: number): Promise<boolean> {
     } catch {
       // The module unloaded with it: nothing is left to ask.
     }
+  };
+  /** Takes the helper as stuck once it said nothing for `LISTEN_SILENT_MS` past `after`, its own wait. Over once its sockets open, so an idle window keeps no timer. */
+  const awaitLine = (after: number): void => {
+    mine.due?.cancel();
+    mine.due = $.clock.after(after + LISTEN_SILENT_MS, () => {
+      mine.stop();
+      void over("it said nothing");
+    });
+  };
+  awaitLine(0);
+  void (async () => {
+    let pending = "";
+    let ended: string | null = null;
+    try {
+      // `return()` on the stream kills the child (the runtime's contract
+      // for `$.process.spawn`); leaving this loop does too, so one stopped
+      // whose `return()` waited behind a pending read ends at its next line.
+      for await (const chunk of stream) {
+        if (listener !== mine) break;
+        if (chunk.stream !== "stdout") continue;
+        pending += chunk.text;
+        let at: number;
+        while ((at = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, at);
+          pending = pending.slice(at + 1);
+          const said = readListenLine(line);
+          if (said?.kind === "down") awaitLine(said.retry);
+          else if (said?.kind === "connected") mine.due?.cancel();
+          ended = (await heardListen($, said, mine)) ?? ended;
+        }
+      }
+    } catch {
+      // It could not start: the held request takes over below.
+    }
+    await over(ended);
   })();
   return true;
+}
+
+/** What `reads` gave, or why it gave nothing: it failed, or had no answer within `LISTEN_READY_MS`. */
+async function readied<T extends object>(
+  $: Engine,
+  reads: Promise<T>,
+): Promise<T | { failed: string }> {
+  const got = await answerOf<T | { failed: string }>(
+    $,
+    reads.catch((error: unknown) => ({ failed: trailWhy(error) })),
+    LISTEN_READY_MS,
+  );
+  return got ?? { failed: "no answer" };
+}
+
+/** What the helper is started with: the node that runs it, the plugin's folder, and what it reads on standard input; or why this window starts none, undefined for one it does not say (no hook token, no folder). */
+async function listenWith(
+  $: Engine,
+  mirrors: boolean,
+): Promise<
+  | { node: string; root: string; input: string }
+  | { why: ListenFallback | undefined }
+> {
+  const token = (await tokenOf($))?.token;
+  const root: unknown = $.plugin.root;
+  if (!token || typeof root !== "string" || root === "")
+    return { why: undefined };
+  const node = await listenNodeOf($);
+  if (node === null) return { why: "no-node" };
+  const conversation = await $.session.id();
+  const computer = await computerOn($);
+  const input = JSON.stringify({
+    base: await baseOf($),
+    token,
+    conversation,
+    cursors: await read($, cursors),
+    ...(computer !== null ? { computer } : {}),
+    ...(mirrors ? { mirror: { generation: GENERATION } } : {}),
+  });
+  return { node, root, input };
 }
 
 /** Keeps why the window holds no socket of its own, to say once in this load, and answers false. */
@@ -4691,6 +4771,7 @@ function fellBack(why: ListenFallback): false {
 function stopListening(): void {
   const was = listener;
   listener = null;
+  was?.due?.cancel();
   was?.open?.close();
   was?.stop();
 }
@@ -4724,14 +4805,15 @@ async function leaveSockets($: Engine): Promise<void> {
 
 /**
  * One line the helper printed (hooks/listen.mjs), read: it ends and why,
- * its sockets are open (`connected`) or lost for a while (`down`), or a
- * frame one was sent, read as a held request's answer is (`readHeld`).
+ * its sockets are open (`connected`, how many, and how many of those it was
+ * given were refused) or lost for a while (`down`, why, and in how many ms it
+ * tries again), or a frame one was sent, read as a held request's answer is (`readHeld`).
  * Null for anything else.
  */
 export type ListenLine =
   | { kind: "end"; why: string }
-  | { kind: "connected" }
-  | { kind: "down" }
+  | { kind: "connected"; open: number; missing: number }
+  | { kind: "down"; why: string; retry: number }
   | { kind: "frame"; held: Held };
 
 export function readListenLine(line: string): ListenLine | null {
@@ -4743,11 +4825,31 @@ export function readListenLine(line: string): ListenLine | null {
   }
   if (said === null || typeof said !== "object") return null;
   if (typeof said.end === "string") return { kind: "end", why: said.end };
-  if (said.connected !== undefined) return { kind: "connected" };
-  if (said.down !== undefined) return { kind: "down" };
+  if (said.connected !== undefined)
+    return {
+      kind: "connected",
+      open: Number(said.connected) || 0,
+      missing: Number(said.missing) || 0,
+    };
+  if (said.down !== undefined)
+    return {
+      kind: "down",
+      why: String(said.down),
+      retry: Number(said.retry) || 0,
+    };
   if (said.frame !== undefined)
     return { kind: "frame", held: readHeld(JSON.stringify(said.frame)) };
   return null;
+}
+
+/** A line of the helper's as the trail keeps it: what its sockets came to, or the frame, ids only. */
+function listenSaid(said: Exclude<ListenLine, { kind: "end" }>): string {
+  if (said.kind === "frame") return heldSaid(said.held);
+  if (said.kind === "down")
+    return `lost (${said.why}), again in ${said.retry} ms`;
+  return said.missing > 0
+    ? `${said.open} open, ${said.missing} refused`
+    : `${said.open} open`;
 }
 
 /**
@@ -4759,18 +4861,19 @@ export function readListenLine(line: string): ListenLine | null {
  * whose Status reads them. Back after
  * a gap (a deploy closes every socket), what came meanwhile that no frame
  * tells as a socket opens (a notice, a reload ask) is read in one light
- * Status, which wakes for mail as an ask does. Answers why, when the line
- * says the helper ends, else null.
+ * Status, which wakes for mail as an ask does. The trail of a window that
+ * mirrors a chat keeps each change of its sockets and each frame. Answers
+ * why, when the line says the helper ends, else null.
  */
 async function heardListen(
   $: Engine,
-  line: string,
+  said: ListenLine | null,
   from: NonNullable<typeof listener>,
 ): Promise<string | null> {
-  const said = readListenLine(line);
   if (said?.kind === "end") return said.why;
   if (said === null || listener !== from) return null;
   try {
+    noteTrail($, "socket", listenSaid(said));
     if (said.kind === "down") {
       from.lost = true;
       from.open?.close();
@@ -4795,7 +4898,6 @@ async function heardListen(
     const { held } = said;
     if (held.kind === "chat" || (held.kind === "stop" && !idle)) {
       trace.askedAt ??= await $.clock.now();
-      noteTrail($, "socket", heldSaid(held));
       await heardPage($, held);
     } else if (idle) await actOn($, held);
   } catch {
@@ -11528,7 +11630,10 @@ async function askedFile(
   const said = /^(?:[A-Za-z]:)?[\\/]/.test(named)
     ? named
     : `${at.said}/${named}`;
-  return { named, place: { said, real: await leadsTo($, said) }, root };
+  // Whether Claude Code takes a `..` by the path's text or as the disk does
+  // is not told, and the two differ after a link: it asks.
+  const real = CLIMBS.test(said) ? null : await leadsTo($, said);
+  return { named, place: { said, real }, root };
 }
 
 /** Which kind an ordinary ask is (`askKindOf`), where the place of the file it is of says it (`file`); null for one that always asks. */
@@ -11554,9 +11659,21 @@ async function askKind(
   return filesKind([file.place], file.root.real, await homesHere($));
 }
 
-/** Where `path` leads on the disk, through every link: for one not there yet, where the nearest folder of it that is there leads, and the rest of it. Null where that cannot be told. */
+/** A whole path with a `..` in it: what is before the last one, and what is after it. */
+const CLIMBS = /^(.*)[\\/]\.\.(?:[\\/]+(.*))?$/s;
+
+/** Where `path` leads on the disk, through every link, a `..` after one from where the link leads: for one not there yet, where the nearest folder of it that is there leads, and the rest of it. Null where that cannot be told. */
 async function leadsTo($: Engine, path: string): Promise<string | null> {
-  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path)) return null;
+  const climbs = CLIMBS.exec(path);
+  if (climbs !== null) {
+    const before = await leadsTo($, climbs[1] || "/");
+    return before === null
+      ? null
+      : leadsTo(
+          $,
+          `${before.replace(/[\\/]+[^\\/]*$/, "")}/${climbs[2] ?? ""}`,
+        );
+  }
   let there = path.replace(/[\\/]+$/, "") || "/";
   let rest = "";
   for (;;) {
@@ -11576,7 +11693,7 @@ async function leadsTo($: Engine, path: string): Promise<string | null> {
 }
 
 /** Where the agent tools, git and devcorner keep their own settings on this machine (`ownHomes`), and where each leads. */
-async function homesHere($: Engine): Promise<string[]> {
+async function homesHere($: Engine): Promise<OwnHome[]> {
   const [
     HOME,
     USERPROFILE,
@@ -11609,8 +11726,13 @@ async function homesHere($: Engine): Promise<string[]> {
     XDG_CACHE_HOME: cache,
     XDG_STATE_HOME: state,
   });
-  const leads = await Promise.all(homes.map((home) => leadsTo($, home)));
-  return [...homes, ...leads.filter((lead) => lead !== null)];
+  const leads = await Promise.all(
+    homes.map(async ({ path, projects }) => {
+      const lead = await leadsTo($, path);
+      return lead === null ? [] : [{ path: lead, projects }];
+    }),
+  );
+  return [...homes, ...leads.flat()];
 }
 
 /**
@@ -11709,18 +11831,32 @@ async function rulesNow(
   return now?.rules.filter((one) => one.behavior === "allow") ?? null;
 }
 
-/** Holds a rule pressed in the chat `m` mirrors that Claude Code is about to be given, in the plugin's store first, and gives it `RULE_SEEN_MS` to be seen. */
+/** A press as `holdRule` held it: what it holds of its rule, and what held that before it, if anything did. */
+interface HeldPress {
+  one: HeldRule;
+  before: HeldRule | undefined;
+}
+
+/** Holds a rule pressed in the chat `m` mirrors that Claude Code is about to be given, in the plugin's store first, and gives it `RULE_SEEN_MS` to be seen. What it holds, for `dropRule`. */
 async function holdRule(
   $: Engine,
   m: Mirror,
   id: string,
   { rules, place }: LastingChoice,
-): Promise<void> {
+): Promise<HeldPress> {
   const of = rulesOf(m);
-  of.held.set(id, { rules, place, kept: false });
+  // One the store holds is held: this copy may not have read it yet.
+  await takeRules($, of).catch(() => undefined);
+  const before = of.held.get(id);
+  const one = { rules, place, kept: false };
+  of.held.set(id, one);
   of.said.delete(id);
+  // Counted before the write, so an earlier press said lost meanwhile lets
+  // go of nothing of this one (`sayRulesOnce`).
+  of.presses.set(id, (of.presses.get(id) ?? 0) + 1);
   await keepRules($, of);
   awaitRule($, of, id);
+  return { one, before };
 }
 
 /** Gives a held rule its time to be seen, counted from its newest press. */
@@ -11748,10 +11884,29 @@ async function loseRule($: Engine, m: Mirror, id: string): Promise<void> {
   void sayRules($);
 }
 
-/** Lets go of a rule held (`holdRule`) that Claude Code was not given after all, as the window left the chat `m` mirrored. */
-function dropRule($: Engine, m: Mirror, id: string): void {
-  rulesOf(m).held.delete(id);
-  void loseRule($, m, id);
+/**
+ * Lets go of a press held (`holdRule`) that Claude Code was not given after
+ * all, as the window left the chat `m` mirrored: what this press holds alone.
+ * A rule held `before` it stays held, since Claude Code may have it from that
+ * press, and so does one a later press holds by now, whose answer may have
+ * been given first.
+ */
+function dropRule(
+  $: Engine,
+  m: Mirror,
+  id: string,
+  { one, before }: HeldPress,
+): void {
+  const of = rulesOf(m);
+  if (of.held.get(id) === one) {
+    of.held.delete(id);
+    if (before !== undefined) {
+      before.kept ||= one.kept;
+      of.held.set(id, before);
+    }
+  }
+  if (of.held.has(id)) void keepRules($, of);
+  else void loseRule($, m, id);
 }
 
 /**
@@ -11876,6 +12031,31 @@ function sayRules($: Engine): Promise<void> {
   return rulesSaying;
 }
 
+/** Tells devcorner how rules stand (`said`), as the chat `m` mirrors: those of `kept` it lists nowhere. Thrown where it did not hear it. */
+async function unlistedOf(
+  $: Engine,
+  m: Mirror,
+  said: Record<"kept" | "lost" | "gone", string[]>,
+): Promise<string[]> {
+  const answer = await postOfChat(
+    $,
+    m,
+    chatRulesEvent(m.thread, GENERATION, said),
+  );
+  const { unlisted } = (answer ?? {}) as { unlisted?: unknown };
+  return Array.isArray(unlisted) ? unlisted : [];
+}
+
+/** Every rule the chats of this window hold that keeps one of Claude Code's own that `one` does, in the same project, by devcorner's id of it. */
+const heldLike = (one: HeldRule): [string, HeldRule][] =>
+  [...chatRules.values()]
+    .flatMap((chat) => [...chat.held])
+    .filter(
+      ([, other]) =>
+        other.place === one.place &&
+        other.rules.some((rule) => one.rules.includes(rule)),
+    );
+
 /** Whether devcorner was told, or there was nothing to tell. */
 async function sayRulesOnce($: Engine): Promise<boolean> {
   const m = mirror;
@@ -11907,14 +12087,26 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
       said[one.kept ? "gone" : "lost"].push(id);
   }
   if (Object.values(said).every((ids) => ids.length === 0)) return true;
-  let unlisted: unknown;
+  let none: Set<string>;
   try {
-    const answer = await postOfChat(
-      $,
-      m,
-      chatRulesEvent(m.thread, GENERATION, said),
-    );
-    unlisted = (answer as { unlisted?: unknown } | null)?.unlisted;
+    none = new Set(await unlistedOf($, m, said));
+    // One it lists nowhere stays where another held here keeps it, but one
+    // said kept before may have left the list since, and its chat, back or
+    // not, would leave it too: devcorner is asked before any is let go of.
+    const others = said.kept
+      .flatMap((id) => (none.has(id) ? (of.held.get(id) ?? []) : []))
+      .filter((one) => !one.kept)
+      .flatMap(heldLike)
+      .flatMap(([id, other]) => (other.kept && !none.has(id) ? [id] : []));
+    if (others.length > 0)
+      none = new Set([
+        ...none,
+        ...(await unlistedOf($, m, {
+          kept: [...new Set(others)],
+          lost: [],
+          gone: [],
+        })),
+      ]);
   } catch (error) {
     $.ui.log(`the rules always allowed were not said: ${errorText(error)}`, {
       to: "debug",
@@ -11923,9 +12115,17 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
     const { status } = error as { status?: number };
     return status !== undefined && status >= 400 && status < 500;
   }
+  const letting: HeldRule[] = [];
   for (const id of said.kept) {
     const one = of.held.get(id);
     if (one === undefined) continue;
+    if (none.has(id)) {
+      of.held.delete(id);
+      // One said kept before was on the list, and left it once it was out of
+      // the settings: there again, it was allowed anew elsewhere.
+      if (!one.kept) letting.push(one);
+      continue;
+    }
     one.kept = true;
     of.said.add(id);
   }
@@ -11936,20 +12136,16 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
     // Pressed again meanwhile, it waits to be seen anew.
     if (!of.presses.has(id)) of.held.delete(id);
   }
-  for (const id of Array.isArray(unlisted) ? unlisted : []) {
-    const one = of.held.get(id as string);
-    if (one === undefined) continue;
-    of.held.delete(id as string);
-    of.said.delete(id as string);
-    // Taken back, and allowed again in another chat since: that one's.
-    const another = [...chatRules.values()].some((chat) =>
-      [...chat.held.values()].some(
-        (other) =>
-          other.place === one.place &&
-          other.rules.some((rule) => one.rules.includes(rule)),
-      ),
+  for (const one of letting) {
+    // Those allowed again since, in another chat or this one, are that
+    // press's, unless it was on the list and is there no more.
+    const others = new Set(
+      heldLike(one)
+        .filter(([id, other]) => !(other.kept && none.has(id)))
+        .flatMap(([, other]) => other.rules),
     );
-    if (!another) await letGo($, one, root);
+    const rules = one.rules.filter((rule) => !others.has(rule));
+    if (rules.length > 0) await letGo($, { ...one, rules }, root);
   }
   await keepRules($, of);
   return true;
@@ -19065,14 +19261,15 @@ export const register: Register = (on) => {
     const pressed = answer.choice;
     const keeps =
       pressed !== undefined && pressed.id === choice?.id ? lasting : null;
+    let held: HeldPress | undefined;
     if (pressed !== undefined) {
       if (keeps === null) void loseRule($, chat, pressed.rule);
-      else await holdRule($, chat, pressed.rule, choice!);
+      else held = await holdRule($, chat, pressed.rule, choice!);
     }
     // The window left the chat as its answer came: Claude Code is given none
     // of it.
     if (mirror !== chat) {
-      if (keeps !== null) dropRule($, chat, pressed!.rule);
+      if (held !== undefined) dropRule($, chat, pressed!.rule, held);
       return settled;
     }
     const said =

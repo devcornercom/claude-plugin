@@ -2,6 +2,15 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.134.0 — 2026-12-30
+
+- A permission you always allowed from a chat's page is on devcorner's list, or gone from Claude Code's settings. In a few rare moments it could stay in the settings and be on no list: a second press of the same rule as the window went to another chat, two presses of it at once as the window left, a press while an earlier one of the same rule was being told as not kept, a press for two rules of which another chat of the window had one, and a press taken back as it was on its way while another chat of the window had held the same rule.
+- A permission you took back and then allowed again in another window stays allowed when the first window comes back to its chat.
+- A file named in other upper and lower case, with its accent written the other way or by `/System/Volumes/Data` is shown on the page as the disk has it. It was called a link.
+- A chat started in no repo changes files in its own folder without asking once you said on devcorner that changing a file in the project may not ask. It asked every time. This holds where `~/.devcorner` is a link too.
+- A settings folder of an agent tool that its environment names through a link and then `..` is known by where it leads, so a change in it always asks.
+- An open, idle chat keeps hearing its messages. A window could stop hearing what other sessions, runs and you sent its session, after a night idle or once one of its connections was refused, while words from its page still arrived. It asks for a refused connection again, a few times within half a minute, and gives up a connection that starts and says nothing.
+
 ## 0.132.0 — 2026-12-29
 
 - A message sent from a chat's page is answered though Claude Code crashes, or is killed for memory, while it answers. A window that comes back and leaves the turn says so, and devcorner hands it the message again, once, with a line telling Claude that it was cut off.
