@@ -940,6 +940,9 @@ function world(
     /** Lets each answer to a ChatRules come, while held; null for at once. */
     rulesHeld: null as (() => void)[] | null,
     unlisted: [] as string[],
+    /** The other rules a ChatRules asked about, where it did of any, and those devcorner answers have no row. */
+    rulesAsked: [] as string[][],
+    over: [] as string[],
     /** The refusals of the next ChatRules, in order; then each is taken. */
     rulesRefused: [] as { status: number; body: unknown }[],
     /** Run before a file is written: why it is refused, or undefined for one that goes. */
@@ -1238,15 +1241,22 @@ function world(
         : reply(200, seen.arrives);
     }
     if (sent.hook_event_name === "ChatRules") {
-      const { kept, lost, gone } = sent;
-      seen.rulesSaid.push({ kept, lost, gone });
-      seen.rulesSaidOf.push([sent.thread, sent.session_id]);
+      const { kept, lost, gone, others } = sent;
+      if (others.length > 0) seen.rulesAsked.push(others);
+      if (kept.length + lost.length + gone.length > 0) {
+        seen.rulesSaid.push({ kept, lost, gone });
+        seen.rulesSaidOf.push([sent.thread, sent.session_id]);
+      }
       const { rulesHeld } = seen;
       if (rulesHeld !== null)
         await new Promise<void>((comes) => rulesHeld.push(comes));
       const refused = seen.rulesRefused.shift();
       if (refused !== undefined) return reply(refused.status, refused.body);
-      return reply(200, { ok: true, unlisted: seen.unlisted });
+      return reply(200, {
+        ok: true,
+        unlisted: seen.unlisted,
+        over: seen.over,
+      });
     }
     if (sent.hook_event_name === "Capacity") {
       seen.capacity.push(sent);
@@ -20212,12 +20222,9 @@ describe("a window chat's mirror", () => {
     await flush(clock);
     seen.unlisted = ["r1"];
     await switchTo($, resume, { clock, seen }, "conversation-1", "me-k3");
-    // The other's is asked of again: it is on the list, so it stays.
-    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([
-      ["r2"],
-      ["r1"],
-      ["r2"],
-    ]);
+    // The other's is asked of with it: it is on the list, so it stays.
+    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([["r2"], ["r1"]]);
+    expect(seen.rulesAsked).toEqual([["r2"]]);
     expect(
       seen.writes.filter((one) => one.path === file).map((one) => one.text),
     ).toEqual([`{"permissions":{"allow":["Bash(git push *)"]}}`]);
@@ -20248,11 +20255,8 @@ describe("a window chat's mirror", () => {
     // by the first, it stays.
     seen.unlisted = ["r2"];
     await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
-    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([
-      ["r1"],
-      ["r2"],
-      ["r1"],
-    ]);
+    expect(seen.rulesSaid.map((one) => one.kept)).toEqual([["r1"], ["r2"]]);
+    expect(seen.rulesAsked).toEqual([["r1"]]);
     expect(wrote()).toEqual([]);
     // Pressed there once more, with the first's row gone too, no page lists it.
     stored.set("heldRules:conversation-2:me-k4", {
@@ -20260,14 +20264,11 @@ describe("a window chat's mirror", () => {
       lost: [],
     });
     await switchTo($, resume, { clock, seen }, "conversation-1", "me-k3");
-    seen.unlisted = ["r1", "r2"];
-    seen.rulesRefused.push({
-      status: 200,
-      body: { ok: true, unlisted: ["r2"] },
-    });
+    seen.unlisted = ["r2"];
+    seen.over = ["r1"];
     seen.rulesRefused.push({ status: 500, body: {} });
     await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
-    // Held until devcorner said of the first's too.
+    // Held until devcorner said of both.
     expect(wrote()).toEqual([]);
     expect(stored.get("heldRules:conversation-2:me-k4")).toMatchObject({
       held: { r2: { kept: false } },
@@ -20277,6 +20278,88 @@ describe("a window chat's mirror", () => {
     // Written again at each look, since a write changes no file here.
     expect(new Set(wrote())).toEqual(
       new Set([`{"permissions":{"allow":["Read"]}}`]),
+    );
+  });
+
+  for (const over of [true, false])
+    test(`a rule pressed just before its window went to another chat ${over ? "goes from the settings while that chat is away, once no page lists it" : "stays in the settings while that chat is away and a page may list it, and is said kept as it shows again"}`, async ($, on) => {
+      const file = "/work/shop/.claude/settings.local.json";
+      const first = "heldRules:conversation-1:me-k3";
+      const { clock, seen, stored } = world(on, {
+        store: {
+          "laptopChat:conversation-1": "me-k3",
+          "laptopChat:conversation-2": "me-k4",
+          [first]: HELD_PUSH,
+        },
+        files: [
+          [file, `{"permissions":{"allow":["Bash(git push *)", "Read"]}}`],
+        ],
+      });
+      const { resume } = clearing(on, seen);
+      const wrote = () =>
+        seen.writes.filter((one) => one.path === file).map((one) => one.text);
+      if (over) seen.over = ["r1"];
+      // Claude Code does not say it has it before the window goes.
+      seen.rules = [];
+      seen.chatAnswers.push(OPENED);
+      await $.session.start(START);
+      await flush(clock);
+      await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
+      seen.rules = [PUSH_KEPT];
+      // Its answer may be on its way to Claude Code still.
+      expect(seen.rulesAsked).toEqual([]);
+      await clock.advance(RULE_SEEN_MS);
+      await flush(clock);
+      await clock.advance(15_000);
+      await flush(clock);
+      // Asked once, and said nothing of by a chat it is not of.
+      expect(seen.rulesAsked).toEqual([["r1"]]);
+      expect(seen.rulesSaid).toEqual([]);
+      if (over) {
+        expect(new Set(wrote())).toEqual(
+          new Set([`{"permissions":{"allow":["Read"]}}`]),
+        );
+        expect(stored.has(first)).toBe(false);
+        return;
+      }
+      expect(wrote()).toEqual([]);
+      expect(stored.get(first)).toEqual(HELD_PUSH);
+      await switchTo($, resume, { clock, seen }, "conversation-1", "me-k3");
+      expect(seen.rulesSaid).toEqual([{ kept: ["r1"], lost: [], gone: [] }]);
+    });
+
+  test("a rule taken back as it is pressed anew goes from the settings where an earlier press of it, taken back too, was left unsaid in another chat", async ($, on) => {
+    const file = "/work/shop/.claude/settings.local.json";
+    const { clock, seen, stored } = world(on, {
+      store: {
+        "laptopChat:conversation-1": "me-k3",
+        "laptopChat:conversation-2": "me-k4",
+        "heldRules:conversation-1:me-k3": HELD_PUSH,
+        "heldRules:conversation-2:me-k4": {
+          held: { r2: HELD_PUSH.held.r1 },
+          lost: [],
+        },
+      },
+      files: [[file, `{"permissions":{"allow":["Bash(git push *)", "Read"]}}`]],
+    });
+    const { resume } = clearing(on, seen);
+    seen.rules = [];
+    seen.chatAnswers.push(OPENED);
+    await $.session.start(START);
+    await flush(clock);
+    seen.rules = [PUSH_KEPT];
+    seen.unlisted = ["r2"];
+    seen.over = ["r1"];
+    await switchTo($, resume, { clock, seen }, "conversation-2", "me-k4");
+    await clock.advance(RULE_SEEN_MS + 15_000);
+    await flush(clock);
+    expect(
+      new Set(
+        seen.writes.filter((one) => one.path === file).map((one) => one.text),
+      ),
+    ).toEqual(new Set([`{"permissions":{"allow":["Read"]}}`]));
+    expect([...stored.keys()].filter((key) => key.startsWith("held"))).toEqual(
+      [],
     );
   });
 

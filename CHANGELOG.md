@@ -2,6 +2,10 @@
 
 The devcorner plugin for Claude Code. A new version comes with a release of devcorner, tagged `plugin-vX.Y.Z`.
 
+## 0.136.0 — 2026-12-30
+
+- A permission you took back is gone from Claude Code's settings also where you had pressed Always allow for it in a chat its window left at that very moment. It could stay in the settings and be on no list until that chat was shown again. A window that is restarted within ten seconds of leaving the chat, or before it shows any chat again, still waits until that chat is shown.
+
 ## 0.135.0 — 2026-12-30
 
 - A window that shows no chat hears mail to its conversation again within a minute, once devcorner takes a connection it had refused for more than half a minute, or later where it had refused it for more than five minutes. It could go on unheard until something else closed the window's connections.

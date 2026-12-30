@@ -484,12 +484,13 @@ export function chatAskEvent(
 /**
  * What a window chat's tool says of the rules its person always allowed from
  * the page, each by devcorner's id of it: those it has now, those it was not
- * seen to keep, and those it no longer has.
+ * seen to keep, and those it no longer has; and the others its window holds,
+ * which it asks whether they have a row still.
  */
 export function chatRulesEvent(
   thread: string,
   generation: string,
-  said: { kept: string[]; lost: string[]; gone: string[] },
+  said: { kept: string[]; lost: string[]; gone: string[]; others?: string[] },
 ) {
   return { hook_event_name: "ChatRules", thread, generation, ...said };
 }

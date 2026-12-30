@@ -11601,7 +11601,9 @@ export function pageAnswer(value: unknown): PageAnswer | null {
 // chat (`Stay`) gives Claude Code none pressed in the one it left, and says
 // nothing of them, whose rules in force are another conversation's by then,
 // until it shows that chat again; a chat that goes along to the next
-// conversation takes its rules with it.
+// conversation takes its rules with it. That chat may never show again, so
+// once a press left so had its time, devcorner is asked whether it has a row:
+// one taken back as its answer was on its way has none, and is let go of too.
 
 /** A rule its person always allowed from the page, as this window holds it: Claude Code's own rules it keeps, the project's main folder it keeps them in, and whether devcorner was told since its last press that Claude Code has it. */
 interface HeldRule {
@@ -12108,37 +12110,54 @@ function sayRules($: Engine): Promise<void> {
   return rulesSaying;
 }
 
-/** Tells devcorner how rules stand (`said`), as the chat `m` mirrors: those of `kept` it lists nowhere. Thrown where it did not hear it. */
-async function unlistedOf(
+/** How the rules a window named stand: those it says are kept that devcorner lists nowhere, and the others it holds that have no row there. */
+interface RulesStand {
+  unlisted: string[];
+  over: string[];
+}
+
+/** Tells devcorner how rules stand, as the chat `m` mirrors, and asks of `others`. Thrown where it did not hear it. */
+async function standOf(
   $: Engine,
   m: Mirror,
-  said: Record<"kept" | "lost" | "gone", string[]>,
-): Promise<string[]> {
+  said: Record<"kept" | "lost" | "gone" | "others", string[]>,
+): Promise<RulesStand> {
   const answer = await postOfChat(
     $,
     m,
     chatRulesEvent(m.thread, GENERATION, said),
   );
-  const { unlisted } = (answer ?? {}) as { unlisted?: unknown };
-  return Array.isArray(unlisted) ? unlisted : [];
+  const { unlisted, over } = (answer ?? {}) as Record<string, unknown>;
+  return {
+    unlisted: Array.isArray(unlisted) ? unlisted : [],
+    over: Array.isArray(over) ? over : [],
+  };
 }
 
-/** Every rule the chats of this window hold that keeps one of Claude Code's own that `one` does, in the same project, by devcorner's id of it. */
-const heldLike = (one: HeldRule): [string, HeldRule][] =>
-  [...chatRules.values()]
-    .flatMap((chat) => [...chat.held])
-    .filter(
-      ([, other]) =>
-        other.place === one.place &&
-        other.rules.some((rule) => one.rules.includes(rule)),
-    );
+/** A rule this window holds, with devcorner's id of it and what is held of its chat. */
+interface HeldAt {
+  id: string;
+  one: HeldRule;
+  chat: ChatRules;
+}
+
+/** Every rule the chats of this window hold. */
+const everyHeld = (): HeldAt[] =>
+  [...chatRules.values()].flatMap((chat) =>
+    [...chat.held].map(([id, one]) => ({ id, one, chat })),
+  );
+
+/** Whether two rules held keep one of Claude Code's own alike, in the same project. */
+const alike = (one: HeldRule, other: HeldRule): boolean =>
+  other.place === one.place &&
+  other.rules.some((rule) => one.rules.includes(rule));
 
 /** Whether devcorner was told, or there was nothing to tell. */
 async function sayRulesOnce($: Engine): Promise<boolean> {
   const m = mirror;
   const of = m === null ? undefined : chatRules.get(m.thread);
-  if (m === null || of === undefined || of.held.size + of.lost.size === 0)
-    return true;
+  if (m === null || of === undefined) return true;
+  if (everyHeld().length + of.lost.size === 0) return true;
   const [now, root] = await Promise.all([
     rulesNow($),
     $.session.root().catch(() => null),
@@ -12163,27 +12182,36 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
     } else if (now !== null && (of.said.has(id) || of.unseen.has(id)))
       said[one.kept ? "gone" : "lost"].push(id);
   }
-  if (Object.values(said).every((ids) => ids.length === 0)) return true;
-  let none: Set<string>;
+  const words = new Set(Object.values(said).flat());
+  // The presses chats left hold that Claude Code had its time to take, with
+  // nothing said of them. Any write of its is done by then, so one let go of
+  // stays out.
+  const left = everyHeld().filter(
+    ({ id, one, chat }) => chat !== of && !one.kept && chat.unseen.has(id),
+  );
+  if (words.size + left.length === 0) return true;
+  // Those the answer may have it let go of, and what else keeps one of theirs,
+  // which is asked of in the same word: one with no row keeps no other in the
+  // settings. A press still on its way does.
+  const mayGo = [
+    ...left.map(({ one }) => one),
+    ...said.kept.flatMap((id) => {
+      const one = of.held.get(id);
+      return one === undefined || one.kept ? [] : [one];
+    }),
+  ];
+  const others = everyHeld().filter(
+    ({ id, one, chat }) =>
+      !(chat === of && words.has(id)) &&
+      (one.kept || !chat.presses.has(id)) &&
+      mayGo.some((other) => alike(other, one)),
+  );
+  let stand: RulesStand;
   try {
-    none = new Set(await unlistedOf($, m, said));
-    // One it lists nowhere stays where another held here keeps it, but one
-    // said kept before may have left the list since, and its chat, back or
-    // not, would leave it too: devcorner is asked before any is let go of.
-    const others = said.kept
-      .flatMap((id) => (none.has(id) ? (of.held.get(id) ?? []) : []))
-      .filter((one) => !one.kept)
-      .flatMap(heldLike)
-      .flatMap(([id, other]) => (other.kept && !none.has(id) ? [id] : []));
-    if (others.length > 0)
-      none = new Set([
-        ...none,
-        ...(await unlistedOf($, m, {
-          kept: [...new Set(others)],
-          lost: [],
-          gone: [],
-        })),
-      ]);
+    stand = await standOf($, m, {
+      ...said,
+      others: [...new Set(others.map(({ id }) => id))],
+    });
   } catch (error) {
     $.ui.log(`the rules always allowed were not said: ${errorText(error)}`, {
       to: "debug",
@@ -12192,7 +12220,21 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
     const { status } = error as { status?: number };
     return status !== undefined && status >= 400 && status < 500;
   }
-  const letting: HeldRule[] = [];
+  const none = new Set(stand.unlisted);
+  const over = new Set(stand.over);
+  const letting: { one: HeldRule; root: string | null }[] = [];
+  const moved = new Set([of]);
+  for (const { id, one, chat } of left) {
+    // Its chat shows again since, and says how it stands itself.
+    if (chat.held.get(id) !== one || !chat.unseen.has(id)) continue;
+    // Asked of alone this once: one with a row leaves the settings by its
+    // laptop's service, as any taken back does.
+    chat.unseen.delete(id);
+    if (!over.has(id)) continue;
+    chat.held.delete(id);
+    letting.push({ one, root: null });
+    moved.add(chat);
+  }
   for (const id of said.kept) {
     const one = of.held.get(id);
     if (one === undefined) continue;
@@ -12200,7 +12242,7 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
       of.held.delete(id);
       // One said kept before was on the list, and left it once it was out of
       // the settings: there again, it was allowed anew elsewhere.
-      if (!one.kept) letting.push(one);
+      if (!one.kept) letting.push({ one, root });
       continue;
     }
     one.kept = true;
@@ -12213,18 +12255,18 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
     // Pressed again meanwhile, it waits to be seen anew.
     if (!of.presses.has(id)) of.held.delete(id);
   }
-  for (const one of letting) {
-    // Those allowed again since, in another chat or this one, are that
-    // press's, unless it was on the list and is there no more.
-    const others = new Set(
-      heldLike(one)
-        .filter(([id, other]) => !(other.kept && none.has(id)))
-        .flatMap(([, other]) => other.rules),
+  for (const { one, root } of letting) {
+    // Those another press holds, in another chat or this one, are that
+    // press's, unless it has no row.
+    const theirs = new Set(
+      everyHeld().flatMap(({ id, one: other }) =>
+        alike(one, other) && !over.has(id) ? other.rules : [],
+      ),
     );
-    const rules = one.rules.filter((rule) => !others.has(rule));
+    const rules = one.rules.filter((rule) => !theirs.has(rule));
     if (rules.length > 0) await letGo($, { ...one, rules }, root);
   }
-  await keepRules($, of);
+  for (const chat of moved) await keepRules($, chat);
   return true;
 }
 
@@ -12232,7 +12274,9 @@ async function sayRulesOnce($: Engine): Promise<boolean> {
  * Takes a rule devcorner lists nowhere out of the settings Claude Code may
  * have kept it in, those of every folder it reads a rule of the project from:
  * by where the window started in the rule's own conversation (`root`), since
- * the one it runs by now may be of another project.
+ * the one it runs by now may be of another project; null where that is not
+ * known any more, and the project's own folder, which Claude Code writes it to,
+ * is looked in alone.
  */
 async function letGo(
   $: Engine,
