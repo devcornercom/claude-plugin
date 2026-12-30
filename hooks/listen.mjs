@@ -27,7 +27,8 @@
 //   {"connected": 2}              its sockets are open
 //   {"connected": 1, "missing": 1}  one was refused as it opened: the others
 //                                 hear, and it asks for them all again, a
-//                                 few times (MISSING_TRIES)
+//                                 few times (MISSING_TRIES), or until it
+//                                 opens where it is the conversation's own
 //   {"frame": {"wake": ..., ...}} a frame a socket was sent
 //   {"down": "closed", "retry": ms}  it lost them, and tries again in ms
 //   {"end": "refused"}            it stops (refused, gone, unsupported, or
@@ -48,14 +49,32 @@ const FIRST_RETRY_MS = 1_000;
  */
 const MAX_RETRY_MS = 60_000;
 /**
- * How many times in a row the sockets are asked for again because one was
- * refused while the others hear, each after twice the wait before, half a
+ * How many times in a row the sockets are asked for again because a session's
+ * was refused while the others hear, each after twice the wait before, half a
  * minute in all: long enough for a store that restarts. After that a refused
  * one costs nothing more. The sockets are asked for again when the others
  * close or a `{claim}` comes, which the first wake that finds no socket sends
- * (`Hub.tellUnheard`).
+ * (`Hub.tellUnheard`) on the conversation's own socket. So that one, refused,
+ * is asked for until it opens (`ownWait`): nothing else would ever say that it
+ * may open again.
  */
 const MISSING_TRIES = 5;
+/** How many tries of the conversation's own socket are MAX_RETRY_MS apart at most: 5 to 10 minutes of them with the jitter, past any restart. */
+const OWN_TRIES = 15;
+/** The longest wait between two tries of it after those. */
+const OWN_MAX_MS = 60 * 60_000;
+
+/**
+ * The wait before the next try of the conversation's own socket, refused
+ * `missed` times in a row while the others hear: doubled up to MAX_RETRY_MS,
+ * then, past OWN_TRIES, doubled again up to OWN_MAX_MS, so one refused for
+ * good costs about one request an hour, and one let in again is asked for
+ * within about the time it was refused.
+ */
+const ownWait = (missed) =>
+  missed < OWN_TRIES
+    ? Math.min(FIRST_RETRY_MS * 2 ** missed, MAX_RETRY_MS)
+    : Math.min(MAX_RETRY_MS * 2 ** (missed - OWN_TRIES + 1), OWN_MAX_MS);
 /** A connection that stayed up this long resets the wait. */
 const STEADY_MS = 30_000;
 /** How long devcorner may take to answer `Listen` or open a socket. */
@@ -290,12 +309,13 @@ async function main() {
    * Holds a socket with each address until one that opened closes or falls
    * silent. While one is missing, refused as it opened, the others hear, and
    * all are asked for again after a wait that doubles each time ("missing"),
-   * MISSING_TRIES times until all open: devcorner gives no address for a
+   * MISSING_TRIES times until all open, or for as long as the first is
+   * refused, the conversation's: devcorner gives no address for a
    * session nothing would wake, so one it gave and refused was refused for a
    * moment, as by a store that restarts, and its mail would find no window
-   * until something else closed the others. None opened is a failure, and so is the first refused, the
-   * conversation's, while the window mirrors a chat: only that one keeps the
-   * chat online and hears its page.
+   * until something else closed the others. None opened is a failure, and so
+   * is the conversation's refused while the window mirrors a chat: only that
+   * one keeps the chat online and hears its page.
    */
   function hold(urls) {
     return new Promise((done) => {
@@ -306,6 +326,8 @@ async function main() {
       // ends, so one that opens later is not left beside the next hold's.
       const made = [];
       let settled = 0;
+      /** Whether the conversation's own socket was refused. */
+      let deaf = false;
       let over = false;
       let again;
       const finish = (why) => {
@@ -335,8 +357,8 @@ async function main() {
           missed = 0;
           return;
         }
-        if (missed === MISSING_TRIES) return;
-        const wait = FIRST_RETRY_MS * 2 ** missed;
+        if (missed >= MISSING_TRIES && !deaf) return;
+        const wait = ownWait(missed);
         missed += 1;
         again = setTimeout(() => finish("missing"), spread(wait));
       };
@@ -354,9 +376,11 @@ async function main() {
       }, ping);
       for (const url of urls) {
         let ws;
+        const own = url === urls[0];
         try {
           ws = new WebSocket(url);
         } catch {
+          deaf ||= own;
           opened();
           continue;
         }
@@ -399,8 +423,9 @@ async function main() {
           if (over) return;
           if (state === "open") return finish("closed");
           if (state === "left") return;
-          if (mirror !== null && url === urls[0]) return finish("failed");
+          if (mirror !== null && own) return finish("failed");
           state = "left";
+          deaf ||= own;
           opened();
         };
         ws.addEventListener("close", gone);

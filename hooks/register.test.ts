@@ -42,6 +42,7 @@ import {
   pasteWritten,
   pastesText,
   HOLD_MS,
+  ASK_READY_MS,
   LISTEN_READY_MS,
   LISTEN_SILENT_MS,
   QUICK_MAX,
@@ -3029,6 +3030,28 @@ describe("the window's own sockets", () => {
     await clock.advance(LISTEN_READY_MS);
     await flush(clock);
     expect(seen.waitBodies).toHaveLength(1);
+  });
+
+  test("an idle ask whose own read never ends is given up as one devcorner did not answer, and the next one hears", async ($, on) => {
+    const { clock, seen } = world(on, { hold: true });
+    await $.session.start(START);
+    await flush(clock);
+    expect(seen.waitBodies).toHaveLength(1);
+    // A failed hold leaves the window to the idle ask alone.
+    seen.envHangs.add("DEVCORNER_TOKEN");
+    const asks = seen.statusBodies.length;
+    seen.held.shift()!("not json");
+    await flush(clock);
+    await clock.advance(backoff(1));
+    await flush(clock);
+    seen.envHangs.clear();
+    await clock.advance(ASK_READY_MS - 1);
+    await flush(clock);
+    expect(seen.statusBodies).toHaveLength(asks);
+    await clock.advance(1 + WAIT_RETRY_MS);
+    await flush(clock);
+    expect(seen.statusBodies.length).toBeGreaterThan(asks);
+    expect(seen.waitBodies).toHaveLength(2);
   });
 
   for (const [when, lines, silent] of [
@@ -8332,6 +8355,13 @@ describe("a window chat's mirror", () => {
     return w;
   };
 
+  /** A compaction as the engine raises it, of a conversation of one message. */
+  const compaction = (e: { trigger: string; agentId?: string }) =>
+    ({
+      messages: [{ role: "user", text: "work", toolUses: [] }],
+      ...e,
+    }) as never;
+
   /** The calls of one step all have their results, the main loop's or a subagent's: what its next request reads after them. */
   const stepDone = async (
     $: Parameters<TestBody>[0],
@@ -10481,6 +10511,67 @@ describe("a window chat's mirror", () => {
       { from: "window", text: "Done." },
       { from: "person", text: "thanks" },
     ]);
+  });
+
+  test("a turn that begins with words typed while the one before ran says how long ago each was, said anew by a post sent again, and nothing of what no person typed", async ($, on) => {
+    const { clock, seen } = await mirrored($, on);
+    await typedTurn($, { text: "work", turnId: "t1" });
+    await flush(clock);
+    const sends = async (text: string) => {
+      await $.prompt.submit({
+        text,
+        turnId: "t1",
+        origin: COMPOSER,
+        wait: false,
+      } as never);
+      await clock.advance(1_000);
+    };
+    await sends("and the docs");
+    await sends("then ship");
+    await $.turn.complete(done("t1"));
+    await promptRow($, "and the docs");
+    await promptRow($, "then ship");
+    await flush(clock);
+    seen.chatAnswers.push({ status: 503, body: {} });
+    await $.turn.start({ text: "then ship", turnId: "t2" });
+    await flush(clock);
+    await clock.advance(MIRROR_RETRY_MS);
+    await flush(clock);
+    const [first, again] = parts(seen)
+      .filter((post) => post.turn === "t2" && post.begin !== undefined)
+      .map(({ begin }) =>
+        (begin as { messages: { ago: number }[] }).messages.map(
+          ({ ago }) => ago,
+        ),
+      );
+    expect(first![0]! - first![1]!).toBe(1_000);
+    expect(first![1]!).toBeGreaterThanOrEqual(1_000);
+    expect(again![1]! - first![1]!).toBeGreaterThanOrEqual(MIRROR_RETRY_MS);
+    // Words sent with no turn under way are said as their turn begins, however
+    // late the reply before them reached devcorner.
+    await $.turn.complete(done("t2"));
+    await $.prompt.submit({ text: "thanks", origin: COMPOSER } as never);
+    await clock.advance(1_000);
+    await typedTurn($, { text: "thanks", turnId: "t2b" });
+    await flush(clock);
+    const idle = parts(seen).at(-1) as { begin: object };
+    expect(idle).toMatchObject({ turn: "t2b", begin: { text: "thanks" } });
+    expect(idle.begin).not.toHaveProperty("ago");
+    // A notice the harness submits is no one's typing.
+    await $.turn.complete(done("t2b"));
+    const notice = mateSays(IDLE);
+    await $.prompt.submit({
+      text: notice,
+      turnId: "t2b",
+      origin: { kind: "task-notification" },
+      wait: false,
+    } as never);
+    await $.turn.start({ text: notice, turnId: "t3" });
+    await flush(clock);
+    const last = parts(seen).at(-1) as { begin: object };
+    expect(last).toMatchObject({ turn: "t3", begin: { from: "harness" } });
+    expect(last.begin).not.toHaveProperty("ago");
+    expect(JSON.stringify(parts(seen))).not.toContain('"at":');
   });
 
   test("the page's words among those a turn begins with are taken by it once, never as the same words typed in the window", async ($, on) => {
@@ -12784,6 +12875,40 @@ describe("a window chat's mirror", () => {
     await clock.advance(WAITING_MS);
     await flush(clock);
     expect(seen.submitted).toEqual([WAKE()]);
+  });
+
+  test("the window tells devcorner while it compacts between turns, whoever asked for it, and of none in a turn, ahead of time or of a subagent", async ($, on) => {
+    let done: (() => void) | null = null;
+    const { clock, seen } = await mirrored($, on, { hold: true }, () => {
+      on("session.compact", async () => {
+        await new Promise<void>((over) => (done = over));
+        return { skip: "over" };
+      });
+    });
+    const said = () =>
+      posts(seen).flatMap(({ compacting }) => compacting ?? []);
+    /** Compacts as `e` says, with what was said of it once it began and once it was over. */
+    const compacts = async (e: { trigger: string; agentId?: string }) => {
+      const before = said().length;
+      const over = $.session.compact(compaction(e));
+      await flush(clock);
+      const began = said().slice(before);
+      done!();
+      await over;
+      await flush(clock);
+      return [began, said().slice(before)];
+    };
+    for (const trigger of ["manual", "auto", "plugin"])
+      expect(await compacts({ trigger })).toEqual([[true], [true, false]]);
+    expect(await compacts({ trigger: "precompute" })).toEqual([[], []]);
+    expect(await compacts({ trigger: "auto", agentId: "a1" })).toEqual([
+      [],
+      [],
+    ]);
+    // The turn says that the window is at work.
+    await $.turn.start({ text: "Fix that", turnId: "t1" });
+    await flush(clock);
+    expect(await compacts({ trigger: "auto" })).toEqual([[], []]);
   });
 
   test("the window tells devcorner while a Stop there holds the page's words, and how long it held each message its turn took", async ($, on) => {
@@ -17320,6 +17445,10 @@ describe("a window chat's mirror", () => {
       promptRow($, "words", { kind }, { door });
   const RAISED: [event: string, raise: Raised, matched?: string][] = [
     [
+      "session.compact",
+      ($) => $.session.compact(compaction({ trigger: "auto" })),
+    ],
+    [
       "classic.PostToolUse",
       ($) =>
         $.classic.PostToolUse({
@@ -17538,6 +17667,7 @@ describe("a window chat's mirror", () => {
       for (const event of BENEATH) (on as Function)(event, async () => ({}));
       on("tool.check", async () => ({ decision: "allow" }) as never);
       on("command.run", async () => ({ text: "" }));
+      on("session.compact", async () => ({ skip: "over" }));
       for (const event of [
         "session.state",
         "prompt.change",

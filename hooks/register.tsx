@@ -1647,7 +1647,7 @@ async function pollSignIn($: Engine, mine: number, ms: number): Promise<void> {
       const name = typeof body.name === "string" ? body.name : "this machine";
       $.ui.toast(`dc: signed in on ${name}`);
       // The row and the idle asking start as at a session's start.
-      void refresh($, true).then((got) => startAsking($, got));
+      void askedStatus($).then((got) => startAsking($, got));
       return;
     }
     if (mine !== flow) return;
@@ -1660,7 +1660,7 @@ async function pollSignIn($: Engine, mine: number, ms: number): Promise<void> {
       await forgetCode($, base);
       if (await tokenOf($)) {
         await setSignIn($, null);
-        void refresh($, true).then((got) => startAsking($, got));
+        void askedStatus($).then((got) => startAsking($, got));
         return;
       }
       await setSignIn($, said);
@@ -3987,6 +3987,12 @@ export const LISTEN_READY_MS = 30_000;
  * nothing for a stuck helper hears by its held request within two minutes.
  */
 export const LISTEN_SILENT_MS = 45_000;
+/**
+ * How long the idle ask's own read of its Status may take (`askedStatus`):
+ * what it is sent with (`LISTEN_READY_MS`) and its request, which Claude
+ * Code's fetch gives up on after 30 s.
+ */
+export const ASK_READY_MS = 60_000;
 /** The earliest time a helper may be started again after one ended. */
 let listenAfter = 0;
 /** Why the window falls back to the held request, said in the next Status; null when it was said or none. */
@@ -5128,6 +5134,20 @@ async function startAsking($: Engine, given?: Read): Promise<void> {
   }
 }
 
+/**
+ * The Status the idle asking goes by: one that gave no answer within
+ * `ASK_READY_MS` is one devcorner did not answer, asked for again after a
+ * wait (`ask`), since nothing else hears for the window meanwhile.
+ */
+async function askedStatus($: Engine, light = false): Promise<Read> {
+  const got = await answerOf<Read | undefined>(
+    $,
+    refresh($, true, {}, light),
+    ASK_READY_MS,
+  );
+  return got ?? { problem: "no answer", down: true, retryIn: null };
+}
+
 async function ask($: Engine, given?: Read, light = false): Promise<void> {
   timer = undefined;
   const life = sessionNo;
@@ -5146,23 +5166,23 @@ async function ask($: Engine, given?: Read, light = false): Promise<void> {
     }
     if (await superseded($)) return;
     // This ask goes by its own read, never by another that ran beside it.
-    const got = given ?? (await refresh($, true, {}, light));
+    const got = given ?? (await askedStatus($, light));
     // Its session ended as it read (Claude Code stops a window's helper, whose
     // end asks, just before its session): nothing hears for it any more.
     if (life !== sessionNo) return;
-    const s = got?.status ?? got?.light;
-    if (!got || !s) {
+    const s = got.status ?? got.light;
+    if (!s) {
       launchNotice(
         $,
         "dc: Cannot verify message delivery for this checkout. See /dc.",
       );
-      const retryIn = got?.retryIn ?? null;
+      const { retryIn } = got;
       if (retryIn !== null) {
         // devcorner is updating: asked again when it said, with no failure
         // counted.
         askAfter = (await $.clock.now()) + retryIn;
         askIn($, retryIn, true);
-      } else if (got?.down) {
+      } else if (got.down) {
         // Sooner while the conversation's chat waits for devcorner
         // (`rejoinDue`), as a hold that got no answer is asked again.
         const wait =
@@ -6172,6 +6192,8 @@ interface Mirror {
     took: string[];
     /** The images pasted with words typed in the window (`pastedImages`); none for any other beginning. */
     images: WindowImage[];
+    /** When its words were typed in the window (`Begun.at`). */
+    at?: number;
     /** That it is no message's: Claude Code goes on by itself with the turn its process was cut off in (`RESTARTED_LINE`). */
     goesOn?: true;
     /**
@@ -6209,6 +6231,8 @@ interface Mirror {
   taken: string | null;
   /** Whether a Stop in the window held the page's words as devcorner last took a post (`tellHolds`); null before any. */
   holdsSent: boolean | null;
+  /** Whether the window compacts its conversation between turns, as devcorner last took a post (`tellCompacting`): not, as the chat opens. */
+  compactingSent: boolean;
   /** The model the window runs on as devcorner last took it (`ServedModel`, as JSON); null before any post said it. */
   modelTaken: string | null;
   /** The model the part of the turn under way was last told it is served on (`tellServed`, as JSON); null before any. */
@@ -6273,6 +6297,7 @@ const newMirror = (
   runningSent: null,
   taken: null,
   holdsSent: null,
+  compactingSent: false,
   modelTaken: null,
   servedSaid: null,
   sending: Promise.resolve(),
@@ -7692,6 +7717,8 @@ export interface PromptSeen {
   command: { name: string; args: string } | null;
   meta: boolean;
   at: number;
+  /** Whether a turn of the window's ran as it was sent, so it waited behind that turn's reply. */
+  behind?: boolean;
   /** Whether an image or a file came with it. */
   attached: boolean;
   /** The images pasted with it, read while this window mirrors a window chat (`pastedImages`); none otherwise. */
@@ -7701,7 +7728,7 @@ export interface PromptSeen {
 }
 
 /** What is known of a turn's prompt: as `prompt.submit` saw it, else as its row says it. */
-type PromptSaid = Omit<PromptSeen, "at">;
+type PromptSaid = Omit<PromptSeen, "at"> & Partial<Pick<PromptSeen, "at">>;
 
 /** An image pasted with a prompt, as a window chat's turn sends it (`begin.images`): its name, type and bytes in base64. */
 export interface WindowImage {
@@ -8111,6 +8138,15 @@ interface Begun {
   from: "window" | "page" | "wake" | "harness";
   took: string[];
   images: WindowImage[];
+  /**
+   * When its person sent it at the prompt while a turn ran (`PromptSeen.behind`),
+   * by the window's clock: that turn's reply is none they had read. A post says
+   * how long ago it was (`begunAgo`). Absent for any other message: what is
+   * sent with no turn under way is said as its turn begins, since devcorner
+   * dates a reply as its post comes, which a lost connection may hold until
+   * after its person read and answered it.
+   */
+  at?: number;
   goesOn?: true;
 }
 
@@ -8152,6 +8188,20 @@ function beginOf(begun: readonly Begun[]): NonNullable<Mirror["begin"]> {
     images: messages.flatMap((one) => one.images),
     messages: messages.map((one) => ({ ...one, images: one.images.length })),
   };
+}
+
+/**
+ * A beginning as a post made at `now` says it: how long before it each of its
+ * messages was typed (`ago`, ms) in place of when, since this machine's clock
+ * is not devcorner's. A post sent again says it anew.
+ */
+function begunAgo(begin: NonNullable<Mirror["begin"]>, now: number) {
+  const said = <One extends { at?: number }>({ at, ...one }: One) => ({
+    ...one,
+    ...(at === undefined ? {} : { ago: Math.max(0, Math.round(now - at)) }),
+  });
+  const { messages, ...one } = said(begin);
+  return { ...one, ...(messages && { messages: messages.map(said) }) };
 }
 
 /** One prompt of a turn's beginning: its text, and what its row of the conversation says of it; null where no row does, as for a command's. */
@@ -9522,6 +9572,7 @@ async function saysOfWindow(
   git?: WindowGit | null;
   commands?: WindowCommand[];
   running?: WindowRunning[];
+  compacting?: boolean;
 }> {
   // Any post says what runs (`runningWork`), once it changed: a subagent or a
   // command starts mid-turn, and a background one's end begins a turn. A
@@ -9529,7 +9580,12 @@ async function saysOfWindow(
   // of this chat sent before a restart is not left standing.
   const running = [...runningWork.values()];
   const runningChanged = JSON.stringify(running) !== m.runningSent;
-  const ran = runningChanged ? { running } : {};
+  // Nor may one be the last word of a compaction.
+  const compacting = compactsIdle(m);
+  const ran = {
+    ...(runningChanged ? { running } : {}),
+    ...(compacting === m.compactingSent ? {} : { compacting }),
+  };
   // A post that says the turn is served on another model than devcorner holds
   // says what the window runs on too.
   if (
@@ -9607,15 +9663,22 @@ async function postMirror(
     const holds = mirror === m && pageHeld !== null;
     const unasked = pageUnasked;
     const traced = traceSaid(began);
+    const { begin } = payload;
+    const now = begin && (await $.clock.now().catch(() => null));
     const nth = ++m.sent;
     const res = await postEvent(
       $,
       held.token,
-      chatPartsEvent(payload, holds, m.generation, {
-        ...says,
-        ...traced,
-        ...(payload.typed && { typed: payload.typed }),
-      }),
+      chatPartsEvent(
+        now === null ? payload : { ...payload, begin: begunAgo(begin!, now) },
+        holds,
+        m.generation,
+        {
+          ...says,
+          ...traced,
+          ...(payload.typed && { typed: payload.typed }),
+        },
+      ),
       m.conversation,
     );
     delete payload.unjudged;
@@ -9741,6 +9804,7 @@ async function postMirror(
       m.commandsSent = JSON.stringify(says.commands);
     if (says.running !== undefined)
       m.runningSent = JSON.stringify(says.running);
+    if (says.compacting !== undefined) m.compactingSent = says.compacting;
     if (says.runsOn) m.speedHeard = asksSent;
     if (says.runsOn?.model)
       m.modelTaken = JSON.stringify({
@@ -9912,6 +9976,19 @@ function tellHolds($: Engine): void {
   const m = mirror;
   if (m === null || m.holdsSent === (pageHeld !== null)) return;
   void mirrorPost($, { look: true, holds: true }).catch(() => undefined);
+}
+
+/** How many compactions of the main conversation run now, whoever asked for each: the page, the person here, or Claude Code itself. */
+let compactions = 0;
+
+/** Whether this window compacts its conversation with no turn of `m`'s under way, whose page then shows no reply to wait behind. */
+const compactsIdle = (m: Mirror): boolean => compactions > 0 && m.turn === null;
+
+/** Tells devcorner, with a look, that a compaction between turns began or ended, when no post said it yet: Claude Code takes none of the page's words meanwhile, and no turn says so. Never waited for. */
+function tellCompacting($: Engine): void {
+  const m = mirror;
+  if (m === null || m.compactingSent === compactsIdle(m)) return;
+  void mirrorPost($, { look: true }).catch(() => undefined);
 }
 
 /**
@@ -16240,7 +16317,7 @@ async function beginSession($: Engine, of: Stay): Promise<void> {
   // counts what a turn cut off with the window before it left unread.
   // A reload mid-turn keeps the hooks' marker fresh, as the turn's start did.
   void leftUnread($, of).then(async () => {
-    const got = await refresh($, true);
+    const got = await askedStatus($);
     if (of !== stay) return;
     if ((await read($, turn).catch(() => null)) !== null) void keepFresh($);
     return startAsking($, got);
@@ -18158,6 +18235,21 @@ export const register: Register = (on) => {
     return next(e);
   });
 
+  // Every compaction of the main conversation that takes its place: `/compact`
+  // from the page or typed here, and Claude Code's own. One made ahead of
+  // time (`precompute`) holds nothing up.
+  on("session.compact", async ($, e, next) => {
+    if (e.agentId !== undefined || e.trigger === "precompute") return next(e);
+    compactions += 1;
+    tellCompacting($);
+    try {
+      return await next(e);
+    } finally {
+      compactions -= 1;
+      tellCompacting($);
+    }
+  });
+
   on("command.run", async ($, e, next) => {
     // The answer /btw shows is in no conversation: while it may be open the
     // prompt counts as cleared.
@@ -18439,6 +18531,7 @@ export const register: Register = (on) => {
       command: e.command ?? null,
       meta: e.isMeta === true,
       at: await $.clock.now(),
+      behind: e.turnId !== undefined,
       attached: (e.attachments ?? []).length > 0,
       images: withinPost(images),
     };
@@ -18522,9 +18615,17 @@ export const register: Register = (on) => {
             : goesOn
               ? { from: "harness", text: RESTARTED_LINE }
               : turnWords(text, seen);
-        // Only the person's own words typed here carry what they pasted.
-        const images = words.from === "window" ? (seen?.images ?? []) : [];
-        return { ...words, took: [], images, ...(goesOn && { goesOn }) };
+        // Only the person's own words typed here carry what they pasted, and
+        // when they were typed behind a turn.
+        if (words.from !== "window")
+          return { ...words, took: [], images: [], ...(goesOn && { goesOn }) };
+        const { images = [], at: typedAt, behind } = seen ?? {};
+        return {
+          ...words,
+          took: [],
+          images,
+          ...(behind && { at: typedAt }),
+        };
       });
       resumed = false;
       turnSent = sent.length === 0 ? null : { turn: e.turnId, sent };
